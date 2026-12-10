@@ -140,18 +140,12 @@ private fun Screens(vm: CanvasViewModel, keptClear: Clearance) {
         ) {
             AndroidView(factory = { CanvasSurfaceView(it, vm) }, modifier = Modifier.fillMaxSize())
             vm.hanaPreview?.let { preview ->
-                androidx.compose.foundation.layout.Column(
-                    Modifier.align(Alignment.TopEnd).padding(top = Pc.barShown + 10.dp, end = 12.dp).size(110.dp, 126.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    androidx.compose.foundation.Image(
-                        preview,
-                        contentDescription = "HanaCreate engine preview",
-                        contentScale = androidx.compose.ui.layout.ContentScale.Fit,
-                        modifier = Modifier.size(110.dp),
-                    )
-                    Text("HanaCreate engine", color = Pc.Text, fontSize = 9.sp, maxLines = 1)
-                }
+                androidx.compose.foundation.Image(
+                    preview,
+                    contentDescription = "HanaCreate engine preview",
+                    contentScale = androidx.compose.ui.layout.ContentScale.Fit,
+                    modifier = Modifier.align(Alignment.TopEnd).padding(top = Pc.barShown + 10.dp, end = 12.dp).size(110.dp),
+                )
             }
             // the drawing guide is the canvas's: under every bar and panel
             GuideOverlay(vm)

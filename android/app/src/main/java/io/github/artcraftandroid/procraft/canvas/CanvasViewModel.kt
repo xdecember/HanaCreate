@@ -3463,7 +3463,6 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                     brushesLoaded = true,
                     hana = withContext(Dispatchers.IO) { openHanaSession(it, a.dir) },
                 )
-                hanaPreview = withContext(Dispatchers.IO) { hanaSession?.previewImage(PREVIEW_SIDE) }
                 then?.invoke()
             }.onFailure { message = "This artwork can't be opened." }
         }
@@ -4067,9 +4066,56 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         val info = s.info()
         return HanaSession.openOrCreate(dir, info.width.toInt(), info.height.toInt(), info.dpi.toInt(), s.name())
             ?.also {
-                if (it.revision == 0L) it.paintFirstMark()
                 AppLog.i("HanaCreate", "native session open at ${it.file.path}, revision ${it.revision}")
             }
+    }
+
+    /**
+     * Hands the stroke the pen just drew to the native session and re-renders its preview, off the
+     * touch thread. [points] are window pixels as the canvas took them; the view turns them into the
+     * artwork's own.
+     */
+    fun feedNativeStroke(points: List<io.github.artcraftandroid.procraft.core.PenSample>) {
+        val hana = hanaSession ?: return
+        val s = session ?: return
+        if (points.size < 2) return
+        val stroke = points.toList()
+        val rgb = colorRgb()
+        viewModelScope.launch(Dispatchers.IO) {
+            val m = runCatching { s.viewMatrix() }.getOrNull()
+            if (m == null) return@launch AppLog.w("HanaCreate", "the view gave no matrix for a stroke")
+            val drawn = onCanvas(stroke, m)
+            if (drawn == null) return@launch AppLog.w("HanaCreate", "a stroke's view could not be turned back")
+            if (!hana.addStroke(drawn, rgb)) return@launch
+            val render = hana.previewImage(PREVIEW_SIDE)
+            AppLog.i("HanaCreate", "native stroke taken: ${drawn.size} points, revision ${hana.revision}, render ${if (render == null) "none" else "made"}")
+            withContext(Dispatchers.Main) { if (hanaSession === hana) hanaPreview = render }
+        }
+    }
+
+    /** The window pixels [points] in the canvas's own pixels, through the view [m] `viewMatrix` gives. */
+    private fun onCanvas(
+        points: List<io.github.artcraftandroid.procraft.core.PenSample>,
+        m: List<Float>,
+    ): List<HanaStrokePoint>? {
+        if (m.size < 6) return null
+        val a = m[0]
+        val b = m[1]
+        val c = m[2]
+        val d = m[3]
+        val e = m[4]
+        val f = m[5]
+        val det = a * d - b * c
+        if (det == 0f || !det.isFinite()) return null
+        return points.map { p ->
+            val sx = p.x - e
+            val sy = p.y - f
+            HanaStrokePoint(
+                x = ((d * sx - c * sy) / det).toDouble(),
+                y = ((a * sy - b * sx) / det).toDouble(),
+                pressure = p.pressure.toDouble(),
+            )
+        }
     }
 
     private fun start(s: CanvasSession, dir: File, brushesLoaded: Boolean = false, hana: HanaSession? = null) {
@@ -4096,6 +4142,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         s.useColourHistory(colourHistory)
         session = s
         hanaSession = hana
+        hanaPreview = null
         val model = s.modelInfo()
         modelOpen = model != null
         textureSets = model?.textureSets ?: emptyList()
@@ -10313,7 +10360,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         private const val OWN_MAGIC = "HNCREAT1"
 
         /** How many pixels across the native preview is rendered. */
-        private const val PREVIEW_SIDE = 110
+        private const val PREVIEW_SIDE = HanaSession.PREVIEW_SIDE
 
         /** What is said when some of the artworks shared as HanaCreate had to go as the layered package. */
         private const val OWN_PACKAGE_FALLBACK =

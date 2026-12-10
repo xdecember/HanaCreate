@@ -11,10 +11,20 @@ import io.github.artcraftandroid.procraft.core.NativeStandardPaintSession
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import kotlin.math.cos
-import kotlin.math.min
 import kotlin.math.roundToInt
-import kotlin.math.sin
+
+/** A point of a stroke the pen drew, in the canvas's own pixels. */
+class HanaStrokePoint(val x: Double, val y: Double, val pressure: Double) {
+    fun penSample(timestampNs: ULong) = NativePenSample(
+        x = x,
+        y = y,
+        pressure = pressure.coerceIn(0.0, 1.0),
+        tiltX = 0.0,
+        tiltY = 0.0,
+        azimuthDegrees = 0.0,
+        timestampNs = timestampNs,
+    )
+}
 
 /**
  * The native Standard Paint session Kotlin owns for one artwork, kept in `native.hanacreate` in its
@@ -29,40 +39,41 @@ class HanaSession private constructor(
 ) : AutoCloseable {
     val revision: Long get() = session.documentRevision().toLong()
 
-    /** A ring in the middle of the canvas, so the native render has a stroke to show. */
-    fun paintFirstMark() {
-        val short = min(canvasWidth, canvasHeight).toDouble()
-        val brush = NativeBrushSettings(
-            brushId = 1uL,
-            brushVersion = 1u,
-            diameter = (short / 60.0).coerceAtLeast(4.0),
-            red = 0xFFFFu.toUShort(),
-            green = 0xFFFFu.toUShort(),
-            blue = 0xFFFFu.toUShort(),
-            alpha = 0xFFFFu.toUShort(),
-            blendMode = 0u.toUByte(),
-            deterministicSeed = 7uL,
-        )
-        val radius = short * 0.25
-        val cx = canvasWidth / 2.0
-        val cy = canvasHeight / 2.0
-        fun at(i: Int): NativePenSample {
-            val turn = i / 96.0 * 2.0 * Math.PI
-            return NativePenSample(
-                x = cx + radius * cos(turn),
-                y = cy + radius * sin(turn),
-                pressure = 1.0,
-                tiltX = 0.0,
-                tiltY = 0.0,
-                azimuthDegrees = 0.0,
-                timestampNs = i.toULong() * 4_000_000uL,
-            )
+    /**
+     * The pen's own width is under a pixel in a preview this small, so the stroke is drawn at the least
+     * width that still reads on the card.
+     */
+    private val diameter = (canvasWidth * 1.5 / PREVIEW_SIDE).coerceIn(1.5, 60.0)
+    private var nextStroke = 1uL
+
+    /** Draws [points] into the session as one stroke in the colour [rgb]. False when it did not take it. */
+    fun addStroke(points: List<HanaStrokePoint>, rgb: Int): Boolean = runCatching {
+        if (points.size < 2) return false
+        val id = nextStroke++
+        if (!session.beginStroke(id, brush(rgb), points.first().penSample(0uL))) return false
+        var at = 1uL
+        for (chunk in points.subList(1, points.size).chunked(APPEND_BATCH)) {
+            session.appendSamples(id, chunk.map { it.penSample(at++ * SAMPLE_PERIOD_NS) })
         }
-        if (!session.beginStroke(1uL, brush, at(0))) return
-        session.appendSamples(1uL, (1..96).map(::at))
-        session.endStroke(1uL)
+        session.endStroke(id)
         session.processPendingInput(64u)
+        true
+    }.getOrElse {
+        AppLog.w("HanaCreate", "the native session did not take a stroke", it)
+        false
     }
+
+    private fun brush(rgb: Int) = NativeBrushSettings(
+        brushId = 1uL,
+        brushVersion = 1u,
+        diameter = diameter,
+        red = (((rgb shr 16) and 0xFF) * 257).toUShort(),
+        green = (((rgb shr 8) and 0xFF) * 257).toUShort(),
+        blue = ((rgb and 0xFF) * 257).toUShort(),
+        alpha = 0xFFFFu.toUShort(),
+        blendMode = 0u.toUByte(),
+        deterministicSeed = 7uL,
+    )
 
     /** The session's own render of the whole canvas, at most [maxSide] pixels across. */
     fun previewImage(maxSide: Int): ImageBitmap? {
@@ -91,6 +102,15 @@ class HanaSession private constructor(
 
     companion object {
         const val FILE_NAME = "native.hanacreate"
+
+        /** The pixels the preview is rendered across; the canvas screen shows it at 110 dp. */
+        const val PREVIEW_SIDE = 320
+
+        /** Samples the session takes in one `appendSamples` call, well under its cap. */
+        private const val APPEND_BATCH = 256
+
+        /** The pen's own rate, so the engine gets a smooth course whatever arrived with each event. */
+        private const val SAMPLE_PERIOD_NS = 4_000_000uL
 
         /** The artwork's kept native session, else one started for it. Null when it can't be made. */
         fun openOrCreate(dir: File, width: Int, height: Int, dpi: Int, title: String): HanaSession? = try {
