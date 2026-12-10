@@ -1,6 +1,6 @@
 # HanaCreate Standard Paint and Rendering Architecture
 
-Status: native Standard Paint model, CPU/GPU rendering prototype, bounded tile scheduler, streaming export, and SQLite/HNCREAT1 storage prototypes are implemented and tested. The native editing session is independently usable in Rust. Android still runs the legacy canvas session; the native session is not yet the active Android drawing path.
+Status: native Standard Paint model, CPU/GPU rendering prototype, bounded tile scheduler, streaming export, and SQLite/HNCREAT1 storage prototypes are implemented and tested. The native editing session is independently usable in Rust. Android still runs the legacy canvas session. Kotlin owns one native session per open artwork through `native_session_bridge`, but nothing paints into it and nothing reads its pixels yet.
 
 ## 1. Product contract
 
@@ -258,7 +258,7 @@ and persistence ownership before enabling the UI.
 - Do not require every tile to exist at maximum resolution.
 - Do not force the user to choose a storage engine; keep the file format behind the native storage
   API.
-- Do not connect Android to a half-complete engine merely to demonstrate progress.
+- Do not make the native session the Android drawing path before the input, render and persistence gates pass. Owning a session beside the legacy canvas is allowed; painting into it for the user is not.
 
 ## 11. Verified Android migration boundary (2026-12-10)
 
@@ -277,7 +277,7 @@ The new Rust workspace currently provides:
 - `hanacreate-session`: headless session composing engine, renderer and SQLite.
 - `hanacreate-bridge`: legacy raster/package adapter.
 
-The headless acceptance path is covered by Rust integration tests, including paint -> render -> save -> close -> reopen -> render at a different density. GPU stamp execution is covered by a headless wgpu test. The Rust crates are not yet exposed through the Android UniFFI surface as the active canvas session.
+The headless acceptance path is covered by Rust integration tests, including paint -> render -> save -> close -> reopen -> render at a different density. GPU stamp execution is covered by a headless wgpu test. The Android UniFFI surface exposes `NativeStandardPaintSession`. `CanvasViewModel` opens one for each artwork it opens, keeps it for the artwork's lifetime and closes it when the artwork is left. It has no input and no renderer on Android yet, so the legacy canvas stays the drawing and saving path.
 
 ### Migration constraints found
 
@@ -288,7 +288,7 @@ The headless acceptance path is covered by Rust integration tests, including pai
 
 ### Required Android cutover sequence
 
-1. Add a UniFFI adapter owned by `procraft-core` that exposes a HanaCreate session without leaking Rust implementation types.
+1. Add a UniFFI adapter owned by `procraft-core` that exposes a HanaCreate session without leaking Rust implementation types. Done in `native_session_bridge`; Kotlin owns one session per open artwork.
 2. Map Android MotionEvent samples to logical canvas coordinates and the retained `StrokeSample` fields. Preserve pointer ID, tool type, pressure, tilt, azimuth and monotonic event time.
 3. Make input submission non-blocking and lossless under queue pressure. Kotlin must retain and retry the returned unsent suffix before later events; cancellation and lifecycle teardown must be explicit.
 4. Keep the legacy renderer active only as a controlled fallback or comparison path while native CPU output is validated. Do not draw both engines into the same authoritative artwork.
@@ -298,18 +298,19 @@ The headless acceptance path is covered by Rust integration tests, including pai
 
 ### Device test observation
 
-RMX1971 is online and exposes `emulator-5554` (Android 16, arm64-v8a; Linux kernel 4.9.337+). The Android test script accepts a configurable debug `applicationIdSuffix` and defaults to `.nativetest`, allowing side-by-side installation without touching the existing `com.hanacreate` package or its data. The `com.hanacreate.nativetest` debug APK built successfully for arm64-v8a and installed. scrcpy 5.0.1 created a 1280x800/240 secondary display and requested that package to start; Android logged the activity launch and app process creation without a matching app fatal exception, but the host scrcpy process then exited/timed out while initializing video/audio playback (VA-API/ALSA errors). The activity did not remain foreground during subsequent checks, so visual interaction on the secondary display is not counted as passed. The original `com.hanacreate` installation and data were preserved.
+The separate debug test package is gone. A device check runs on the main package, which now owns the native session beside the legacy canvas, so it exercises the app the user has.
 
-The sidecar still runs the legacy `CanvasSession` drawing route. The new headless `HanaCreateSession` is not yet wired to the Android canvas, so this is an app launch/install smoke test, not proof of native Standard Paint input/rendering on-device. The original `com.hanacreate` version `0.0.7-beta` installation and its data were preserved.
+The Android canvas still runs the legacy `CanvasSession` drawing route. Kotlin owns the native session for each open artwork but gives it no input and no Android renderer, so this proves ownership and lifecycle, not native Standard Paint on-device.
 
 ## 12. Verification and storage benchmark (2026-12-10)
 
 The current native Standard Paint milestone passed the focused test script:
 
-- 91 Rust unit/integration tests passed across document, engine, renderer, session, storage and
-  bridge crates; the GPU stamp-kernel execution and requested-size scanline renderer tests ran.
+- 97 Rust tests passed in one `cargo test --locked` run of the document, engine, renderer, session,
+  storage and bridge crates on 2026-12-10, including the GPU stamp-kernel execution and the
+  requested-size scanline renderer tests.
 - Clippy passed for those six crates with warnings denied.
-- The Android assembleDebug task built and installed the arm64-v8a APK as `com.hanacreate.nativetest`; the existing `com.hanacreate` package has a different signing certificate and was not replaced.
+- The Android assembleDebug task built and installed the arm64-v8a debug APK.
 - The arm64 APK compiled and installed. scrcpy secondary-display launch was attempted, but the interactive host session did not remain active; native Standard Paint has not yet been exercised through Android UI.
 - `cargo test --locked --workspace` was attempted as a broader cross-workspace check, but its cold compile of Naga/wgpu and the legacy engine exceeded the tool window before tests started. It was stopped after targeted HanaCreate tests/clippy had already passed.
 

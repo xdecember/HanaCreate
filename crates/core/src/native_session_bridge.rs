@@ -1,8 +1,8 @@
-//! UniFFI boundary for the independent HanaCreate Standard Paint session.
+//! UniFFI boundary for the HanaCreate Standard Paint session.
 //!
-//! This is intentionally a side-by-side native session, not a replacement for the legacy
-//! CanvasSession. Android can validate the native paint/storage path without routing unrelated
-//! canvas, plugin, export, or gallery features through an unfinished adapter.
+//! Kotlin owns one session per open artwork. It stays side-by-side for now: the legacy
+//! CanvasSession still draws and saves, so canvas, plugin, export and gallery features keep the
+//! path they use.
 
 use hanacreate_document::{
     AffineTransform, BlendMode, BrushId, BrushInput, BrushNode, BrushNodeId, BrushNodeKind, BrushProgram, CanvasExtent,

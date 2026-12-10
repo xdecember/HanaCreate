@@ -49,8 +49,6 @@ val appVersionCode: Int = run {
 // but it can't update a published release; or, with -Pprocraft.unsigned=true, not signed at all.
 val releaseKeystore: String? = providers.environmentVariable("PROCRAFT_KEYSTORE").orNull
 val unsignedRelease: Boolean = providers.gradleProperty("procraft.unsigned").orNull == "true"
-// Optional side-by-side debug identity for device testing without replacing a user's installed app.
-val debugApplicationIdSuffix: String? = providers.gradleProperty("procraft.debugApplicationIdSuffix").orNull
 
 /** rustup's `cargo` (Android Studio may not see rustup's PATH), else `cargo` from PATH; `CARGO` overrides. */
 val cargoExecutable: String = run {
@@ -163,9 +161,6 @@ android {
     }
 
     buildTypes {
-        debug {
-            debugApplicationIdSuffix?.let { applicationIdSuffix = it }
-        }
         release {
             isMinifyEnabled = true
             isShrinkResources = true

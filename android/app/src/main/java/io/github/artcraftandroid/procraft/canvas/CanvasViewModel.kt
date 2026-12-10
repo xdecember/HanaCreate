@@ -196,6 +196,9 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     var session: CanvasSession? = null
         private set
 
+    /** The native Standard Paint session held beside [session]; the legacy canvas still draws. */
+    private var hanaSession: HanaSession? = null
+
     /** Frosted panels open over the canvas, for the engine to blur what is behind them. */
     val backdrops = io.github.artcraftandroid.procraft.ui.Backdrops { regions, windows -> session?.setGlass(regions, windows) }
 
@@ -3450,7 +3453,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             s.onSuccess {
                 val m = it.openingViewMatrix(windowPx.width.toUInt(), windowPx.height.toUInt())
                 galleryZoom = cell?.let { c -> GalleryZoom(c, canvasPlace(it, m), opening = true, turns = a.turns) }
-                start(it, a.dir, brushesLoaded = true)
+                start(it, a.dir, brushesLoaded = true, hana = withContext(Dispatchers.IO) { openHanaSession(it, a.dir) })
                 then?.invoke()
             }.onFailure { message = "This artwork can't be opened." }
         }
@@ -3723,6 +3726,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         // a plugin's panel goes with the artwork it was open over
         closePluginPanel()
         val lapse = timeLapse
+        val hana = hanaSession
+        hanaSession = null
         session = null
         wideColorWindow = false
         artworkDir = null
@@ -3737,6 +3742,10 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                     s.stopAutosave()
                     // its memory free at once, not when the object is collected
                     s.releaseCanvas()
+                    hana?.let {
+                        runCatching { it.close() }
+                        AppLog.i("HanaCreate", "native session closed")
+                    }
                     // the frames it recorded made into one more video, their pictures then gone, as
                     // the artwork file keeps a time-lapse
                     lapse?.let {
@@ -4043,7 +4052,13 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         if (!s.openBrushes(brushesDir.path)) brushPrefs.getString(BRUSH_CHANGES, null)?.let { s.applyBrushChanges(it) }
     }
 
-    private fun start(s: CanvasSession, dir: File, brushesLoaded: Boolean = false) {
+    private fun openHanaSession(s: CanvasSession, dir: File): HanaSession? {
+        val info = s.info()
+        return HanaSession.openOrCreate(dir, info.width.toInt(), info.height.toInt(), info.dpi.toInt(), s.name())
+            ?.also { AppLog.i("HanaCreate", "native session open at ${it.file.path}, revision ${it.revision}") }
+    }
+
+    private fun start(s: CanvasSession, dir: File, brushesLoaded: Boolean = false, hana: HanaSession? = null) {
         // Gradient Map maps by the library
         s.useGradients(gradientLibrary)
         // the canvas's colours are P3 or sRGB numbers: the colour panel and swatches follow
@@ -4066,6 +4081,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         if (!brushesLoaded) loadBrushes(s)
         s.useColourHistory(colourHistory)
         session = s
+        hanaSession = hana
         val model = s.modelInfo()
         modelOpen = model != null
         textureSets = model?.textureSets ?: emptyList()
