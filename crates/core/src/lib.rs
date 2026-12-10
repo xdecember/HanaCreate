@@ -76,10 +76,17 @@ mod pacing;
 mod palettes;
 mod pick;
 mod pickers;
+#[cfg(target_os = "android")]
+mod preload_policy;
 /// A picker plugin's picture compiled: whose it is, its code, the keys it reads its controls by.
 pub(crate) type PickerProgram = (String, Arc<str>, Option<Arc<[String]>>, Arc<procraft_gpu::PictureProgram>);
 #[cfg(test)]
 mod heavy_tests;
+mod native_file;
+mod native_session_bridge;
+pub use native_session_bridge::{
+    NativeBrushSettings, NativeHistoryEntry, NativePenSample, NativeSessionBridgeError, NativeStandardPaintSession,
+};
 mod paper_picture;
 mod plugin_artwork;
 mod plugin_brushes;
@@ -175,7 +182,7 @@ pub use brush_files::{
     ReadBrushes, is_brush_zip, read_any_brushes, read_brushes, read_brushes_file, read_brushes_from,
 };
 pub use brush_libraries::BrushLibraryInfo;
-pub use brush_library::{brush_drop_copies, prepare_brushes};
+pub use brush_library::{brush_drop_copies, prepare_brushes, prepare_brushes_bounded};
 pub use brushes::{BrushInfo, BrushSetInfo, HoverFill, RecentBrush, brush_previews_kept};
 pub use clipboard::{COPY_PIXELS_A_METRE, copy_straight, picture_png, write_copy_png};
 pub use colour::{

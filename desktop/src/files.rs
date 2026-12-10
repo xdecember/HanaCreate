@@ -533,6 +533,7 @@ pub fn pick_artwork_files(more: &[&str]) -> Option<Vec<PathBuf>> {
     let artworks = [
         "procraft",
         "procreate",
+        "hanacreate",
         "psd",
         "psb",
         "pdf",
@@ -556,23 +557,36 @@ pub fn pick_artwork_files(more: &[&str]) -> Option<Vec<PathBuf>> {
     dialog().set_title("Import").add_filter("Artworks and models", &all).pick_files()
 }
 
+/// An artwork read from a file: it, the package its time-lapse is taken from (a ProCraft one),
+/// and the native `.hanacreate` file it is kept in, which its saves go back into.
+pub struct Opened {
+    pub session: Arc<CanvasSession>,
+    pub package: Option<PathBuf>,
+    pub native: Option<PathBuf>,
+}
+
 /// The artwork in the files `paths` (picked, or dropped on the gallery): a layered package, a
 /// PSD, a PDF, a picture as a one-layer artwork, or a model to paint on with the other files
 /// beside it.
-pub fn open_artwork_files(paths: Vec<PathBuf>) -> Option<(Arc<CanvasSession>, Option<PathBuf>)> {
+pub fn open_artwork_files(paths: Vec<PathBuf>) -> Option<Opened> {
     // a model among them takes the rest as the files picked with it
     if let Some(model) = paths.iter().find(|p| is_model_file(p)) {
-        return open_model(model, &paths).map(|s| (s, None)).map_err(|e| tell_later("Can't open the model", &e)).ok();
+        let opened = open_model(model, &paths);
+        return opened
+            .map(|session| Opened { session, package: None, native: None })
+            .map_err(|e| tell_later("Can't open the model", &e))
+            .ok();
     }
     let path = paths.into_iter().next()?;
     let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let extension = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     // a model's artwork opens from where it is unpacked, and is kept as any new artwork is
     if procraft_core::zip_file_kind(path.to_string_lossy().into_owned()) == procraft_core::ZipKind::ModelArtwork {
-        let opened = open_model_artwork(&path).map(|s| (s, None));
+        let opened = open_model_artwork(&path).map(|session| Opened { session, package: None, native: None });
         return opened.map_err(|e| tell_later("Can't open the model", &e)).ok();
     }
     let opened = match extension.as_str() {
+        "hanacreate" => CanvasSession::open_hanacreate(path.to_string_lossy().into_owned()).map_err(|e| e.to_string()),
         "psd" | "psb" => open_psd(&path, &name),
         "pdf" => open_pdf(&path, &name),
         "png" => read_png(&path).map(|image| CanvasSession::from_image(image, name)),
@@ -586,8 +600,15 @@ pub fn open_artwork_files(paths: Vec<PathBuf>) -> Option<(Arc<CanvasSession>, Op
         _ => CanvasSession::open_package(path.to_string_lossy().into_owned()).map_err(|e| e.to_string()),
     };
     // a package brings its time-lapse too
+    let native = native_file(&path);
     let package = matches!(extension.as_str(), "procraft" | "procreate").then_some(path);
-    opened.map(|s| (s, package)).map_err(|e| tell_later("Can't open the file", &e)).ok()
+    opened.map(|session| Opened { session, package, native }).map_err(|e| tell_later("Can't open the file", &e)).ok()
+}
+
+/// The native `.hanacreate` file `path` is, which the artwork opened from it saves back into; none
+/// for any other kind, whose artwork is new here and saves where it is told.
+fn native_file(path: &Path) -> Option<PathBuf> {
+    (extension_of(path) == NATIVE_EXTENSION).then(|| path.to_path_buf())
 }
 
 /// The model's artwork in file `path`, unpacked beside the other things opened from files.
@@ -741,28 +762,61 @@ pub fn about() {
 /// was): written on a thread of its own (a large one takes seconds), the interface told when it
 /// is ([`Interface::saved_as`]).
 pub fn save(session: &Arc<CanvasSession>, ui: &mut Interface, ask: bool) {
-    let path = match ui.path.clone().filter(|_| !ask) {
+    let path = match saved_path(ui.path.clone(), ask) {
         Some(p) => p,
         None => {
             let Some(p) = dialog()
                 .set_title("Save")
+                .add_filter("HanaCreate artwork", &[NATIVE_EXTENSION])
                 .add_filter("ProCraft artwork", &["procraft"])
                 .set_file_name(format!("{}.procraft", session.name()))
                 .save_file()
             else {
                 return;
             };
-            with_extension(p, "procraft")
+            keep_saved_kind(p)
         }
     };
     let edits = session.edits();
-    let time_lapse = ui.artwork_dir.as_deref().map(crate::timelapse::for_package);
     let (session, (done, saved)) = (Arc::clone(session), std::sync::mpsc::channel());
+    // a HanaCreate artwork keeps its generations in one package, so it is saved its own way
+    if extension_of(&path) == NATIVE_EXTENSION {
+        write_meanwhile(true, move || {
+            let written = session
+                .export_hanacreate(path.to_string_lossy().into_owned(), KEPT_GENERATIONS)
+                .map(|generations| log::info!("saved {} generations", generations))
+                .map(|()| (path, edits))
+                .map_err(|e| e.to_string());
+            let _ = done.send(written);
+        });
+        ui.saving = Some(saved);
+        return;
+    }
+    let time_lapse = ui.artwork_dir.as_deref().map(crate::timelapse::for_package);
     write_meanwhile(true, move || {
         let written = session.export_package(path.to_string_lossy().into_owned(), seed(), time_lapse);
         let _ = done.send(written.map(|()| (path, edits)).map_err(|e| e.to_string()));
     });
     ui.saving = Some(saved);
+}
+
+/// Where a save writes without asking: the file the artwork was opened from or last saved to (a
+/// `.hanacreate` package of its own, for one opened from such a file); none where there is none yet,
+/// or when the Save asks (Save As).
+fn saved_path(path: Option<PathBuf>, ask: bool) -> Option<PathBuf> {
+    path.filter(|_| !ask)
+}
+
+/// A HanaCreate artwork's extension: one package of generations.
+const NATIVE_EXTENSION: &str = "hanacreate";
+
+/// Generations a HanaCreate artwork keeps: the newest this many, and every labeled one.
+const KEPT_GENERATIONS: u32 = 8;
+
+/// `path`, ending in `.procraft` when it names no kind of artwork: the kind the user picked, or
+/// typed, is kept.
+fn keep_saved_kind(path: PathBuf) -> PathBuf {
+    if extension_of(&path).is_empty() { path.with_extension("procraft") } else { path }
 }
 
 /// Writes the artwork as `format` where the user picks, its card showing how far it has come;
@@ -1224,6 +1278,23 @@ fn seed() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_native_file_opened_is_where_its_saves_go_back_to() {
+        let path = PathBuf::from("/artworks/study.hanacreate");
+        let remembered = native_file(&path);
+        assert_eq!(remembered, Some(path.clone()), "a .hanacreate file is the package its artwork lives in");
+        assert_eq!(saved_path(remembered, false), Some(path.clone()), "Save goes back there without asking");
+        assert_eq!(saved_path(Some(path), true), None, "Save As still asks");
+
+        assert_eq!(
+            native_file(Path::new("/artworks/STUDY.HanaCreate")),
+            Some(PathBuf::from("/artworks/STUDY.HanaCreate"))
+        );
+        assert_eq!(native_file(Path::new("/artworks/study.psd")), None, "a PSD opens as a new artwork");
+        assert_eq!(native_file(Path::new("/artworks/study")), None);
+        assert_eq!(saved_path(None, false), None, "an artwork never saved asks where to go");
+    }
 
     #[test]
     fn a_new_artwork_records_its_time_lapse_as_its_preset_says() {

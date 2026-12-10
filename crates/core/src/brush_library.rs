@@ -485,17 +485,36 @@ pub fn brush_drop_copies(from: u32, to: u32) -> bool {
 /// is held already or there is none. Slow with many brushes brought in: call it off the main thread.
 #[uniffi::export]
 pub fn prepare_brushes(dir: String) {
-    // the brushes the app comes with first, kept or not
+    prepare_brushes_with_limit(dir, None);
+}
+
+#[uniffi::export]
+pub fn prepare_brushes_bounded(dir: String, max_library_bytes: u64) -> bool {
+    prepare_brushes_with_limit(dir, Some(max_library_bytes))
+}
+
+fn within_preload_budget(bytes: u64, limit: u64) -> bool {
+    bytes <= limit
+}
+
+fn prepare_brushes_with_limit(dir: String, max_library_bytes: Option<u64>) -> bool {
     crate::stock_library::prepare();
     crate::big_pictures::use_folder(std::path::Path::new(&dir));
     let library = crate::brush_libraries::file_in_use(std::path::Path::new(&dir));
     if holds(&LAST_LIBRARY, &library) || !library.is_file() {
-        return;
+        return true;
+    }
+    if max_library_bytes.is_some_and(|limit| {
+        std::fs::metadata(&library).map_or(true, |metadata| !within_preload_budget(metadata.len(), limit))
+    }) {
+        return false;
     }
     let started = std::time::Instant::now();
-    if CanvasSession::new(1, 1).load_library_file(&library, true) {
+    let loaded = CanvasSession::new(1, 1).load_library_file(&library, true);
+    if loaded {
         log::info!("the brushes read ahead in {} ms", started.elapsed().as_millis());
     }
+    loaded
 }
 
 /// The sets of the library kept in `json` (see [`CanvasSession::load_brush_library`]), the pictures
@@ -2065,6 +2084,18 @@ impl CanvasSession {
         entry.origins.insert(0, from);
         st.move_brush_refs(|(rs, ri)| Some(if rs == s { (rs, ri + 1) } else { (rs, ri) }));
         Some(set)
+    }
+}
+
+#[cfg(test)]
+mod preload_budget {
+    use super::within_preload_budget;
+
+    #[test]
+    fn admits_only_library_files_within_the_configured_byte_limit() {
+        assert!(within_preload_budget(0, 32 * 1024 * 1024));
+        assert!(within_preload_budget(32 * 1024 * 1024, 32 * 1024 * 1024));
+        assert!(!within_preload_budget(32 * 1024 * 1024 + 1, 32 * 1024 * 1024));
     }
 }
 

@@ -107,7 +107,7 @@ struct Importing {
 /// An artwork coming in: read, then (a package's) its time-lapse taken into its new folder, both
 /// off the window's thread (a long time-lapse is hundreds of videos, every frame decoded).
 enum ImportStage {
-    Reading(std::thread::JoinHandle<Option<(Arc<CanvasSession>, Option<std::path::PathBuf>)>>),
+    Reading(std::thread::JoinHandle<Option<files::Opened>>),
     TakingTimeLapse(std::thread::JoinHandle<()>, Arc<CanvasSession>, String),
 }
 
@@ -1026,7 +1026,7 @@ impl App {
                     let dir = self.gallery.store.new_folder(folder);
                     // its time-lapse made as the preset says
                     files::keep_preset_time_lapse(&preset, &dir);
-                    self.open_artwork(session, dir);
+                    self.open_artwork(session, dir, None);
                     self.ui.started_new();
                 }
             }
@@ -1036,7 +1036,7 @@ impl App {
                     let session = CanvasSession::new(w, h);
                     session.set_new_profile(procraft_core::P3.into());
                     let dir = self.gallery.store.new_folder(folder);
-                    self.open_artwork(session, dir);
+                    self.open_artwork(session, dir, None);
                     self.ui.started_new();
                 }
             }
@@ -1050,7 +1050,7 @@ impl App {
                         session.set_new_profile(procraft_core::P3.into());
                         if session.attach_plugin_canvas(kind, canvas) {
                             let dir = self.gallery.store.new_folder(folder);
-                            self.open_artwork(session, dir);
+                            self.open_artwork(session, dir, None);
                             self.ui.started_new();
                         }
                     }
@@ -1148,7 +1148,7 @@ impl App {
         }
     }
 
-    fn open_artwork(&mut self, session: Arc<CanvasSession>, dir: String) {
+    fn open_artwork(&mut self, session: Arc<CanvasSession>, dir: String, native: Option<std::path::PathBuf>) {
         // a plugin's own artwork goes to its plugin (on); else it shows what it last drew
         if session.plugin_kind().is_some() && !session.open_plugin_artwork(self.ui.plugins_shared()) {
             log::warn!("an artwork of a plugin's that isn't on opened as what it last drew");
@@ -1157,7 +1157,8 @@ impl App {
         // kept saved as it changes, as the tablet's
         Arc::clone(&session).start_autosave(dir.clone());
         self.artwork = Some(dir);
-        self.ui.path = None;
+        // a `.hanacreate` file opened is where this artwork's saves go back to, generations and all
+        self.ui.path = native;
         self.ui.saved_edits = session.edits();
         self.show(session);
     }
@@ -1275,13 +1276,13 @@ impl App {
         }
         match read {
             Ok(session) if shared_as.is_some() => {
-                self.open_artwork(session, dir);
+                self.open_artwork(session, dir, None);
                 self.share_once_made = shared_as;
             }
             Ok(session) => {
                 let cell = self.gallery.picture_of(&dir);
                 let turns = session.shown_turns();
-                self.open_artwork(Arc::clone(&session), dir);
+                self.open_artwork(Arc::clone(&session), dir, None);
                 // the gallery zooms into its picture
                 if let (Some(cell), Some(screen)) = (cell, &self.screen) {
                     let size = screen.window.inner_size();
@@ -1304,7 +1305,7 @@ impl App {
         match read {
             Ok(session) => {
                 let dir = self.gallery.store.new_folder(folder);
-                self.open_artwork(session, dir);
+                self.open_artwork(session, dir, None);
                 self.ui.started_new();
             }
             Err(e) => files::tell("Can't open the picture", &e),
@@ -1315,12 +1316,13 @@ impl App {
     fn imported(&mut self) {
         let Some(importing) = self.importing.take_if(|i| i.stage.is_finished()) else { return };
         let Importing { since, stage, folder, rest } = importing;
-        let (session, dir) = match stage {
+        let (session, dir, native) = match stage {
             ImportStage::Reading(reading) => {
-                let Ok(Some((session, package))) = reading.join() else {
+                let Ok(Some(opened)) = reading.join() else {
                     self.importing = Importing::next(rest, folder);
                     return;
                 };
+                let files::Opened { session, package, native } = opened;
                 if self.session.is_some() && !self.leave_artwork() {
                     return;
                 }
@@ -1333,16 +1335,16 @@ impl App {
                     self.importing = Some(Importing { since, stage, folder, rest });
                     return;
                 }
-                (session, dir)
+                (session, dir, native)
             }
             ImportStage::TakingTimeLapse(taking, session, dir) => {
                 let _ = taking.join();
-                (session, dir)
+                (session, dir, None)
             }
         };
         // a model is a new artwork painting on it
         let model = session.model_info().is_some();
-        self.open_artwork(session, dir);
+        self.open_artwork(session, dir, native);
         if model {
             self.ui.started_new();
         }
@@ -1572,7 +1574,7 @@ impl App {
                 }
                 let info = session.info();
                 let dir = self.gallery.store.new_folder(self.artwork_folder());
-                self.open_artwork(CanvasSession::new(info.width, info.height), dir);
+                self.open_artwork(CanvasSession::new(info.width, info.height), dir, None);
                 self.ui.started_new();
                 None
             }

@@ -21,6 +21,11 @@ workspace = true
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 procraft-engine = { workspace = true }
 procraft-gpu = { workspace = true }
+# the native .hanacreate package: layer pixels as a HanaCreate document, and back
+hanacreate-bridge = { path = "../hanacreate-bridge" }
+hanacreate-document = { path = "../hanacreate-document" }
+hanacreate-storage = { path = "../hanacreate-storage" }
+hanacreate-session = { path = "../hanacreate-session" }
 log = { workspace = true }
 thiserror = { workspace = true }
 # waits for the GPU to say whether the window's surface took its configuration
