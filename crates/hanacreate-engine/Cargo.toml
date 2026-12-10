@@ -1,0 +1,19 @@
+[package]
+name = "hanacreate-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+license.workspace = true
+description = "HanaCreate-owned document editing transactions and undo history"
+
+[dependencies]
+hanacreate-document = { path = "../hanacreate-document" }
+sha2 = "0.10.9"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+hanacreate-renderer = { path = "../hanacreate-renderer" }
+hanacreate-storage = { path = "../hanacreate-storage" }

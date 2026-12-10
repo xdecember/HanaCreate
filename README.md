@@ -4,12 +4,11 @@
 
 # HanaCreate
 
-HanaCreate is FOSS (Free and Open-Source Software) digital painting app for Android tablets Windows and Linux.
-In currently devlopment focusing on Android tablets. its own Rust drawing engine and GPU renderer, with a Kotlin and Jetpack Compose interface on Android from ProCraft.
+HanaCreate is a free and open-source digital painting app for Android tablets, Windows and Linux. Android tablets are the first target. The current app uses a ProCraft-derived Rust drawing engine and GPU renderer with a Kotlin and Jetpack Compose interface. HanaCreate-owned document, editing and renderer-policy crates are now being built to replace that engine while retaining the useful ProCraft-inspired drawing workflow.
 
-This repository forked frrom [artcraft-android/procraft](https://github.com/artcraft-android/procraft). HanaCreate is product name used for this fork. Some Rust crate names, Android and iPad package namespaces, build properties, and inherited files still use ProCraft repository.
+The repository keeps its ProCraft-derived history for provenance. HanaCreate is developed as its own product and does not routinely merge upstream branches. Useful upstream changes are fetched as individual PR references or commits, reviewed, then reimplemented or selectively ported. Legacy crate names, Android namespaces and build properties are still being migrated.
 
-**Project status:** active development (If not lazy). The Android app and shared drawing engine contain working painting and editing features. Import compatibility, cross-platform validation, packaging, and product infrastructure are still in progress.
+**Project status:** active development. The existing Android app has working painting and editing features, but it still runs the legacy ProCraft-derived engine. The new HanaCreate document model, transaction engine and renderer memory policy pass their current host tests. They are not connected to the app drawing path yet. Native .hanacreate saving, the tiled GPU renderer, cross-platform qualification and standalone release infrastructure remain in progress.
 
 ## Project links and availability
 
@@ -86,7 +85,8 @@ The importer preserves the source `.clip` archive when it is within the current 
 
 ## Work in progress
 
-- Native HanaCreate document architecture and file format.
+- Native HanaCreate document architecture and .hanacreate file format. The first HNCREAT1 package prototype lives in HanaVeronica and is not yet connected to the app save path.
+- HanaCreate-owned document, editing and renderer-policy crates. The existing app still uses the legacy engine until the new renderer and UI adapter pass migration gates.
 - Complete 3D painting workflows and validation for OBJ and USDZ models.
 - Lossless vector editing and raster/vector hybrid layers.
 - CLIP BrushStyle and effector-graph integration.
@@ -161,9 +161,12 @@ Some GPU tests require a compatible graphics device. Device-specific Android and
 
 | Path | Contents |
 |---|---|
-| `crates/engine` | Document model, brush model, stroke processing, file formats, and geometry. |
-| `crates/gpu` | GPU canvas, rendering, compositing, and 3D scene support. |
-| `crates/core` | Shared application behavior, gallery, editing tools, exports, plugins, and time-lapse storage. |
+| `crates/hanacreate-document` | HanaCreate-owned document graph, canvas extents, layer content and blend-mode IDs. |
+| `crates/hanacreate-engine` | HanaCreate-owned editing transactions and undo/redo. |
+| `crates/hanacreate-renderer` | Nonzero memory budgets and tile-residency admission policy. GPU integration is not connected yet. |
+| `crates/engine` | Legacy ProCraft-derived document, brush, stroke, import/export and geometry code. |
+| `crates/gpu` | Legacy ProCraft-derived GPU canvas, rendering, compositing and 3D scene support. |
+| `crates/core` | Legacy shared app behavior, gallery, editing tools, exports, plugins and time-lapse storage. |
 | `android` | Android application and Gradle build. |
 | `desktop` | Windows and Linux desktop application. |
 | `ios` | iPad application and build scripts. |
@@ -173,6 +176,8 @@ Some GPU tests require a compatible graphics device. Device-specific Android and
 ## Documentation
 
 - [Architecture and implementation status](docs/HANACREATE_ARCHITECTURE.md)
+- [Native engine rewrite plan](docs/HANACREATE_ENGINE_REWRITE_PLAN.md)
+- [Native .hanacreate package format](docs/HANACREATE_FORMAT.md)
 - [Plugin development](docs/plugins.md)
 - [Startup resource preparation](docs/STARTUP_RESOURCE_ADMISSION_AND_PRELOAD.md)
 - [Third-party notices](NOTICE)

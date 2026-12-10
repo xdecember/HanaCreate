@@ -1,0 +1,16 @@
+[package]
+name = "hanacreate-bridge"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+license.workspace = true
+description = "Layer pixels as a native HanaCreate document and back"
+
+[dependencies]
+hanacreate-document = { path = "../hanacreate-document" }
+hanacreate-engine = { path = "../hanacreate-engine" }
+hanacreate-storage = { path = "../hanacreate-storage" }
+
+[lints]
+workspace = true

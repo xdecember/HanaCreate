@@ -1,0 +1,14 @@
+# Vendored from HanaVeronica by tools/sync-hanaveronica.sh. Do not edit here.
+# The pinned source commit and per-file digests are in PIN.
+[workspace]
+members = ["crates/hv-identity", "crates/hanacreate-format"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "UNLICENSED"
+
+[workspace.dependencies]
+sha2 = "=0.10.9"
+zstd = "=0.13.4"

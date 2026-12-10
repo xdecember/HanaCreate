@@ -1,0 +1,23 @@
+[package]
+name = "hanacreate-storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+license.workspace = true
+description = "Native .hanacreate packages: manifest schema, save generations, object packing and atomic publication"
+
+[dependencies]
+hanacreate-document = { path = "../hanacreate-document" }
+hanacreate-format = { path = "../../vendor/hanaveronica/crates/hanacreate-format" }
+hv-identity = { path = "../../vendor/hanaveronica/crates/hv-identity" }
+serde.workspace = true
+serde_json.workspace = true
+rusqlite = { version = "0.39", default-features = false, features = ["blob"] }
+sha2 = "0.10.9"
+
+[target.'cfg(target_os = "android")'.dependencies]
+rusqlite = { version = "0.39", default-features = false, features = ["blob", "bundled"] }
+
+[lints]
+workspace = true

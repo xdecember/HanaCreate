@@ -1,0 +1,655 @@
+//! SQLite-backed working document store. Immutable content objects and revision metadata are
+//! committed atomically. Large objects can be streamed directly into SQLite incremental BLOB I/O.
+
+use super::{StorageError, collect_content_digests};
+use hanacreate_document::{ContentId, DigestAlgorithm, Document};
+use rusqlite::{Connection, OptionalExtension, params};
+use sha2::{Digest, Sha256};
+use std::io::{Read, Write};
+use std::path::Path;
+
+const SCHEMA_VERSION: i64 = 1;
+const COPY_BUFFER_BYTES: usize = 64 * 1024;
+const MAX_SQLITE_BLOB_BYTES: u64 = 1_000_000_000;
+
+/// Supplies immutable object bytes without requiring the storage layer to materialize them.
+pub trait StreamObjectSource {
+    fn object_len(&self, id: ContentId) -> Result<u64, StorageError>;
+    fn write_object(&self, id: ContentId, output: &mut dyn Write) -> Result<(), StorageError>;
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SqliteRevision {
+    pub id: i64,
+    pub parent_id: Option<i64>,
+    pub document_revision: u64,
+    pub saved_at_unix_ms: u64,
+    pub label: Option<String>,
+    pub document: Document,
+    pub object_bytes: u64,
+}
+
+/// Lightweight history-list row. It deliberately excludes the serialized document graph and
+/// object payloads so a Version History panel can list many revisions without loading them.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SqliteRevisionSummary {
+    pub id: i64,
+    pub parent_id: Option<i64>,
+    pub document_revision: u64,
+    pub saved_at_unix_ms: u64,
+    pub label: Option<String>,
+    pub object_bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SqliteSaveReport {
+    pub revision_id: i64,
+    pub objects_inserted: usize,
+    pub objects_reused: usize,
+    pub streamed_bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SqliteMetrics {
+    pub revisions: u64,
+    pub unique_objects: u64,
+    pub unique_object_bytes: u64,
+    pub database_pages: u64,
+    pub page_size: u64,
+}
+
+pub struct SqliteDocumentStore {
+    connection: Connection,
+}
+
+impl SqliteDocumentStore {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
+        let connection = Connection::open(path)?;
+        Self::initialize(connection, true)
+    }
+
+    pub fn open_in_memory() -> Result<Self, StorageError> {
+        Self::initialize(Connection::open_in_memory()?, false)
+    }
+
+    fn initialize(connection: Connection, file_backed: bool) -> Result<Self, StorageError> {
+        connection.pragma_update(None, "foreign_keys", "ON")?;
+        connection.pragma_update(None, "synchronous", "NORMAL")?;
+        if file_backed {
+            connection.pragma_update(None, "journal_mode", "WAL")?;
+        }
+        connection.execute_batch(
+            "BEGIN IMMEDIATE;
+             CREATE TABLE IF NOT EXISTS store_meta (
+                 key TEXT PRIMARY KEY NOT NULL,
+                 value INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS objects (
+                 row_id INTEGER PRIMARY KEY,
+                 object_id BLOB NOT NULL UNIQUE CHECK(length(object_id) = 32),
+                 payload BLOB NOT NULL,
+                 byte_length INTEGER NOT NULL CHECK(byte_length >= 0)
+             );
+             CREATE TABLE IF NOT EXISTS revisions (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 parent_id INTEGER REFERENCES revisions(id) ON DELETE SET NULL,
+                 document_revision INTEGER NOT NULL,
+                 saved_at_unix_ms INTEGER NOT NULL,
+                 label TEXT,
+                 document_json BLOB NOT NULL,
+                 object_bytes INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS revision_objects (
+                 revision_id INTEGER NOT NULL REFERENCES revisions(id) ON DELETE CASCADE,
+                 object_id BLOB NOT NULL REFERENCES objects(object_id) ON DELETE RESTRICT,
+                 PRIMARY KEY(revision_id, object_id)
+             );
+             CREATE INDEX IF NOT EXISTS revisions_parent_idx ON revisions(parent_id);
+             INSERT OR IGNORE INTO store_meta(key, value) VALUES('schema_version', 1);
+             COMMIT;",
+        )?;
+        let schema: i64 =
+            connection.query_row("SELECT value FROM store_meta WHERE key='schema_version'", [], |row| row.get(0))?;
+        if schema != SCHEMA_VERSION {
+            return Err(StorageError::Manifest(format!("unsupported SQLite document schema {schema}")));
+        }
+        Ok(Self { connection })
+    }
+
+    pub fn save(
+        &mut self,
+        document: &Document,
+        source: &dyn StreamObjectSource,
+        saved_at_unix_ms: u64,
+        label: Option<&str>,
+    ) -> Result<SqliteSaveReport, StorageError> {
+        document.validate()?;
+        let mut object_ids = std::collections::BTreeSet::new();
+        collect_content_digests(document, &mut object_ids)?;
+        let json = serde_json::to_vec(document).map_err(|error| StorageError::Manifest(error.to_string()))?;
+        let transaction = self.connection.transaction()?;
+        let parent_id: Option<i64> = transaction
+            .query_row("SELECT value FROM store_meta WHERE key='current_revision'", [], |row| row.get(0))
+            .optional()?;
+        let mut inserted = 0usize;
+        let mut reused = 0usize;
+        let mut streamed_bytes = 0u64;
+        let mut object_bytes = 0u64;
+        for digest in &object_ids {
+            let id = ContentId::new(DigestAlgorithm::Sha256, *digest);
+            let existing: Option<i64> = transaction
+                .query_row("SELECT byte_length FROM objects WHERE object_id=?1", params![digest.as_slice()], |row| {
+                    row.get(0)
+                })
+                .optional()?;
+            if let Some(length) = existing {
+                object_bytes = object_bytes.saturating_add(u64::try_from(length).unwrap_or(0));
+                reused += 1;
+                continue;
+            }
+            let length = source.object_len(id)?;
+            if length > MAX_SQLITE_BLOB_BYTES {
+                return Err(StorageError::Manifest("object exceeds SQLite's configured 1 GB BLOB limit".into()));
+            }
+            let sqlite_length = i64::try_from(length)
+                .map_err(|_| StorageError::Manifest("object exceeds SQLite's BLOB size limit".into()))?;
+            transaction.execute(
+                "INSERT INTO objects(object_id, payload, byte_length) VALUES(?1, zeroblob(?2), ?2)",
+                params![digest.as_slice(), sqlite_length],
+            )?;
+            let row_id = transaction.last_insert_rowid();
+            let written = if length == 0 {
+                let hash: [u8; 32] = Sha256::digest([]).into();
+                if hash != *digest {
+                    return Err(StorageError::DigestMismatch(id));
+                }
+                0
+            } else {
+                let blob = transaction.blob_open("main", "objects", "payload", row_id, false)?;
+                let mut writer = HashingBlobWriter::new(blob);
+                source.write_object(id, &mut writer)?;
+                let written = writer.bytes_written;
+                let hash: [u8; 32] = writer.hasher.finalize().into();
+                if written != length {
+                    return Err(StorageError::StreamLengthMismatch { expected: length, written });
+                }
+                if hash != *digest {
+                    return Err(StorageError::DigestMismatch(id));
+                }
+                written
+            };
+            inserted += 1;
+            streamed_bytes = streamed_bytes.saturating_add(written);
+            object_bytes = object_bytes.saturating_add(written);
+        }
+        let parent_document_revision = match parent_id {
+            Some(id) => transaction
+                .query_row("SELECT document_revision FROM revisions WHERE id=?1", params![id], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .optional()?,
+            None => None,
+        };
+        let document_revision = i64::try_from(document.revision)
+            .map_err(|_| StorageError::Manifest("document revision exceeds SQLite integer range".into()))?;
+        if let Some(previous) = parent_document_revision
+            && document_revision < previous
+        {
+            return Err(StorageError::RevisionWentBack {
+                stored: u64::try_from(previous).unwrap_or(0),
+                next: document.revision,
+            });
+        }
+        let saved_at = i64::try_from(saved_at_unix_ms)
+            .map_err(|_| StorageError::Manifest("timestamp exceeds SQLite integer range".into()))?;
+        let object_bytes_sql = i64::try_from(object_bytes)
+            .map_err(|_| StorageError::Manifest("object storage size exceeds SQLite integer range".into()))?;
+        transaction.execute(
+            "INSERT INTO revisions(parent_id, document_revision, saved_at_unix_ms, label, document_json, object_bytes)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+            params![parent_id, document_revision, saved_at, label, json, object_bytes_sql],
+        )?;
+        let revision_id = transaction.last_insert_rowid();
+        {
+            let mut statement =
+                transaction.prepare("INSERT INTO revision_objects(revision_id, object_id) VALUES(?1, ?2)")?;
+            for digest in &object_ids {
+                statement.execute(params![revision_id, digest.as_slice()])?;
+            }
+        }
+        transaction.execute(
+            "INSERT INTO store_meta(key, value) VALUES('current_revision', ?1)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![revision_id],
+        )?;
+        transaction.commit()?;
+        Ok(SqliteSaveReport { revision_id, objects_inserted: inserted, objects_reused: reused, streamed_bytes })
+    }
+
+    pub fn current(&self) -> Result<Option<SqliteRevision>, StorageError> {
+        let id: Option<i64> = self
+            .connection
+            .query_row("SELECT value FROM store_meta WHERE key='current_revision'", [], |row| row.get(0))
+            .optional()?;
+        id.map(|id| self.revision(id)).transpose()
+    }
+
+    pub fn revision(&self, id: i64) -> Result<SqliteRevision, StorageError> {
+        let (parent_id, document_revision, saved_at, label, json, object_bytes): (
+            Option<i64>,
+            i64,
+            i64,
+            Option<String>,
+            Vec<u8>,
+            i64,
+        ) = self.connection.query_row(
+            "SELECT parent_id, document_revision, saved_at_unix_ms, label, document_json, object_bytes
+             FROM revisions WHERE id=?1",
+            params![id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+        )?;
+        let document: Document =
+            serde_json::from_slice(&json).map_err(|error| StorageError::Manifest(error.to_string()))?;
+        document.validate()?;
+        Ok(SqliteRevision {
+            id,
+            parent_id,
+            document_revision: u64::try_from(document_revision).unwrap_or(0),
+            saved_at_unix_ms: u64::try_from(saved_at).unwrap_or(0),
+            label,
+            document,
+            object_bytes: u64::try_from(object_bytes).unwrap_or(0),
+        })
+    }
+
+    pub fn revisions(&self) -> Result<Vec<SqliteRevision>, StorageError> {
+        let mut statement = self.connection.prepare("SELECT id FROM revisions ORDER BY id DESC")?;
+        let ids = statement.query_map([], |row| row.get::<_, i64>(0))?.collect::<Result<Vec<_>, _>>()?;
+        ids.into_iter().map(|id| self.revision(id)).collect()
+    }
+
+    /// Lists history metadata without deserializing each revision's document graph.
+    pub fn revision_summaries(&self) -> Result<Vec<SqliteRevisionSummary>, StorageError> {
+        let mut statement = self.connection.prepare(
+            "SELECT id, parent_id, document_revision, saved_at_unix_ms, label, object_bytes
+             FROM revisions ORDER BY id DESC",
+        )?;
+        let rows = statement.query_map([], |row| {
+            let document_revision: i64 = row.get(2)?;
+            let saved_at_unix_ms: i64 = row.get(3)?;
+            let object_bytes: i64 = row.get(5)?;
+            Ok(SqliteRevisionSummary {
+                id: row.get(0)?,
+                parent_id: row.get(1)?,
+                document_revision: u64::try_from(document_revision).unwrap_or(0),
+                saved_at_unix_ms: u64::try_from(saved_at_unix_ms).unwrap_or(0),
+                label: row.get(4)?,
+                object_bytes: u64::try_from(object_bytes).unwrap_or(0),
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(StorageError::from)
+    }
+
+    /// Reads and verifies every immutable object referenced by a revision. The returned map is
+    /// suitable for constructing an engine session; large-document runtimes should instead add a
+    /// lazy object reader so opening a document does not retain every payload in memory.
+    pub fn read_revision_objects(
+        &self,
+        revision_id: i64,
+    ) -> Result<std::collections::BTreeMap<[u8; 32], Vec<u8>>, StorageError> {
+        let exists: bool = self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM revisions WHERE id=?1)",
+            params![revision_id],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Err(StorageError::Manifest(format!("revision {revision_id} does not exist")));
+        }
+        let mut statement = self
+            .connection
+            .prepare("SELECT object_id FROM revision_objects WHERE revision_id=?1 ORDER BY object_id")?;
+        let digests = statement
+            .query_map(params![revision_id], |row| row.get::<_, Vec<u8>>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut objects = std::collections::BTreeMap::new();
+        for digest in digests {
+            let digest: [u8; 32] = digest
+                .try_into()
+                .map_err(|_| StorageError::Manifest("revision contains an invalid object digest".into()))?;
+            let id = ContentId::new(DigestAlgorithm::Sha256, digest);
+            let mut bytes = Vec::new();
+            self.read_object_to(id, &mut bytes)?;
+            objects.insert(digest, bytes);
+        }
+        Ok(objects)
+    }
+
+    /// Restore is a new revision with the selected historical document, never destructive rewind.
+    /// Restore by creating a new revision that references the historical revision's existing
+    /// immutable objects. No payload is copied through application memory or re-streamed.
+    pub fn restore(&mut self, revision_id: i64, saved_at_unix_ms: u64) -> Result<SqliteSaveReport, StorageError> {
+        let transaction = self.connection.transaction()?;
+        let (mut document, object_bytes): (Document, i64) = transaction.query_row(
+            "SELECT document_json, object_bytes FROM revisions WHERE id=?1",
+            params![revision_id],
+            |row| {
+                let json: Vec<u8> = row.get(0)?;
+                let object_bytes: i64 = row.get(1)?;
+                let document = serde_json::from_slice(&json).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(json.len(), rusqlite::types::Type::Blob, Box::new(error))
+                })?;
+                Ok((document, object_bytes))
+            },
+        )?;
+        document.validate()?;
+        let parent_id: Option<i64> = transaction
+            .query_row("SELECT value FROM store_meta WHERE key='current_revision'", [], |row| row.get(0))
+            .optional()?;
+        let current_document_revision = match parent_id {
+            Some(parent) => transaction.query_row(
+                "SELECT document_revision FROM revisions WHERE id=?1",
+                params![parent],
+                |row| row.get::<_, i64>(0),
+            )?,
+            None => 0,
+        };
+        let next_document_revision =
+            u64::try_from(current_document_revision).unwrap_or(0).max(document.revision).saturating_add(1);
+        document.revision = next_document_revision;
+        let document_revision = i64::try_from(next_document_revision)
+            .map_err(|_| StorageError::Manifest("document revision exceeds SQLite integer range".into()))?;
+        let saved_at = i64::try_from(saved_at_unix_ms)
+            .map_err(|_| StorageError::Manifest("timestamp exceeds SQLite integer range".into()))?;
+        let json = serde_json::to_vec(&document).map_err(|error| StorageError::Manifest(error.to_string()))?;
+        transaction.execute(
+            "INSERT INTO revisions(parent_id, document_revision, saved_at_unix_ms, label, document_json, object_bytes)
+             VALUES(?1, ?2, ?3, 'Restored version', ?4, ?5)",
+            params![parent_id, document_revision, saved_at, json, object_bytes],
+        )?;
+        let restored_revision_id = transaction.last_insert_rowid();
+        let copied_objects = transaction.execute(
+            "INSERT INTO revision_objects(revision_id, object_id)
+             SELECT ?1, object_id FROM revision_objects WHERE revision_id=?2",
+            params![restored_revision_id, revision_id],
+        )?;
+        transaction.execute(
+            "INSERT INTO store_meta(key, value) VALUES('current_revision', ?1)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![restored_revision_id],
+        )?;
+        transaction.commit()?;
+        Ok(SqliteSaveReport {
+            revision_id: restored_revision_id,
+            objects_inserted: 0,
+            objects_reused: copied_objects,
+            streamed_bytes: 0,
+        })
+    }
+
+    pub fn rename_revision(&self, id: i64, label: Option<&str>) -> Result<(), StorageError> {
+        let changed = self.connection.execute("UPDATE revisions SET label=?1 WHERE id=?2", params![label, id])?;
+        if changed == 0 {
+            return Err(StorageError::Manifest(format!("revision {id} does not exist")));
+        }
+        Ok(())
+    }
+
+    pub fn delete_revision(&mut self, id: i64) -> Result<(), StorageError> {
+        let current: Option<i64> = self
+            .connection
+            .query_row("SELECT value FROM store_meta WHERE key='current_revision'", [], |row| row.get(0))
+            .optional()?;
+        if current == Some(id) {
+            return Err(StorageError::Manifest("cannot delete the current revision".into()));
+        }
+        let transaction = self.connection.transaction()?;
+        let changed = transaction.execute("DELETE FROM revisions WHERE id=?1", params![id])?;
+        if changed == 0 {
+            return Err(StorageError::Manifest(format!("revision {id} does not exist")));
+        }
+        transaction.execute(
+            "DELETE FROM objects WHERE NOT EXISTS (SELECT 1 FROM revision_objects WHERE revision_objects.object_id=objects.object_id)", [],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn read_object_to(&self, id: ContentId, output: &mut dyn Write) -> Result<u64, StorageError> {
+        if id.algorithm() != DigestAlgorithm::Sha256 {
+            return Err(StorageError::UnsupportedDigest(id.algorithm()));
+        }
+        let (row_id, expected_length): (i64, i64) = self.connection.query_row(
+            "SELECT row_id, byte_length FROM objects WHERE object_id=?1",
+            params![id.digest().as_slice()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let mut blob = self.connection.blob_open("main", "objects", "payload", row_id, true)?;
+        let mut hasher = Sha256::new();
+        let mut buffer = [0u8; COPY_BUFFER_BYTES];
+        let mut copied = 0u64;
+        loop {
+            let read = blob.read(&mut buffer).map_err(StorageError::Io)?;
+            if read == 0 {
+                break;
+            }
+            let chunk = buffer.get(..read).ok_or_else(|| {
+                StorageError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "SQLite returned an invalid BLOB read length",
+                ))
+            })?;
+            hasher.update(chunk);
+            output.write_all(chunk).map_err(StorageError::Io)?;
+            copied = copied.saturating_add(read as u64);
+        }
+        let actual: [u8; 32] = hasher.finalize().into();
+        if actual != *id.digest() {
+            return Err(StorageError::DigestMismatch(id));
+        }
+        if copied != u64::try_from(expected_length).unwrap_or(0) {
+            return Err(StorageError::StreamLengthMismatch {
+                expected: u64::try_from(expected_length).unwrap_or(0),
+                written: copied,
+            });
+        }
+        Ok(copied)
+    }
+
+    pub fn metrics(&self) -> Result<SqliteMetrics, StorageError> {
+        let revisions = self.connection.query_row("SELECT COUNT(*) FROM revisions", [], |row| row.get::<_, i64>(0))?;
+        let (unique_objects, unique_object_bytes): (i64, i64) =
+            self.connection.query_row("SELECT COUNT(*), COALESCE(SUM(byte_length), 0) FROM objects", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?;
+        let page_count: i64 = self.connection.query_row("PRAGMA page_count", [], |row| row.get(0))?;
+        let page_size: i64 = self.connection.query_row("PRAGMA page_size", [], |row| row.get(0))?;
+        Ok(SqliteMetrics {
+            revisions: u64::try_from(revisions).unwrap_or(0),
+            unique_objects: u64::try_from(unique_objects).unwrap_or(0),
+            unique_object_bytes: u64::try_from(unique_object_bytes).unwrap_or(0),
+            database_pages: u64::try_from(page_count).unwrap_or(0),
+            page_size: u64::try_from(page_size).unwrap_or(0),
+        })
+    }
+
+    pub fn checkpoint_wal(&self) -> Result<(), StorageError> {
+        self.connection.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        Ok(())
+    }
+
+    pub fn compact(&self) -> Result<(), StorageError> {
+        self.connection.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA optimize;")?;
+        Ok(())
+    }
+}
+
+struct HashingBlobWriter<'connection> {
+    blob: rusqlite::blob::Blob<'connection>,
+    hasher: Sha256,
+    bytes_written: u64,
+}
+
+impl<'connection> HashingBlobWriter<'connection> {
+    fn new(blob: rusqlite::blob::Blob<'connection>) -> Self {
+        Self { blob, hasher: Sha256::new(), bytes_written: 0 }
+    }
+}
+
+impl Write for HashingBlobWriter<'_> {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        let written = self.blob.write(buffer)?;
+        let chunk = buffer.get(..written).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "SQLite wrote an invalid BLOB length")
+        })?;
+        self.hasher.update(chunk);
+        self.bytes_written = self.bytes_written.saturating_add(written as u64);
+        Ok(written)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.blob.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hanacreate_document::{
+        CanvasExtent, CanvasUnit, ColorProfile, DigestAlgorithm, DocumentId, Layer, LayerId, Rational,
+        StandardPaintOperation, StandardPaintOperationKind,
+    };
+    use std::collections::BTreeMap;
+
+    struct MemoryObjects(BTreeMap<[u8; 32], Vec<u8>>);
+    impl StreamObjectSource for MemoryObjects {
+        fn object_len(&self, id: ContentId) -> Result<u64, StorageError> {
+            self.0.get(id.digest()).map(|bytes| bytes.len() as u64).ok_or(StorageError::MissingObject(id))
+        }
+        fn write_object(&self, id: ContentId, output: &mut dyn Write) -> Result<(), StorageError> {
+            let bytes = self.0.get(id.digest()).ok_or(StorageError::MissingObject(id))?;
+            output.write_all(bytes).map_err(StorageError::Io)
+        }
+    }
+
+    fn document(revision: u64, title: &str) -> Document {
+        let rational = |value| Rational::new(value, 1).expect("rational");
+        Document {
+            id: DocumentId::from_bytes([1; 16]),
+            title: title.into(),
+            extent: CanvasExtent::new(rational(1920), rational(1080), CanvasUnit::Pixel, rational(300))
+                .expect("extent"),
+            color_profile: ColorProfile::Srgb,
+            revision,
+            layers: vec![Layer::standard(LayerId::from_bytes([2; 16]), "Paint")],
+        }
+    }
+
+    #[test]
+    fn revisions_are_atomic_deduplicate_objects_and_restore_without_erasing_history() {
+        let mut store = SqliteDocumentStore::open_in_memory().expect("open store");
+        let bytes = b"immutable-object-payload".to_vec();
+        let id = ContentId::new(DigestAlgorithm::Sha256, Sha256::digest(&bytes).into());
+        let source = MemoryObjects(BTreeMap::from([(*id.digest(), bytes.clone())]));
+        let mut first = document(1, "First");
+        first.color_profile = ColorProfile::Icc(id);
+        let saved = store.save(&first, &source, 100, Some("Initial")).expect("save first");
+        assert_eq!(saved.objects_inserted, 1);
+        let mut second = document(2, "Second");
+        second.color_profile = ColorProfile::Icc(id);
+        let saved_second = store.save(&second, &source, 200, None).expect("save second");
+        assert_eq!(saved_second.objects_reused, 1);
+        assert_eq!(store.metrics().expect("metrics").unique_objects, 1);
+        let restored = store.restore(saved.revision_id, 300).expect("restore first");
+        assert_eq!(store.revisions().expect("history").len(), 3);
+        let summaries = store.revision_summaries().expect("history summaries");
+        assert_eq!(summaries.len(), 3);
+        assert_eq!(summaries[0].id, restored.revision_id);
+        assert_eq!(summaries[0].parent_id, Some(saved_second.revision_id));
+        assert_eq!(summaries[0].label.as_deref(), Some("Restored version"));
+        assert_eq!(summaries[1].id, saved_second.revision_id);
+        assert_eq!(summaries[2].id, saved.revision_id);
+        assert_eq!(store.current().expect("current").expect("revision").document.title, "First");
+        assert_eq!(store.revision(restored.revision_id).expect("restored").parent_id, Some(saved_second.revision_id));
+        let mut read_back = Vec::new();
+        store.read_object_to(id, &mut read_back).expect("read object");
+        assert_eq!(read_back, bytes);
+    }
+
+    #[test]
+    fn malformed_stream_rolls_back_object_and_revision_together() {
+        struct WrongLength;
+        impl StreamObjectSource for WrongLength {
+            fn object_len(&self, _id: ContentId) -> Result<u64, StorageError> {
+                Ok(20)
+            }
+            fn write_object(&self, _id: ContentId, output: &mut dyn Write) -> Result<(), StorageError> {
+                output.write_all(b"short").map_err(StorageError::Io)
+            }
+        }
+        let mut store = SqliteDocumentStore::open_in_memory().expect("open store");
+        let bytes = b"expected-long-payload";
+        let id = ContentId::new(DigestAlgorithm::Sha256, Sha256::digest(bytes).into());
+        let mut document = document(1, "Broken");
+        document.color_profile = ColorProfile::Icc(id);
+        assert!(matches!(store.save(&document, &WrongLength, 1, None), Err(StorageError::StreamLengthMismatch { .. })));
+        assert_eq!(store.metrics().expect("metrics").unique_objects, 0);
+        assert_eq!(store.revisions().expect("history").len(), 0);
+    }
+
+    #[test]
+    fn sqlite_file_reopens_with_revision_history_and_wal_checkpoint() {
+        let path = std::env::temp_dir().join(format!("hanacreate-sqlite-{}.sqlite", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+        let stroke_payload = b"persisted typed Standard Paint stroke".to_vec();
+        let stroke_id = ContentId::new(DigestAlgorithm::Sha256, Sha256::digest(&stroke_payload).into());
+        let source = MemoryObjects(BTreeMap::from([(*stroke_id.digest(), stroke_payload.clone())]));
+        {
+            let mut store = SqliteDocumentStore::open(&path).expect("open file store");
+            let mut persistent = document(1, "Persistent");
+            if let hanacreate_document::LayerContent::StandardPaint(content) = &mut persistent.layers[0].content {
+                content.operations.push(StandardPaintOperation {
+                    kind: StandardPaintOperationKind::ProceduralStroke { payload: stroke_id },
+                });
+            }
+            store.save(&persistent, &source, 123, Some("Saved")).expect("save revision");
+            store.checkpoint_wal().expect("checkpoint WAL");
+        }
+        {
+            let store = SqliteDocumentStore::open(&path).expect("reopen file store");
+            let current = store.current().expect("current lookup").expect("saved revision");
+            assert_eq!(current.document.title, "Persistent");
+            assert_eq!(current.label.as_deref(), Some("Saved"));
+            let hanacreate_document::LayerContent::StandardPaint(content) = &current.document.layers[0].content else {
+                panic!("Standard Paint layer should persist");
+            };
+            assert_eq!(content.operations.len(), 1);
+            let StandardPaintOperationKind::ProceduralStroke { payload } = content.operations[0].kind else {
+                panic!("expected procedural payload reference");
+            };
+            let mut stored_payload = Vec::new();
+            store.read_object_to(payload, &mut stored_payload).expect("read stroke payload");
+            assert_eq!(stored_payload, stroke_payload);
+        }
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn current_revision_cannot_be_deleted_and_old_objects_are_collected() {
+        let mut store = SqliteDocumentStore::open_in_memory().expect("open store");
+        let bytes = b"object retained only by revision one".to_vec();
+        let id = ContentId::new(DigestAlgorithm::Sha256, Sha256::digest(&bytes).into());
+        let source = MemoryObjects(BTreeMap::from([(*id.digest(), bytes)]));
+        let mut first_document = document(1, "A");
+        first_document.color_profile = ColorProfile::Icc(id);
+        let first = store.save(&first_document, &source, 1, None).expect("save");
+        let second = store.save(&document(2, "B"), &source, 2, None).expect("save");
+        assert!(store.delete_revision(second.revision_id).is_err());
+        assert_eq!(store.metrics().expect("metrics").unique_objects, 1);
+        store.delete_revision(first.revision_id).expect("delete old revision");
+        assert_eq!(store.revisions().expect("history").len(), 1);
+        assert_eq!(store.metrics().expect("metrics").unique_objects, 0);
+    }
+}

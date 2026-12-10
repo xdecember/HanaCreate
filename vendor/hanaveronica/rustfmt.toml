@@ -1,0 +1,4 @@
+# HanaVeronica formats with rustfmt defaults and has no rustfmt.toml. This file stops HanaCreate's
+# workspace config (max_width 120, use_small_heuristics Max) from rewriting the vendored copy, so
+# `cargo fmt --all --check` stays one gate and PIN can compare byte-identical files.
+edition = "2024"

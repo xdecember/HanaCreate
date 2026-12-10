@@ -1,0 +1,1481 @@
+//! HanaCreate's document editing engine.
+//!
+//! This crate owns document mutations and transaction history. It has no GPU, storage-container,
+//! Android, desktop, or UI dependencies. Rendering and persistence consume immutable document
+//! state and content IDs through separate adapters.
+
+use hanacreate_document::{
+    BlendMode, ContentId, DigestAlgorithm, Document, DocumentError, HybridContent, Layer, LayerContent, LayerId,
+    Opacity, OperationRef, RasterContent, StandardPaintContent, StandardPaintOperation, TileCoord,
+};
+use sha2::{Digest as _, Sha256};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::fmt;
+use std::num::NonZeroUsize;
+use std::sync::{Arc, mpsc};
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Edit {
+    InsertLayer { parent: Option<LayerId>, index: usize, layer: Layer },
+    RemoveLayer { id: LayerId },
+    SetVisibility { id: LayerId, visible: bool },
+    SetOpacity { id: LayerId, opacity: Opacity },
+    SetBlendMode { id: LayerId, blend_mode: BlendMode },
+    AppendOperation { id: LayerId, operation: OperationRef },
+    RemoveOperation { id: LayerId, index: usize },
+    InsertOperation { id: LayerId, index: usize, operation: OperationRef },
+    AppendPaintOperation { id: LayerId, operation: StandardPaintOperation },
+    RemovePaintOperation { id: LayerId, index: usize },
+    InsertPaintOperation { id: LayerId, index: usize, operation: StandardPaintOperation },
+    SetTile { id: LayerId, coordinate: TileCoord, content: Option<ContentId> },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Default)]
+pub struct Transaction {
+    edits: Vec<Edit>,
+}
+
+impl Transaction {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, edit: Edit) {
+        self.edits.push(edit);
+    }
+
+    pub fn edits(&self) -> &[Edit] {
+        &self.edits
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.edits.is_empty()
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum EditError {
+    Document(DocumentError),
+    LayerNotFound(LayerId),
+    ParentNotGroup(LayerId),
+    IndexOutOfBounds { index: usize, length: usize },
+    DuplicateLayerId(LayerId),
+    WrongLayerContent(LayerId),
+    OperationNotFound { layer: LayerId, index: usize },
+    RollbackFailed,
+    HistoryEmpty,
+    StrokeAlreadyActive(StrokeId),
+    StrokeNotActive(StrokeId),
+    StrokeLayerNotStandard(LayerId),
+    InvalidStrokeSamples(StrokeId),
+    StrokeSampleLimitExceeded(StrokeId),
+    InvalidStrokeTemplate(StrokeId),
+    ObjectDigestMismatch(ContentId),
+    MissingPaintPayload(ContentId),
+    MissingContentObject(ContentId),
+    UnsupportedContentDigest(ContentId),
+    InvalidPaintPayload(ContentId),
+    Serialization(String),
+}
+
+impl fmt::Display for EditError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Document(error) => write!(formatter, "document validation failed: {error}"),
+            Self::LayerNotFound(id) => write!(formatter, "layer {id:?} was not found"),
+            Self::ParentNotGroup(id) => write!(formatter, "parent layer {id:?} is not a group"),
+            Self::IndexOutOfBounds { index, length } => {
+                write!(formatter, "layer index {index} exceeds collection length {length}")
+            }
+            Self::DuplicateLayerId(id) => write!(formatter, "layer id {id:?} already exists"),
+            Self::WrongLayerContent(id) => {
+                write!(formatter, "layer {id:?} does not support this edit")
+            }
+            Self::OperationNotFound { layer, index } => {
+                write!(formatter, "operation {index} was not found in layer {layer:?}")
+            }
+            Self::RollbackFailed => formatter.write_str("transaction rollback failed"),
+            Self::HistoryEmpty => formatter.write_str("no transaction is available"),
+            Self::StrokeAlreadyActive(id) => write!(formatter, "stroke {id:?} is already active"),
+            Self::StrokeNotActive(id) => write!(formatter, "stroke {id:?} is not active"),
+            Self::StrokeLayerNotStandard(id) => write!(formatter, "layer {id:?} is not a Standard Paint layer"),
+            Self::InvalidStrokeSamples(id) => write!(formatter, "stroke {id:?} contains out-of-order samples"),
+            Self::StrokeSampleLimitExceeded(id) => write!(formatter, "stroke {id:?} exceeds the retained sample limit"),
+            Self::InvalidStrokeTemplate(id) => write!(formatter, "stroke {id:?} has an invalid brush template"),
+            Self::ObjectDigestMismatch(id) => write!(formatter, "object bytes do not match content ID {id:?}"),
+            Self::MissingPaintPayload(id) => write!(formatter, "Standard Paint payload {id:?} is missing"),
+            Self::MissingContentObject(id) => write!(formatter, "document content object {id:?} is missing"),
+            Self::UnsupportedContentDigest(id) => {
+                write!(formatter, "document content object {id:?} uses an unsupported digest algorithm")
+            }
+            Self::InvalidPaintPayload(id) => {
+                write!(formatter, "Standard Paint payload {id:?} is invalid or unsupported")
+            }
+            Self::Serialization(message) => write!(formatter, "could not serialize Standard Paint payload: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for EditError {}
+
+impl From<DocumentError> for EditError {
+    fn from(error: DocumentError) -> Self {
+        Self::Document(error)
+    }
+}
+
+pub type DocumentObjectStore = BTreeMap<[u8; 32], Arc<[u8]>>;
+
+fn validate_paint_payloads(document: &Document, objects: &DocumentObjectStore) -> Result<(), EditError> {
+    fn require_object(id: ContentId, objects: &DocumentObjectStore) -> Result<Arc<[u8]>, EditError> {
+        if id.algorithm() != DigestAlgorithm::Sha256 {
+            return Err(EditError::UnsupportedContentDigest(id));
+        }
+        objects.get(id.digest()).cloned().ok_or(EditError::MissingContentObject(id))
+    }
+
+    fn visit(layers: &[Layer], objects: &DocumentObjectStore) -> Result<(), EditError> {
+        for layer in layers {
+            match &layer.content {
+                LayerContent::StandardPaint(content) => {
+                    for operation in &content.operations {
+                        match &operation.kind {
+                            hanacreate_document::StandardPaintOperationKind::ProceduralStroke { payload } => {
+                                if payload.algorithm() != DigestAlgorithm::Sha256 {
+                                    return Err(EditError::UnsupportedContentDigest(*payload));
+                                }
+                                let bytes =
+                                    objects.get(payload.digest()).ok_or(EditError::MissingPaintPayload(*payload))?;
+                                hanacreate_document::ProceduralStroke::decode_payload(bytes)
+                                    .map_err(|_| EditError::InvalidPaintPayload(*payload))?;
+                            }
+                            hanacreate_document::StandardPaintOperationKind::PixelEffect(effect) => {
+                                require_object(effect.source_checkpoint, objects)?;
+                                require_object(effect.output_checkpoint, objects)?;
+                            }
+                        }
+                    }
+                    for id in content.checkpoints.values() {
+                        require_object(*id, objects)?;
+                    }
+                    for boundary in &content.rasterization_boundaries {
+                        require_object(boundary.checkpoint, objects)?;
+                    }
+                }
+                LayerContent::Group(group) => visit(&group.children, objects)?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+    visit(&document.layers, objects)
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct StrokeId([u8; 16]);
+
+impl StrokeId {
+    pub const fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self(bytes)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StrokeTemplate {
+    pub brush_id: hanacreate_document::BrushId,
+    pub brush_version: u32,
+    pub program: hanacreate_document::BrushProgram,
+    pub base_diameter: hanacreate_document::Fixed,
+    pub color: hanacreate_document::LinearRgba16,
+    pub blend_mode: hanacreate_document::BlendMode,
+    pub deterministic_seed: u64,
+    pub transform: hanacreate_document::AffineTransform,
+}
+
+#[derive(Clone, Debug)]
+enum StrokeInputCommand {
+    Begin { id: StrokeId, layer: LayerId, template: StrokeTemplate, first_sample: hanacreate_document::StrokeSample },
+    Samples { id: StrokeId, samples: Vec<hanacreate_document::StrokeSample> },
+    End { id: StrokeId },
+    Cancel { id: StrokeId },
+}
+
+pub const STROKE_INPUT_QUEUE_CAPACITY: usize = 256;
+pub const MAX_STROKE_INPUT_BATCH_SAMPLES: usize = 1_024;
+
+#[derive(Clone)]
+pub struct StrokeInputSender {
+    sender: mpsc::SyncSender<StrokeInputCommand>,
+}
+
+pub struct StrokeInputReceiver {
+    receiver: mpsc::Receiver<StrokeInputCommand>,
+    pending: VecDeque<StrokeInputCommand>,
+}
+
+/// Retryable suffix of input commands that could not enter the bounded queue yet.
+#[must_use = "retry this input before sending later commands"]
+#[derive(Debug)]
+pub struct PendingInput {
+    commands: VecDeque<StrokeInputCommand>,
+}
+
+impl PendingInput {
+    pub fn command_count(&self) -> usize {
+        self.commands.len()
+    }
+
+    pub fn sample_count(&self) -> usize {
+        self.commands.iter().fold(0usize, |total, command| {
+            total.saturating_add(match command {
+                StrokeInputCommand::Samples { samples, .. } => samples.len(),
+                _ => 0,
+            })
+        })
+    }
+}
+
+impl StrokeInputReceiver {
+    /// Number of commands retained for retry after the document actor rejected one.
+    pub fn pending_commands(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Explicitly acknowledges and discards the front command rejected by the document actor.
+    ///
+    /// Rejected commands otherwise remain ahead of later input so later samples cannot silently
+    /// overtake them. The caller may discard only after handling the returned semantic error (for
+    /// example, cancelling a stroke whose target layer was removed).
+    pub fn discard_rejected_command(&mut self) -> bool {
+        self.pending.pop_front().is_some()
+    }
+}
+
+#[must_use = "queue pressure must be handled without dropping stylus input"]
+#[derive(Debug)]
+pub enum InputQueueError {
+    Full(PendingInput),
+    Closed(PendingInput),
+}
+
+impl std::fmt::Display for InputQueueError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Full(pending) => {
+                write!(f, "document input queue is full ({} commands retained)", pending.command_count())
+            }
+            Self::Closed(pending) => {
+                write!(f, "document input queue is closed ({} commands retained)", pending.command_count())
+            }
+        }
+    }
+}
+impl std::error::Error for InputQueueError {}
+
+/// Creates a bounded, non-blocking input channel. Queue pressure is explicit: the sender receives
+/// the unsent commands and must retry them before sending later input. No sample is silently lost.
+pub fn stroke_input_channel() -> (StrokeInputSender, StrokeInputReceiver) {
+    stroke_input_channel_with_capacity(NonZeroUsize::new(STROKE_INPUT_QUEUE_CAPACITY).unwrap_or(NonZeroUsize::MIN))
+}
+
+pub fn stroke_input_channel_with_capacity(capacity: NonZeroUsize) -> (StrokeInputSender, StrokeInputReceiver) {
+    let (sender, receiver) = mpsc::sync_channel(capacity.get());
+    (StrokeInputSender { sender }, StrokeInputReceiver { receiver, pending: VecDeque::new() })
+}
+
+impl StrokeInputSender {
+    fn enqueue(&self, command: StrokeInputCommand) -> Result<(), InputQueueError> {
+        match self.sender.try_send(command) {
+            Ok(()) => Ok(()),
+            Err(mpsc::TrySendError::Full(command)) => {
+                let mut commands = VecDeque::new();
+                commands.push_back(command);
+                Err(InputQueueError::Full(PendingInput { commands }))
+            }
+            Err(mpsc::TrySendError::Disconnected(command)) => {
+                let mut commands = VecDeque::new();
+                commands.push_back(command);
+                Err(InputQueueError::Closed(PendingInput { commands }))
+            }
+        }
+    }
+
+    /// Retries the exact unsent suffix. If the queue fills again, the returned value contains
+    /// every command that remains unsent, in original order.
+    pub fn retry(&self, mut pending: PendingInput) -> Result<(), InputQueueError> {
+        while let Some(command) = pending.commands.pop_front() {
+            match self.sender.try_send(command) {
+                Ok(()) => {}
+                Err(mpsc::TrySendError::Full(command)) => {
+                    pending.commands.push_front(command);
+                    return Err(InputQueueError::Full(pending));
+                }
+                Err(mpsc::TrySendError::Disconnected(command)) => {
+                    pending.commands.push_front(command);
+                    return Err(InputQueueError::Closed(pending));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn begin_stroke(
+        &self,
+        id: StrokeId,
+        layer: LayerId,
+        template: StrokeTemplate,
+        first_sample: hanacreate_document::StrokeSample,
+    ) -> Result<(), InputQueueError> {
+        self.enqueue(StrokeInputCommand::Begin { id, layer, template, first_sample })
+    }
+
+    pub fn append_samples(
+        &self,
+        id: StrokeId,
+        samples: Vec<hanacreate_document::StrokeSample>,
+    ) -> Result<(), InputQueueError> {
+        if samples.is_empty() {
+            return Ok(());
+        }
+        let mut chunks = samples
+            .chunks(MAX_STROKE_INPUT_BATCH_SAMPLES)
+            .map(|chunk| StrokeInputCommand::Samples { id, samples: chunk.to_vec() });
+        let mut pending = VecDeque::new();
+        for command in &mut chunks {
+            match self.sender.try_send(command) {
+                Ok(()) => {}
+                Err(mpsc::TrySendError::Full(command)) => {
+                    pending.push_back(command);
+                    pending.extend(chunks);
+                    return Err(InputQueueError::Full(PendingInput { commands: pending }));
+                }
+                Err(mpsc::TrySendError::Disconnected(command)) => {
+                    pending.push_back(command);
+                    pending.extend(chunks);
+                    return Err(InputQueueError::Closed(PendingInput { commands: pending }));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn end_stroke(&self, id: StrokeId) -> Result<(), InputQueueError> {
+        self.enqueue(StrokeInputCommand::End { id })
+    }
+
+    pub fn cancel_stroke(&self, id: StrokeId) -> Result<(), InputQueueError> {
+        self.enqueue(StrokeInputCommand::Cancel { id })
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ActiveStroke {
+    layer: LayerId,
+    template: StrokeTemplate,
+    samples: Vec<hanacreate_document::StrokeSample>,
+    start_order: u64,
+}
+
+impl ActiveStroke {
+    fn to_stroke(&self) -> hanacreate_document::ProceduralStroke {
+        hanacreate_document::ProceduralStroke {
+            payload_version: hanacreate_document::CURRENT_PROCEDURAL_STROKE_VERSION,
+            brush_id: self.template.brush_id,
+            brush_version: self.template.brush_version,
+            program: self.template.program.clone(),
+            base_diameter: self.template.base_diameter,
+            color: self.template.color,
+            blend_mode: self.template.blend_mode,
+            deterministic_seed: self.template.deterministic_seed,
+            transform: self.template.transform,
+            samples: self.samples.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ActiveStrokeSnapshot {
+    pub id: StrokeId,
+    pub layer: LayerId,
+    pub stroke: hanacreate_document::ProceduralStroke,
+}
+
+#[derive(Clone, Debug)]
+pub struct RenderSnapshot {
+    pub document: Arc<Document>,
+    pub objects: Arc<DocumentObjectStore>,
+    pub render_revision: u64,
+    pub active_strokes: Vec<ActiveStrokeSnapshot>,
+}
+
+#[derive(Clone, Debug)]
+struct HistoryEntry {
+    forward: Vec<Edit>,
+    inverse: Vec<Edit>,
+}
+
+pub struct DocumentSession {
+    document: Arc<Document>,
+    undo: Vec<HistoryEntry>,
+    redo: Vec<HistoryEntry>,
+    active_strokes: HashMap<StrokeId, ActiveStroke>,
+    objects: Arc<DocumentObjectStore>,
+    next_stroke_order: u64,
+    render_revision: u64,
+}
+
+impl DocumentSession {
+    pub fn new(document: Document) -> Result<Self, EditError> {
+        Self::new_with_objects(document, BTreeMap::new())
+    }
+
+    pub fn new_with_objects(document: Document, objects: BTreeMap<[u8; 32], Vec<u8>>) -> Result<Self, EditError> {
+        document.validate()?;
+        let mut shared_objects = BTreeMap::new();
+        for (digest, bytes) in objects {
+            let actual: [u8; 32] = Sha256::digest(&bytes).into();
+            if actual != digest {
+                return Err(EditError::ObjectDigestMismatch(ContentId::new(DigestAlgorithm::Sha256, digest)));
+            }
+            shared_objects.insert(digest, Arc::<[u8]>::from(bytes));
+        }
+        let shared_objects = Arc::new(shared_objects);
+        validate_paint_payloads(&document, &shared_objects)?;
+        Ok(Self {
+            document: Arc::new(document),
+            undo: Vec::new(),
+            redo: Vec::new(),
+            active_strokes: HashMap::new(),
+            objects: shared_objects,
+            next_stroke_order: 0,
+            render_revision: 0,
+        })
+    }
+
+    pub fn insert_object(&mut self, bytes: Vec<u8>) -> ContentId {
+        let digest: [u8; 32] = Sha256::digest(&bytes).into();
+        Arc::make_mut(&mut self.objects).entry(digest).or_insert_with(|| Arc::<[u8]>::from(bytes));
+        ContentId::new(DigestAlgorithm::Sha256, digest)
+    }
+
+    pub fn object_bytes(&self, id: ContentId) -> Option<Arc<[u8]>> {
+        if id.algorithm() != DigestAlgorithm::Sha256 {
+            return None;
+        }
+        self.objects.get(id.digest()).cloned()
+    }
+
+    pub fn objects(&self) -> Arc<DocumentObjectStore> {
+        Arc::clone(&self.objects)
+    }
+
+    pub fn document(&self) -> &Document {
+        self.document.as_ref()
+    }
+
+    /// Cheap immutable publication for render workers. Later edits use copy-on-write and cannot
+    /// mutate a revision already held by a renderer.
+    pub fn immutable_document(&self) -> Arc<Document> {
+        Arc::clone(&self.document)
+    }
+
+    pub fn render_snapshot(&self) -> RenderSnapshot {
+        let mut active_strokes: Vec<_> = self
+            .active_strokes
+            .iter()
+            .map(|(id, active)| {
+                (active.start_order, ActiveStrokeSnapshot { id: *id, layer: active.layer, stroke: active.to_stroke() })
+            })
+            .collect();
+        active_strokes.sort_by_key(|(order, _)| *order);
+        RenderSnapshot {
+            document: Arc::clone(&self.document),
+            objects: Arc::clone(&self.objects),
+            render_revision: self.render_revision,
+            active_strokes: active_strokes.into_iter().map(|(_, active)| active).collect(),
+        }
+    }
+
+    /// Consumes queued stylus commands on the document-owning thread. The sender only enqueues
+    /// commands; it never calls the renderer or touches GPU state. A rejected command is retained
+    /// at the head of the receiver's retry queue, so later input cannot overtake it or be lost.
+    pub fn process_input(&mut self, receiver: &mut StrokeInputReceiver) -> Result<usize, EditError> {
+        self.process_input_with_limit(receiver, 4_096)
+    }
+
+    /// Limits work per actor tick. Commands remain queued in order and are never discarded.
+    pub fn process_input_with_limit(
+        &mut self,
+        receiver: &mut StrokeInputReceiver,
+        max_commands: usize,
+    ) -> Result<usize, EditError> {
+        let mut processed = 0usize;
+        while processed < max_commands {
+            let command = receiver.pending.pop_front().or_else(|| receiver.receiver.try_recv().ok());
+            let Some(command) = command else {
+                break;
+            };
+            let retry = command.clone();
+            if let Err(error) = self.process_input_command(command) {
+                receiver.pending.push_front(retry);
+                return Err(error);
+            }
+            processed = processed.saturating_add(1);
+        }
+        Ok(processed)
+    }
+
+    fn process_input_command(&mut self, command: StrokeInputCommand) -> Result<(), EditError> {
+        match command {
+            StrokeInputCommand::Begin { id, layer, template, first_sample } => {
+                if template.brush_version == 0
+                    || template.base_diameter.raw() <= 0
+                    || hanacreate_document::validate_brush_program(&template.program).is_err()
+                {
+                    return Err(EditError::InvalidStrokeTemplate(id));
+                }
+                if self.active_strokes.contains_key(&id) {
+                    return Err(EditError::StrokeAlreadyActive(id));
+                }
+                let target = find_layer(&self.document.layers, layer).ok_or(EditError::LayerNotFound(layer))?;
+                if !matches!(target.content, LayerContent::StandardPaint(_)) {
+                    return Err(EditError::StrokeLayerNotStandard(layer));
+                }
+                self.active_strokes.insert(
+                    id,
+                    ActiveStroke { layer, template, samples: vec![first_sample], start_order: self.next_stroke_order },
+                );
+                self.next_stroke_order = self.next_stroke_order.saturating_add(1);
+                self.render_revision = self.render_revision.saturating_add(1);
+            }
+            StrokeInputCommand::Samples { id, samples } => {
+                let active = self.active_strokes.get_mut(&id).ok_or(EditError::StrokeNotActive(id))?;
+                if active
+                    .samples
+                    .len()
+                    .checked_add(samples.len())
+                    .is_none_or(|count| count > hanacreate_document::MAX_PROCEDURAL_STROKE_SAMPLES)
+                {
+                    return Err(EditError::StrokeSampleLimitExceeded(id));
+                }
+                let last_timestamp = active.samples.last().map(|sample| sample.timestamp_ns).unwrap_or(0);
+                if samples.first().is_some_and(|sample| sample.timestamp_ns < last_timestamp)
+                    || samples
+                        .windows(2)
+                        .any(|pair| pair.first().zip(pair.get(1)).is_some_and(|(a, b)| a.timestamp_ns > b.timestamp_ns))
+                {
+                    return Err(EditError::InvalidStrokeSamples(id));
+                }
+                active.samples.extend(samples);
+                self.render_revision = self.render_revision.saturating_add(1);
+            }
+            StrokeInputCommand::End { id } => {
+                // Retain the active stroke until its payload and document transaction both succeed.
+                let active = self.active_strokes.get(&id).cloned().ok_or(EditError::StrokeNotActive(id))?;
+                let stroke_bytes =
+                    active.to_stroke().encode_payload().map_err(|error| EditError::Serialization(error.to_string()))?;
+                let payload = hanacreate_document::ContentId::new(
+                    hanacreate_document::DigestAlgorithm::Sha256,
+                    Sha256::digest(&stroke_bytes).into(),
+                );
+                let object_preexisted = self.objects.contains_key(payload.digest());
+                self.insert_object(stroke_bytes);
+                let operation = StandardPaintOperation {
+                    kind: hanacreate_document::StandardPaintOperationKind::ProceduralStroke { payload },
+                };
+                let mut transaction = Transaction::new();
+                transaction.push(Edit::AppendPaintOperation { id: active.layer, operation });
+                if let Err(error) = self.apply(transaction) {
+                    if !object_preexisted && !self.document_references_object(payload) {
+                        Arc::make_mut(&mut self.objects).remove(payload.digest());
+                    }
+                    return Err(error);
+                }
+                self.active_strokes.remove(&id);
+            }
+            StrokeInputCommand::Cancel { id } => {
+                if self.active_strokes.remove(&id).is_none() {
+                    return Err(EditError::StrokeNotActive(id));
+                }
+                self.render_revision = self.render_revision.saturating_add(1);
+            }
+        }
+        Ok(())
+    }
+
+    fn document_references_object(&self, target: ContentId) -> bool {
+        fn visit(layers: &[Layer], target: ContentId) -> bool {
+            layers.iter().any(|layer| {
+                if layer.mask.as_ref().is_some_and(|mask| mask.content.tiles.values().any(|id| *id == target)) {
+                    return true;
+                }
+                match &layer.content {
+                    LayerContent::StandardPaint(content) => {
+                        content.operations.iter().any(|operation| match &operation.kind {
+                            hanacreate_document::StandardPaintOperationKind::ProceduralStroke { payload } => {
+                                *payload == target
+                            }
+                            hanacreate_document::StandardPaintOperationKind::PixelEffect(effect) => {
+                                effect.source_checkpoint == target || effect.output_checkpoint == target
+                            }
+                        }) || content.checkpoints.values().any(|id| *id == target)
+                            || content.rasterization_boundaries.iter().any(|boundary| boundary.checkpoint == target)
+                    }
+                    LayerContent::Raster(content) => content.tiles.values().any(|id| *id == target),
+                    LayerContent::Hybrid(content) => {
+                        content.operations.iter().any(|operation| operation.object == target)
+                            || content.checkpoints.values().any(|id| *id == target)
+                            || content.rasterization_boundaries.iter().any(|boundary| boundary.checkpoint == target)
+                    }
+                    LayerContent::Group(group) => visit(&group.children, target),
+                    _ => false,
+                }
+            })
+        }
+        visit(&self.document.layers, target)
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    pub fn apply(&mut self, transaction: Transaction) -> Result<(), EditError> {
+        if transaction.is_empty() {
+            return Ok(());
+        }
+        let inverse = execute(Arc::make_mut(&mut self.document), &transaction.edits)?;
+        if let Err(error) = validate_paint_payloads(&self.document, &self.objects) {
+            if execute(Arc::make_mut(&mut self.document), &inverse).is_err() {
+                return Err(EditError::RollbackFailed);
+            }
+            return Err(error);
+        }
+        Arc::make_mut(&mut self.document).revision = self.document.revision.saturating_add(1);
+        self.render_revision = self.render_revision.saturating_add(1);
+        self.undo.push(HistoryEntry { forward: transaction.edits, inverse });
+        self.redo.clear();
+        Ok(())
+    }
+
+    pub fn undo(&mut self) -> Result<(), EditError> {
+        let entry = self.undo.pop().ok_or(EditError::HistoryEmpty)?;
+        if let Err(error) = execute(Arc::make_mut(&mut self.document), &entry.inverse) {
+            self.undo.push(entry);
+            return Err(error);
+        }
+        Arc::make_mut(&mut self.document).revision = self.document.revision.saturating_add(1);
+        self.render_revision = self.render_revision.saturating_add(1);
+        self.redo.push(entry);
+        Ok(())
+    }
+
+    pub fn redo(&mut self) -> Result<(), EditError> {
+        let entry = self.redo.pop().ok_or(EditError::HistoryEmpty)?;
+        if let Err(error) = execute(Arc::make_mut(&mut self.document), &entry.forward) {
+            self.redo.push(entry);
+            return Err(error);
+        }
+        Arc::make_mut(&mut self.document).revision = self.document.revision.saturating_add(1);
+        self.render_revision = self.render_revision.saturating_add(1);
+        self.undo.push(entry);
+        Ok(())
+    }
+}
+
+fn execute(document: &mut Document, edits: &[Edit]) -> Result<Vec<Edit>, EditError> {
+    let mut inverses = Vec::with_capacity(edits.len());
+    for edit in edits {
+        match apply_one(document, edit.clone()) {
+            Ok(inverse) => inverses.push(inverse),
+            Err(error) => {
+                for inverse in inverses.iter().rev() {
+                    if apply_one(document, inverse.clone()).is_err() {
+                        return Err(EditError::RollbackFailed);
+                    }
+                }
+                return Err(error);
+            }
+        }
+    }
+    if let Err(error) = document.validate() {
+        for inverse in inverses.iter().rev() {
+            if apply_one(document, inverse.clone()).is_err() {
+                return Err(EditError::RollbackFailed);
+            }
+        }
+        return Err(EditError::Document(error));
+    }
+    inverses.reverse();
+    Ok(inverses)
+}
+
+fn apply_one(document: &mut Document, edit: Edit) -> Result<Edit, EditError> {
+    match edit {
+        Edit::InsertLayer { parent, index, layer } => {
+            if contains_layer(&document.layers, layer.id) {
+                return Err(EditError::DuplicateLayerId(layer.id));
+            }
+            let layers = match parent {
+                Some(parent_id) => {
+                    let parent =
+                        find_layer_mut(&mut document.layers, parent_id).ok_or(EditError::LayerNotFound(parent_id))?;
+                    let LayerContent::Group(group) = &mut parent.content else {
+                        return Err(EditError::ParentNotGroup(parent_id));
+                    };
+                    &mut group.children
+                }
+                None => &mut document.layers,
+            };
+            if index > layers.len() {
+                return Err(EditError::IndexOutOfBounds { index, length: layers.len() });
+            }
+            layers.insert(index, layer.clone());
+            Ok(Edit::RemoveLayer { id: layer.id })
+        }
+        Edit::RemoveLayer { id } => {
+            let (parent, index, layer) = remove_layer(&mut document.layers, id).ok_or(EditError::LayerNotFound(id))?;
+            Ok(Edit::InsertLayer { parent, index, layer })
+        }
+        Edit::SetVisibility { id, visible } => {
+            let layer = find_layer_mut(&mut document.layers, id).ok_or(EditError::LayerNotFound(id))?;
+            let previous = std::mem::replace(&mut layer.visible, visible);
+            Ok(Edit::SetVisibility { id, visible: previous })
+        }
+        Edit::SetOpacity { id, opacity } => {
+            let layer = find_layer_mut(&mut document.layers, id).ok_or(EditError::LayerNotFound(id))?;
+            let previous = std::mem::replace(&mut layer.opacity, opacity);
+            Ok(Edit::SetOpacity { id, opacity: previous })
+        }
+        Edit::SetBlendMode { id, blend_mode } => {
+            let layer = find_layer_mut(&mut document.layers, id).ok_or(EditError::LayerNotFound(id))?;
+            let previous = std::mem::replace(&mut layer.blend_mode, blend_mode);
+            Ok(Edit::SetBlendMode { id, blend_mode: previous })
+        }
+        Edit::AppendOperation { id, operation } => {
+            let layer = find_layer_mut(&mut document.layers, id).ok_or(EditError::LayerNotFound(id))?;
+            let operations = match &mut layer.content {
+                LayerContent::Hybrid(HybridContent { operations, .. }) => operations,
+                _ => return Err(EditError::WrongLayerContent(id)),
+            };
+            let index = operations.len();
+            operations.push(operation);
+            Ok(Edit::RemoveOperation { id, index })
+        }
+        Edit::RemoveOperation { id, index } => {
+            let layer = find_layer_mut(&mut document.layers, id).ok_or(EditError::LayerNotFound(id))?;
+            let operations = match &mut layer.content {
+                LayerContent::Hybrid(HybridContent { operations, .. }) => operations,
+                _ => return Err(EditError::WrongLayerContent(id)),
+            };
+            if index >= operations.len() {
+                return Err(EditError::OperationNotFound { layer: id, index });
+            }
+            let operation = operations.remove(index);
+            Ok(Edit::InsertOperation { id, index, operation })
+        }
+        Edit::AppendPaintOperation { id, operation } => {
+            let layer = find_layer_mut(&mut document.layers, id).ok_or(EditError::LayerNotFound(id))?;
+            let LayerContent::StandardPaint(content) = &mut layer.content else {
+                return Err(EditError::WrongLayerContent(id));
+            };
+            let index = content.operations.len();
+            content.operations.push(operation);
+            Ok(Edit::RemovePaintOperation { id, index })
+        }
+        Edit::RemovePaintOperation { id, index } => {
+            let layer = find_layer_mut(&mut document.layers, id).ok_or(EditError::LayerNotFound(id))?;
+            let LayerContent::StandardPaint(content) = &mut layer.content else {
+                return Err(EditError::WrongLayerContent(id));
+            };
+            if index >= content.operations.len() {
+                return Err(EditError::OperationNotFound { layer: id, index });
+            }
+            let operation = content.operations.remove(index);
+            Ok(Edit::InsertPaintOperation { id, index, operation })
+        }
+        Edit::InsertPaintOperation { id, index, operation } => {
+            let layer = find_layer_mut(&mut document.layers, id).ok_or(EditError::LayerNotFound(id))?;
+            let LayerContent::StandardPaint(content) = &mut layer.content else {
+                return Err(EditError::WrongLayerContent(id));
+            };
+            if index > content.operations.len() {
+                return Err(EditError::IndexOutOfBounds { index, length: content.operations.len() });
+            }
+            content.operations.insert(index, operation);
+            Ok(Edit::RemovePaintOperation { id, index })
+        }
+        Edit::SetTile { id, coordinate, content } => {
+            let layer = find_layer_mut(&mut document.layers, id).ok_or(EditError::LayerNotFound(id))?;
+            let tiles = match &mut layer.content {
+                LayerContent::Raster(RasterContent { tiles, .. }) => tiles,
+                LayerContent::StandardPaint(StandardPaintContent { checkpoints, .. }) => checkpoints,
+                LayerContent::Hybrid(HybridContent { checkpoints, .. }) => checkpoints,
+                _ => return Err(EditError::WrongLayerContent(id)),
+            };
+            let previous = match content {
+                Some(content_id) => tiles.insert(coordinate, content_id),
+                None => tiles.remove(&coordinate),
+            };
+            Ok(Edit::SetTile { id, coordinate, content: previous })
+        }
+        Edit::InsertOperation { id, index, operation } => {
+            let layer = find_layer_mut(&mut document.layers, id).ok_or(EditError::LayerNotFound(id))?;
+            let operations = match &mut layer.content {
+                LayerContent::Hybrid(HybridContent { operations, .. }) => operations,
+                _ => return Err(EditError::WrongLayerContent(id)),
+            };
+            if index > operations.len() {
+                return Err(EditError::IndexOutOfBounds { index, length: operations.len() });
+            }
+            operations.insert(index, operation);
+            Ok(Edit::RemoveOperation { id, index })
+        }
+    }
+}
+
+fn contains_layer(layers: &[Layer], id: LayerId) -> bool {
+    layers.iter().any(|layer| {
+        layer.id == id
+            || match &layer.content {
+                LayerContent::Group(group) => contains_layer(&group.children, id),
+                _ => false,
+            }
+    })
+}
+
+fn find_layer(layers: &[Layer], id: LayerId) -> Option<&Layer> {
+    for layer in layers {
+        if layer.id == id {
+            return Some(layer);
+        }
+        if let LayerContent::Group(group) = &layer.content
+            && let Some(found) = find_layer(&group.children, id)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn find_layer_mut(layers: &mut [Layer], id: LayerId) -> Option<&mut Layer> {
+    for layer in layers {
+        if layer.id == id {
+            return Some(layer);
+        }
+        if let LayerContent::Group(group) = &mut layer.content
+            && let Some(found) = find_layer_mut(&mut group.children, id)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn remove_layer(layers: &mut Vec<Layer>, id: LayerId) -> Option<(Option<LayerId>, usize, Layer)> {
+    if let Some(index) = layers.iter().position(|layer| layer.id == id) {
+        return Some((None, index, layers.remove(index)));
+    }
+    for parent in layers.iter_mut() {
+        if let LayerContent::Group(group) = &mut parent.content
+            && let Some((nested_parent, index, layer)) = remove_layer(&mut group.children, id)
+        {
+            return Some((nested_parent.or(Some(parent.id)), index, layer));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hanacreate_document::{
+        AffineTransform, BrushId, BrushInput, BrushNode, BrushNodeId, BrushNodeKind, BrushProgram, CanvasExtent,
+        CanvasUnit, ColorProfile, DigestAlgorithm, DocumentId, Fixed, LinearRgba16, Rational, ResolutionCapability,
+        StampShape, StrokeSample,
+    };
+
+    fn rational(numerator: u64, denominator: u64) -> Rational {
+        Rational::new(numerator, denominator).expect("valid rational")
+    }
+
+    fn layer_id(value: u8) -> LayerId {
+        LayerId::from_bytes([value; 16])
+    }
+
+    fn document() -> Document {
+        Document {
+            id: DocumentId::from_bytes([1; 16]),
+            title: "Test".into(),
+            extent: CanvasExtent::new(rational(1920, 1), rational(1080, 1), CanvasUnit::Pixel, rational(300, 1))
+                .expect("valid canvas"),
+            color_profile: ColorProfile::Srgb,
+            revision: 0,
+            layers: vec![Layer::standard(layer_id(1), "Standard")],
+        }
+    }
+
+    fn content_id(value: u8) -> ContentId {
+        ContentId::new(DigestAlgorithm::Sha256, [value; 32])
+    }
+
+    fn test_stroke() -> hanacreate_document::ProceduralStroke {
+        hanacreate_document::ProceduralStroke {
+            payload_version: 1,
+            brush_id: BrushId::from_bytes([3; 16]),
+            brush_version: 1,
+            program: BrushProgram {
+                nodes: vec![
+                    BrushNode { id: BrushNodeId(0), kind: BrushNodeKind::Input(BrushInput::Pressure) },
+                    BrushNode { id: BrushNodeId(1), kind: BrushNodeKind::Input(BrushInput::Constant(Fixed::ONE)) },
+                ],
+                diameter_output: BrushNodeId(1),
+                opacity_output: BrushNodeId(0),
+                shape: StampShape::Circle,
+                spacing: Fixed::from_raw(250_000),
+            },
+            base_diameter: Fixed::from_raw(10 * Fixed::SCALE),
+            color: LinearRgba16 { red: 65_535, green: 0, blue: 0, alpha: 65_535 },
+            blend_mode: hanacreate_document::BlendMode::Normal,
+            deterministic_seed: 1,
+            transform: AffineTransform::default(),
+            samples: vec![StrokeSample {
+                x: Fixed::ZERO,
+                y: Fixed::ZERO,
+                pressure: 65_535,
+                tilt_x: 0,
+                tilt_y: 0,
+                azimuth: 0,
+                timestamp_ns: 1,
+            }],
+        }
+    }
+
+    #[test]
+    fn edits_are_atomic_and_undo_redo_restore_the_document() {
+        let mut session = DocumentSession::new(document()).expect("valid session");
+        let initial = session.document().clone();
+
+        let mut transaction = Transaction::new();
+        transaction.push(Edit::SetVisibility { id: layer_id(1), visible: false });
+        transaction.push(Edit::SetBlendMode { id: layer_id(1), blend_mode: BlendMode::Multiply });
+        session.apply(transaction).expect("apply transaction");
+
+        assert!(!session.document().layers[0].visible);
+        assert_eq!(session.document().layers[0].blend_mode, BlendMode::Multiply);
+        assert!(session.can_undo());
+
+        session.undo().expect("undo transaction");
+        assert_eq!(session.document().layers, initial.layers);
+        assert!(session.can_redo());
+
+        session.redo().expect("redo transaction");
+        assert!(!session.document().layers[0].visible);
+        assert_eq!(session.document().layers[0].blend_mode, BlendMode::Multiply);
+    }
+
+    #[test]
+    fn failed_transaction_rolls_back_earlier_edits() {
+        let mut session = DocumentSession::new(document()).expect("valid session");
+        let mut transaction = Transaction::new();
+        transaction.push(Edit::SetVisibility { id: layer_id(1), visible: false });
+        transaction.push(Edit::SetOpacity { id: layer_id(99), opacity: Opacity::TRANSPARENT });
+
+        assert!(session.apply(transaction).is_err());
+        assert!(session.document().layers[0].visible);
+        assert_eq!(session.document().revision, 0);
+        assert!(!session.can_undo());
+    }
+
+    #[test]
+    fn standard_layer_retains_scaleable_operations_and_raster_checkpoints() {
+        let mut session = DocumentSession::new(document()).expect("valid session");
+        let payload = session.insert_object(test_stroke().encode_payload().expect("encode stroke"));
+        let checkpoint = session.insert_object(b"render checkpoint".to_vec());
+        let procedural = StandardPaintOperation {
+            kind: hanacreate_document::StandardPaintOperationKind::ProceduralStroke { payload },
+        };
+        let mut transaction = Transaction::new();
+        transaction.push(Edit::AppendPaintOperation { id: layer_id(1), operation: procedural });
+        transaction.push(Edit::SetTile {
+            id: layer_id(1),
+            coordinate: TileCoord { x: 0, y: 0 },
+            content: Some(checkpoint),
+        });
+        session.apply(transaction).expect("apply Standard paint content");
+
+        assert_eq!(session.document().layers[0].resolution_capability(), ResolutionCapability::Scaleable);
+    }
+
+    fn sample(x: i64, timestamp_ns: u64) -> StrokeSample {
+        StrokeSample {
+            x: Fixed::from_raw(x),
+            y: Fixed::ZERO,
+            pressure: 65_535,
+            tilt_x: 0,
+            tilt_y: 0,
+            azimuth: 0,
+            timestamp_ns,
+        }
+    }
+
+    fn template() -> StrokeTemplate {
+        let stroke = test_stroke();
+        StrokeTemplate {
+            brush_id: stroke.brush_id,
+            brush_version: stroke.brush_version,
+            program: stroke.program,
+            base_diameter: stroke.base_diameter,
+            color: stroke.color,
+            blend_mode: stroke.blend_mode,
+            deterministic_seed: stroke.deterministic_seed,
+            transform: stroke.transform,
+        }
+    }
+
+    #[test]
+    fn queued_strokes_publish_immutable_preview_then_commit_on_end() {
+        let mut session = DocumentSession::new(document()).expect("valid session");
+        let (input, mut receiver) = stroke_input_channel();
+        let stroke_id = StrokeId::from_bytes([7; 16]);
+        let old_document = session.immutable_document();
+        input.begin_stroke(stroke_id, layer_id(1), template(), sample(0, 1)).expect("enqueue begin");
+        input
+            .append_samples(stroke_id, vec![sample(10 * Fixed::SCALE, 2), sample(20 * Fixed::SCALE, 3)])
+            .expect("enqueue historical samples");
+        assert_eq!(session.process_input(&mut receiver).expect("process samples"), 2);
+        let preview = session.render_snapshot();
+        assert_eq!(preview.active_strokes.len(), 1);
+        assert_eq!(preview.active_strokes[0].stroke.samples.len(), 3);
+        assert!(preview.document.layers[0].content == LayerContent::StandardPaint(StandardPaintContent::default()));
+        assert!(old_document.layers[0].visible);
+
+        input.end_stroke(stroke_id).expect("enqueue end");
+        session.process_input(&mut receiver).expect("commit stroke");
+        let committed = session.render_snapshot();
+        assert!(committed.active_strokes.is_empty());
+        let LayerContent::StandardPaint(content) = &committed.document.layers[0].content else {
+            panic!("expected Standard Paint layer");
+        };
+        assert_eq!(content.operations.len(), 1);
+        let hanacreate_document::StandardPaintOperationKind::ProceduralStroke { payload } = &content.operations[0].kind
+        else {
+            panic!("expected Standard Paint payload reference");
+        };
+        let stored_bytes = session.object_bytes(*payload).expect("stroke payload stored");
+        let stored_stroke =
+            hanacreate_document::ProceduralStroke::decode_payload(&stored_bytes).expect("decode stored stroke");
+        assert_eq!(stored_stroke, preview.active_strokes[0].stroke);
+        assert_eq!(old_document.revision, 0);
+        assert_eq!(committed.document.revision, 1);
+    }
+
+    #[test]
+    fn zero_brush_version_is_rejected_before_a_stroke_becomes_active() {
+        let mut session = DocumentSession::new(document()).expect("valid session");
+        let (input, mut receiver) = stroke_input_channel();
+        let stroke_id = StrokeId::from_bytes([0x31; 16]);
+        let mut invalid = template();
+        invalid.brush_version = 0;
+        input.begin_stroke(stroke_id, layer_id(1), invalid, sample(0, 1)).expect("enqueue begin");
+
+        assert_eq!(session.process_input(&mut receiver), Err(EditError::InvalidStrokeTemplate(stroke_id)));
+        assert!(session.render_snapshot().active_strokes.is_empty());
+        assert_eq!(session.document().revision, 0);
+    }
+
+    #[test]
+    fn stroke_sample_limit_is_checked_before_extending_active_input() {
+        let mut session = DocumentSession::new(document()).expect("valid session");
+        let (input, mut receiver) = stroke_input_channel();
+        let stroke_id = StrokeId::from_bytes([0x32; 16]);
+        input.begin_stroke(stroke_id, layer_id(1), template(), sample(0, 1)).expect("enqueue begin");
+        assert_eq!(session.process_input_with_limit(&mut receiver, 1).expect("process begin"), 1);
+
+        let active = session.active_strokes.get_mut(&stroke_id).expect("active stroke");
+        active.samples.resize(hanacreate_document::MAX_PROCEDURAL_STROKE_SAMPLES, sample(0, 1));
+        input.append_samples(stroke_id, vec![sample(1, 2)]).expect("enqueue overflow sample");
+
+        assert_eq!(session.process_input(&mut receiver), Err(EditError::StrokeSampleLimitExceeded(stroke_id)));
+        assert_eq!(
+            session.active_strokes.get(&stroke_id).expect("stroke retained").samples.len(),
+            hanacreate_document::MAX_PROCEDURAL_STROKE_SAMPLES
+        );
+    }
+
+    #[test]
+    fn failed_stroke_commit_does_not_leave_an_unreferenced_payload_object() {
+        let mut session = DocumentSession::new(document()).expect("valid session");
+        let (input, mut receiver) = stroke_input_channel();
+        let stroke_id = StrokeId::from_bytes([0x33; 16]);
+        input.begin_stroke(stroke_id, layer_id(1), template(), sample(0, 1)).expect("enqueue begin");
+        assert_eq!(session.process_input_with_limit(&mut receiver, 1).expect("process begin"), 1);
+
+        let mut remove = Transaction::new();
+        remove.push(Edit::RemoveLayer { id: layer_id(1) });
+        session.apply(remove).expect("remove active stroke layer");
+
+        let objects_before = session.objects.len();
+        input.end_stroke(stroke_id).expect("enqueue end");
+        assert_eq!(session.process_input(&mut receiver), Err(EditError::LayerNotFound(layer_id(1))));
+        assert_eq!(session.objects.len(), objects_before);
+        assert!(session.active_strokes.contains_key(&stroke_id));
+    }
+
+    #[test]
+    fn failed_stroke_commit_preserves_a_preexisting_deduplicated_object() {
+        let mut session = DocumentSession::new(document()).expect("valid session");
+        let (input, mut receiver) = stroke_input_channel();
+        let stroke_id = StrokeId::from_bytes([0x34; 16]);
+        input.begin_stroke(stroke_id, layer_id(1), template(), sample(0, 1)).expect("enqueue begin");
+        assert_eq!(session.process_input_with_limit(&mut receiver, 1).expect("process begin"), 1);
+
+        let stroke_bytes = session
+            .active_strokes
+            .get(&stroke_id)
+            .expect("active stroke")
+            .to_stroke()
+            .encode_payload()
+            .expect("encode payload");
+        let payload = session.insert_object(stroke_bytes);
+        let objects_before = session.objects.len();
+
+        let mut remove = Transaction::new();
+        remove.push(Edit::RemoveLayer { id: layer_id(1) });
+        session.apply(remove).expect("remove active stroke layer");
+        input.end_stroke(stroke_id).expect("enqueue end");
+        assert_eq!(session.process_input(&mut receiver), Err(EditError::LayerNotFound(layer_id(1))));
+        assert_eq!(session.objects.len(), objects_before);
+        assert!(session.object_bytes(payload).is_some());
+    }
+
+    #[test]
+    fn bounded_input_queue_returns_retryable_samples_without_blocking_or_dropping_them() {
+        let mut session = DocumentSession::new(document()).expect("valid session");
+        let (input, mut receiver) = stroke_input_channel_with_capacity(NonZeroUsize::new(1).expect("capacity"));
+        let stroke_id = StrokeId::from_bytes([5; 16]);
+        input.begin_stroke(stroke_id, layer_id(1), template(), sample(0, 1)).expect("enqueue begin");
+
+        let pending = input
+            .append_samples(stroke_id, vec![sample(10, 2), sample(20, 3)])
+            .expect_err("full queue returns samples immediately");
+        let InputQueueError::Full(pending) = pending else {
+            panic!("expected bounded queue backpressure");
+        };
+        assert_eq!(pending.command_count(), 1);
+        assert_eq!(pending.sample_count(), 2);
+
+        assert_eq!(session.process_input_with_limit(&mut receiver, 1).expect("process begin"), 1);
+        input.retry(pending).expect("retry retained samples");
+        assert_eq!(session.process_input(&mut receiver).expect("process samples"), 1);
+        input.end_stroke(stroke_id).expect("enqueue end");
+        session.process_input(&mut receiver).expect("commit stroke");
+
+        let LayerContent::StandardPaint(content) = &session.document().layers[0].content else {
+            panic!("expected Standard Paint layer");
+        };
+        let hanacreate_document::StandardPaintOperationKind::ProceduralStroke { payload } = &content.operations[0].kind
+        else {
+            panic!("expected procedural stroke");
+        };
+        let bytes = session.object_bytes(*payload).expect("retained stroke object");
+        let stroke = hanacreate_document::ProceduralStroke::decode_payload(&bytes).expect("decode stroke");
+        assert_eq!(stroke.samples, vec![sample(0, 1), sample(10, 2), sample(20, 3)]);
+    }
+
+    #[test]
+    fn oversized_motion_batches_are_split_into_bounded_ordered_commands() {
+        let (input, receiver) = stroke_input_channel_with_capacity(NonZeroUsize::new(1).expect("capacity"));
+        let stroke_id = StrokeId::from_bytes([4; 16]);
+        let samples = (0..MAX_STROKE_INPUT_BATCH_SAMPLES + 2)
+            .map(|index| sample(index as i64, index as u64 + 1))
+            .collect::<Vec<_>>();
+
+        let pending = input.append_samples(stroke_id, samples).expect_err("five chunks exceed four slots");
+        let InputQueueError::Full(pending) = pending else {
+            panic!("expected queue backpressure");
+        };
+        assert_eq!(pending.command_count(), 1);
+        assert_eq!(pending.sample_count(), 2);
+        assert!(
+            matches!(receiver.receiver.try_recv(), Ok(StrokeInputCommand::Samples { samples, .. }) if samples.len() == MAX_STROKE_INPUT_BATCH_SAMPLES)
+        );
+        assert!(matches!(receiver.receiver.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        input.retry(pending).expect("retry final bounded batch");
+        assert!(
+            matches!(receiver.receiver.try_recv(), Ok(StrokeInputCommand::Samples { samples, .. }) if samples.len() == 2)
+        );
+    }
+
+    #[test]
+    fn input_actor_budget_defers_commands_without_dropping_or_reordering_them() {
+        let mut session = DocumentSession::new(document()).expect("valid session");
+        let (input, mut receiver) = stroke_input_channel();
+        let stroke_id = StrokeId::from_bytes([6; 16]);
+        input.begin_stroke(stroke_id, layer_id(1), template(), sample(0, 1)).expect("begin");
+        input.end_stroke(stroke_id).expect("end");
+        assert_eq!(session.process_input_with_limit(&mut receiver, 1).expect("first actor tick"), 1);
+        assert_eq!(session.render_snapshot().active_strokes.len(), 1);
+        assert_eq!(session.document().revision, 0);
+        assert_eq!(session.process_input_with_limit(&mut receiver, 1).expect("second actor tick"), 1);
+        assert!(session.render_snapshot().active_strokes.is_empty());
+        assert_eq!(session.document().revision, 1);
+    }
+
+    #[test]
+    fn rejected_input_is_retained_and_later_commands_cannot_overtake_it() {
+        let mut document = document();
+        document.layers[0].content = LayerContent::Raster(hanacreate_document::RasterContent::default());
+        let mut session = DocumentSession::new(document).expect("valid raster document");
+        let (input, mut receiver) = stroke_input_channel();
+        let stroke_id = StrokeId::from_bytes([9; 16]);
+        input.begin_stroke(stroke_id, layer_id(1), template(), sample(0, 1)).expect("enqueue begin");
+        input.end_stroke(stroke_id).expect("enqueue end");
+
+        assert_eq!(session.process_input(&mut receiver), Err(EditError::StrokeLayerNotStandard(layer_id(1))));
+        assert_eq!(receiver.pending_commands(), 1);
+        assert_eq!(session.document().revision, 0);
+
+        assert_eq!(session.process_input(&mut receiver), Err(EditError::StrokeLayerNotStandard(layer_id(1))));
+        assert_eq!(receiver.pending_commands(), 1);
+        assert_eq!(session.document().revision, 0);
+    }
+
+    #[test]
+    fn rejected_input_can_only_be_discarded_by_explicit_acknowledgement() {
+        let mut document = document();
+        document.layers[0].content = LayerContent::Raster(hanacreate_document::RasterContent::default());
+        let mut session = DocumentSession::new(document).expect("valid session");
+        let (input, mut receiver) = stroke_input_channel();
+        let stroke_id = StrokeId::from_bytes([0x35; 16]);
+        input.begin_stroke(stroke_id, layer_id(1), template(), sample(0, 1)).expect("enqueue begin");
+        input.end_stroke(stroke_id).expect("enqueue end");
+
+        assert_eq!(session.process_input(&mut receiver), Err(EditError::StrokeLayerNotStandard(layer_id(1))));
+        assert_eq!(receiver.pending_commands(), 1);
+        assert!(receiver.discard_rejected_command(), "caller explicitly acknowledges the bad begin");
+        assert_eq!(receiver.pending_commands(), 0);
+
+        assert_eq!(session.process_input(&mut receiver), Err(EditError::StrokeNotActive(stroke_id)));
+        assert_eq!(receiver.pending_commands(), 1, "the end command is not allowed to overtake implicitly");
+        assert!(receiver.discard_rejected_command(), "caller explicitly acknowledges the orphan end");
+        assert_eq!(receiver.pending_commands(), 0);
+    }
+
+    #[test]
+    fn cancelling_a_stroke_never_commits_a_document_operation() {
+        let mut session = DocumentSession::new(document()).expect("valid session");
+        let (input, mut receiver) = stroke_input_channel();
+        let stroke_id = StrokeId::from_bytes([8; 16]);
+        input.begin_stroke(stroke_id, layer_id(1), template(), sample(0, 1)).expect("begin");
+        input.cancel_stroke(stroke_id).expect("cancel");
+        session.process_input(&mut receiver).expect("process cancel");
+        assert!(session.render_snapshot().active_strokes.is_empty());
+        assert_eq!(session.document().revision, 0);
+    }
+
+    #[test]
+    fn session_rejects_missing_or_corrupt_standard_paint_payloads() {
+        let payload = ContentId::new(hanacreate_document::DigestAlgorithm::Sha256, [7; 32]);
+        let mut document = document();
+        let LayerContent::StandardPaint(content) = &mut document.layers[0].content else {
+            panic!("expected Standard Paint layer");
+        };
+        content.operations.push(StandardPaintOperation {
+            kind: hanacreate_document::StandardPaintOperationKind::ProceduralStroke { payload },
+        });
+        assert!(
+            matches!(DocumentSession::new(document.clone()), Err(EditError::MissingPaintPayload(id)) if id == payload)
+        );
+
+        let wrong_bytes = b"not the requested digest".to_vec();
+        let wrong_store = BTreeMap::from([(*payload.digest(), wrong_bytes)]);
+        assert!(
+            matches!(DocumentSession::new_with_objects(document, wrong_store), Err(EditError::ObjectDigestMismatch(id)) if id == payload)
+        );
+    }
+
+    #[test]
+    fn appending_a_missing_payload_rolls_back_the_entire_transaction() {
+        let mut session = DocumentSession::new(document()).expect("valid session");
+        let payload = ContentId::new(hanacreate_document::DigestAlgorithm::Sha256, [8; 32]);
+        let mut transaction = Transaction::new();
+        transaction.push(Edit::AppendPaintOperation {
+            id: layer_id(1),
+            operation: StandardPaintOperation {
+                kind: hanacreate_document::StandardPaintOperationKind::ProceduralStroke { payload },
+            },
+        });
+        assert!(matches!(session.apply(transaction), Err(EditError::MissingPaintPayload(id)) if id == payload));
+        let LayerContent::StandardPaint(content) = &session.document().layers[0].content else {
+            panic!("expected Standard Paint layer");
+        };
+        assert!(content.operations.is_empty());
+        assert_eq!(session.document().revision, 0);
+    }
+
+    #[test]
+    fn typed_standard_paint_operations_participate_in_undo_and_redo() {
+        let mut session = DocumentSession::new(document()).expect("valid session");
+        let payload = session.insert_object(test_stroke().encode_payload().expect("encode stroke"));
+        let operation = StandardPaintOperation {
+            kind: hanacreate_document::StandardPaintOperationKind::ProceduralStroke { payload },
+        };
+        let mut transaction = Transaction::new();
+        transaction.push(Edit::AppendPaintOperation { id: layer_id(1), operation });
+        session.apply(transaction).expect("append typed paint operation");
+        let LayerContent::StandardPaint(content) = &session.document().layers[0].content else {
+            panic!("expected Standard Paint layer");
+        };
+        assert_eq!(content.operations.len(), 1);
+        session.undo().expect("undo paint operation");
+        let LayerContent::StandardPaint(content) = &session.document().layers[0].content else {
+            panic!("expected Standard Paint layer");
+        };
+        assert!(content.operations.is_empty());
+        session.redo().expect("redo paint operation");
+        let LayerContent::StandardPaint(content) = &session.document().layers[0].content else {
+            panic!("expected Standard Paint layer");
+        };
+        assert_eq!(content.operations.len(), 1);
+    }
+
+    #[test]
+    fn pixel_native_operations_make_standard_layer_mixed_resolution() {
+        let mut session = DocumentSession::new(document()).expect("valid session");
+        let source_checkpoint = session.insert_object(b"source pixel checkpoint".to_vec());
+        let output_checkpoint = session.insert_object(b"output pixel checkpoint".to_vec());
+        let pixel_effect = StandardPaintOperation {
+            kind: hanacreate_document::StandardPaintOperationKind::PixelEffect(
+                hanacreate_document::PixelEffectOperation {
+                    kind: hanacreate_document::PixelEffectKind::Smudge,
+                    source_checkpoint,
+                    output_checkpoint,
+                    sampling_dpi: 300,
+                },
+            ),
+        };
+        let mut transaction = Transaction::new();
+        transaction.push(Edit::AppendPaintOperation { id: layer_id(1), operation: pixel_effect });
+        session.apply(transaction).expect("apply raster operation");
+
+        assert_eq!(session.document().layers[0].resolution_capability(), ResolutionCapability::Mixed);
+    }
+
+    #[test]
+    fn pixel_native_operation_with_missing_checkpoint_rolls_back() {
+        let mut session = DocumentSession::new(document()).expect("valid session");
+        let source_checkpoint = session.insert_object(b"available source checkpoint".to_vec());
+        let missing_checkpoint = content_id(99);
+        let operation = StandardPaintOperation {
+            kind: hanacreate_document::StandardPaintOperationKind::PixelEffect(
+                hanacreate_document::PixelEffectOperation {
+                    kind: hanacreate_document::PixelEffectKind::Smudge,
+                    source_checkpoint,
+                    output_checkpoint: missing_checkpoint,
+                    sampling_dpi: 300,
+                },
+            ),
+        };
+        let mut transaction = Transaction::new();
+        transaction.push(Edit::AppendPaintOperation { id: layer_id(1), operation });
+
+        assert!(matches!(
+            session.apply(transaction),
+            Err(EditError::MissingContentObject(id)) if id == missing_checkpoint
+        ));
+        let LayerContent::StandardPaint(content) = &session.document().layers[0].content else {
+            panic!("expected Standard Paint layer");
+        };
+        assert!(content.operations.is_empty());
+        assert_eq!(session.document().revision, 0);
+    }
+
+    #[test]
+    fn nested_duplicate_ids_roll_back_the_whole_transaction() {
+        let mut session = DocumentSession::new(document()).expect("valid session");
+        let duplicate_group = Layer {
+            id: layer_id(2),
+            name: "Invalid group".into(),
+            visible: true,
+            opacity: Opacity::OPAQUE,
+            blend_mode: BlendMode::Normal,
+            clipped: false,
+            mask: None,
+            content: LayerContent::Group(hanacreate_document::GroupContent {
+                children: vec![Layer::standard(layer_id(1), "Duplicate nested child")],
+            }),
+        };
+        let mut transaction = Transaction::new();
+        transaction.push(Edit::SetVisibility { id: layer_id(1), visible: false });
+        transaction.push(Edit::InsertLayer { parent: None, index: 1, layer: duplicate_group });
+
+        assert!(matches!(session.apply(transaction), Err(EditError::Document(_))));
+        assert!(session.document().layers[0].visible);
+        assert_eq!(session.document().layers.len(), 1);
+        assert_eq!(session.document().revision, 0);
+    }
+
+    #[test]
+    fn duplicate_layer_ids_are_rejected_without_mutation() {
+        let mut session = DocumentSession::new(document()).expect("valid session");
+        let mut transaction = Transaction::new();
+        transaction.push(Edit::InsertLayer {
+            parent: None,
+            index: 1,
+            layer: Layer::standard(layer_id(1), "Duplicate"),
+        });
+
+        assert_eq!(session.apply(transaction), Err(EditError::DuplicateLayerId(layer_id(1))));
+        assert_eq!(session.document().layers.len(), 1);
+    }
+
+    #[test]
+    fn nested_layer_removal_restores_its_parent_and_position() {
+        let mut doc = document();
+        let group_id = layer_id(2);
+        let child_id = layer_id(3);
+        doc.layers.push(Layer {
+            id: group_id,
+            name: "Group".into(),
+            visible: true,
+            opacity: Opacity::OPAQUE,
+            blend_mode: BlendMode::Normal,
+            clipped: false,
+            mask: None,
+            content: LayerContent::Group(hanacreate_document::GroupContent {
+                children: vec![Layer {
+                    id: layer_id(4),
+                    name: "Nested group".into(),
+                    visible: true,
+                    opacity: Opacity::OPAQUE,
+                    blend_mode: BlendMode::Normal,
+                    clipped: false,
+                    mask: None,
+                    content: LayerContent::Group(hanacreate_document::GroupContent {
+                        children: vec![Layer::standard(child_id, "Child")],
+                    }),
+                }],
+            }),
+        });
+        let mut session = DocumentSession::new(doc).expect("valid nested document");
+
+        let mut remove = Transaction::new();
+        remove.push(Edit::RemoveLayer { id: child_id });
+        session.apply(remove).expect("remove child");
+        session.undo().expect("restore child");
+
+        assert!(matches!(session.document().layers[1].content, LayerContent::Group(_)));
+        let LayerContent::Group(group) = &session.document().layers[1].content else {
+            return;
+        };
+        assert!(matches!(group.children[0].content, LayerContent::Group(_)));
+        let LayerContent::Group(nested) = &group.children[0].content else {
+            return;
+        };
+        assert_eq!(nested.children[0].id, child_id);
+    }
+}

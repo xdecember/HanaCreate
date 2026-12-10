@@ -1,0 +1,20 @@
+[package]
+name = "hanacreate-renderer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+license.workspace = true
+description = "HanaCreate renderer resource budgets and tile-residency admission"
+
+[dependencies]
+hanacreate-document = { path = "../hanacreate-document" }
+naga = { version = "30", default-features = false, features = ["wgsl-in"] }
+wgpu.workspace = true
+bytemuck.workspace = true
+
+[dev-dependencies]
+pollster = { workspace = true }
+
+[lints]
+workspace = true

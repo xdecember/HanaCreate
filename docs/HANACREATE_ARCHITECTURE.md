@@ -1,10 +1,10 @@
 # HanaCreate architecture and implementation plan
 
-Status: baseline inspection and implementation validation, 2026-11-25.
+Status: native engine rewrite in progress, 2026-12-01.
 
 ## Product boundary
 
-HanaCreate is the product. ProCraft is its upstream compatibility baseline, not the product identity. Preserve the existing Rust drawing engine and cross-platform document behavior while moving product-facing identity, persistence, rendering capabilities, and desktop presentation behind HanaCreate-owned boundaries. Keep upstream import/export compatibility explicit; do not silently fork or rename every internal crate identifier before there is a tested migration plan.
+HanaCreate is a standalone drawing application. ProCraft supplies a reference for interaction design and selected behavior, not the engine, storage format, package identity, or release state. Replace the ProCraft engine behind the current human-facing workflow. Preserve useful HCI patterns while removing legacy implementation limits only when the HanaCreate document and renderer can support the replacement safely. Upstream changes enter through reviewed PR/commit references and explicit compatibility adapters, never routine branch merges.
 
 ## Verified baseline
 
@@ -15,7 +15,8 @@ HanaCreate is the product. ProCraft is its upstream compatibility baseline, not 
 - A bundled vector-layers WASM plugin already exists and declares a vector layer kind and SVG export. This proves an extension exists, not that vector strokes have first-class native ownership, brush-tool parity, persistence guarantees, or seamless raster effects.
 - Native document code currently reads a Procreate-compatible ZIP package (Document.archive, 256 px LZ4 tiles, preview and time-lapse segments). This is an interoperability path, not HanaCreate's own format.
 - Existing GPU layer tiles and memory-trimming paths exist. Large-canvas performance work must measure allocation, residency, upload/readback, compositing and frame pacing rather than assume the renderer has no memory policy.
-- HVS core currently exposes CRC32C and SHA-256 primitives and a source-backed HVS-Archive reader/verifier. The documented HVS v2 container has no writer in the inspected HVS workspace; do not make production saves depend on a nonexistent writer or conflate HVS v2 with HVFS.
+- Android startup preparation is an optional, low-priority lane: it waits until after the first frame plus a five-second quiet period, admits work using system memory headroom, and only prepares GPU/brush resources while the gallery is idle. See `docs/STARTUP_RESOURCE_ADMISSION_AND_PRELOAD.md`; this is not a hard resource budget or a substitute for the future byte-bounded render/tile scheduler.
+- HanaVeronica has a new HNCREAT1 prototype for native HanaCreate packages. The existing hv-format HVS container and HVS-Archive remain separate legacy formats and are not used by the native save path. HNCREAT1 still needs streaming writes, atomic snapshots, recovery and licensing/pinning before production use.
 - Zig 0.17.1 and Rust 1.98.0 are installed on the development machine.
 - The current CLIP importer uses `clipfile` 1.2.0. It reads canvas metadata, layer hierarchy, raster mipmaps, masks, blend IDs, vector records, previews, time-lapse records and animation metadata. CLIP vector layers retain their original raw vector records in native layer-data sidecars and keep a raster projection for immediate display and paint compatibility. The projection now uses per-point width and opacity factors rather than averaging them across a stroke. The original source `.clip` is also retained as `source.clip` when the source file is at most 512 MiB. The HanaCreate vector-path editor is not yet connected to these records. For the supplied 13.5 MiB `Illustration2clip`, the complete source archive is retained, including referenced brush records; velocity/stabilization settings are preserved only as source data and are not yet decoded or replayed by HanaCreate.
 - `Illustration1clip` is 2280 × 3450 at 300 DPI with 47 layers and 45 pixel sources. All 47 layers were inspected individually and have raw blend mode 0 (Normal). It has one V1 time-lapse record spread over 11 blobs (565,314,008 decoded bytes), which remains unsupported. `Illustration2clip` is 4961 × 7016 at 600 DPI with five layers, 723 vector strokes and one V2 time-lapse record (13,231,811 decoded bytes, 12 PNG snapshots). Its V2 snapshots are imported into HanaCreate time-lapse JPEG frames; the original timing is not retained. Its original source file is preserved beside the artwork, and the vector layer's raw source records are stored in its native layer-data sidecar. Both samples have only Normal layer blends, no masks or animation tracks, and three unsupported-content layers each. These are corpus checks, not proof of full-fidelity conversion.
@@ -24,7 +25,7 @@ HanaCreate is the product. ProCraft is its upstream compatibility baseline, not 
 
 ### 1. Document model: heterogeneous, editable content
 
-Keep a stable document graph in the engine. Introduce a native content abstraction with explicit variants:
+Keep a stable document graph in hanacreate-document. hanacreate-engine owns edits and undo/redo transactions. Introduce a native content abstraction with explicit variants:
 - Raster tiles: premultiplied linear-light pixel payloads with declared color profile and precision.
 - Vector scene: paths, pressure-aware stroke outlines/centerlines, fill rules, brush/material references, transforms, and stable object IDs.
 - Hybrid/lossless paint surface: vector-like retained edit operations plus a deterministic raster cache. It supports raster brush operations, blending, masks, liquify and filters. The cache is disposable; retained operations are authoritative until an operation cannot be represented losslessly, at which point the layer records an explicit rasterization boundary.
@@ -34,7 +35,7 @@ A vector layer remains truly vector and is not forced through raster-only operat
 
 ### 2. Rendering and high-resolution performance
 
-Use a tile/region renderer with demand-driven residency:
+Use a tile/region renderer with demand-driven residency. The new renderer policy uses explicit nonzero budgets for decoded CPU tiles, resident GPU tiles and working textures. It admits ActiveEdit, Visible, Prefetch and Background requests by priority, and rolls back partial eviction if an admission fails. This policy is not connected to wgpu yet; platform memory telemetry and device calibration remain required.
 - Keep document coordinates independent of display pixels and DPI.
 - Tile work is bounded and scheduled by visible region, edit region, and prefetch priority.
 - Keep CPU authoritative tile/operation data separate from GPU cache residency.
@@ -51,7 +52,7 @@ Retain the existing 27 blend modes and verify every mode in the layer UI and GPU
 ### 4. HanaCreate file format
 
 Create a versioned .hanacreate package with:
-- a canonical manifest (format version, document UUID, dimensions, DPI, color profile, feature flags, object table);
+- a canonical manifest (format version, document UUID, logical extent, DPI, color profile, feature flags, object table);
 - independently addressable content objects (raster tiles, vector scene chunks, operation logs, thumbnails, previews, references and optional time-lapse);
 - per-object content digests, bounded lengths, explicit codecs and strict parser limits;
 - deterministic serialization and golden fixtures;
@@ -59,11 +60,11 @@ Create a versioned .hanacreate package with:
 - forward-compatible unknown optional records and fail-closed unknown required features;
 - an importer for existing .procraft/Procreate-compatible projects and explicit export where fidelity is representable.
 
-Do not use the current HVS v2 reader as a writer. Define a storage adapter so a future qualified HVS writer can provide object storage/deduplication without changing the HanaCreate document schema. Reuse HVS hashing/verification primitives only through a narrow adapter after license/API review and test coverage. Never mix HVS v2 and HVFS identities or claim that one is the other.
+Native .hanacreate uses the HanaVeronica hanacreate-format package's HNCREAT1 envelope, not HVS v2 or HVS-Archive. The first implementation uses SHA-256 object IDs and Zstandard/raw payloads. Keep the document schema independent from this envelope. The current builder is in-memory and remains a prototype until spool-backed writing, atomic snapshot publication, recovery, and Android/Windows qualification pass. Do not mix legacy HVS BLAKE2b object IDs with HanaVeronica SHA-256 identities.
 
 ### 5. Rust and Zig responsibilities
 
-Rust owns the document model, editing semantics, brush behavior, serialization, deterministic CPU reference paths, and safe public API. Zig is the application/build orchestration and selected platform/rendering integration layer where a measured benefit exists. Avoid duplicating document business logic in Zig. Any Rust/Zig boundary is versioned, typed, bounded, and covered by ABI conformance tests.
+Rust owns the document model, editing semantics, brush behavior, serialization, deterministic CPU reference paths, and safe public API. The initial HanaCreate document and transaction crates are separate from the legacy ProCraft engine and renderer. Zig owns the small deterministic Android startup-preload admission policy; Android supplies the live memory metrics, Rust wraps the Zig C ABI behind a safe UniFFI method, and Kotlin owns lifecycle timing and execution priority. The Zig policy does not schedule work, inspect Android state, enforce budgets, or duplicate document logic. Keep future Zig platform/rendering integration evidence-led. Any Rust/Zig boundary must remain narrow, typed, bounded, and covered by ABI tests.
 
 ### 6. UI direction
 

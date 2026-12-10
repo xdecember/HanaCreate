@@ -1,0 +1,20 @@
+[package]
+name = "hanacreate-session"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hanacreate-document = { path = "../hanacreate-document" }
+hanacreate-engine = { path = "../hanacreate-engine" }
+hanacreate-renderer = { path = "../hanacreate-renderer" }
+hanacreate-storage = { path = "../hanacreate-storage" }
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

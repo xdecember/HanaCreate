@@ -1,6 +1,20 @@
 [workspace]
 resolver = "3"
-members = ["crates/engine", "crates/gpu", "crates/core", "android/bindgen", "desktop"]
+members = [
+    "crates/engine",
+    "crates/gpu",
+    "crates/core",
+    "crates/hanacreate-document",
+    "crates/hanacreate-bridge",
+    "crates/hanacreate-engine",
+    "crates/hanacreate-session",
+    "crates/hanacreate-renderer",
+    "crates/hanacreate-storage",
+    "android/bindgen",
+    "desktop",
+]
+# HanaVeronica stays its own workspace and is consumed as a pinned snapshot, never as a member.
+exclude = ["vendor/hanaveronica"]
 
 [workspace.package]
 version = "0.0.1"

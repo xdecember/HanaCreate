@@ -1,0 +1,493 @@
+//! Headless HanaCreate document session. This composes the document engine, renderer and native
+//! SQLite history store without depending on Android, a window surface or the legacy ProCraft core.
+
+use hanacreate_document::{ContentId, DigestAlgorithm, Document, LinearRgba16};
+use hanacreate_engine::{
+    DocumentObjectStore, DocumentSession, EditError, RenderSnapshot, StrokeInputReceiver, Transaction,
+    stroke_input_channel,
+};
+pub use hanacreate_engine::{InputQueueError, PendingInput, StrokeId, StrokeInputSender, StrokeTemplate};
+use hanacreate_renderer::{
+    CpuRenderError, LogicalTileSpec, render_document_scanlines, render_standard_paint_layer_tile,
+};
+use hanacreate_storage::{
+    SqliteDocumentStore, SqliteRevision, SqliteRevisionSummary, SqliteSaveReport, StorageError, StreamObjectSource,
+};
+use std::io::Write;
+use std::path::Path;
+use std::sync::Arc;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum SessionError {
+    #[error(transparent)]
+    Edit(#[from] EditError),
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+    #[error(transparent)]
+    Render(#[from] CpuRenderError),
+    #[error("the SQLite document has no committed revision")]
+    NoSavedRevision,
+    #[error("the document has no Standard Paint layer to render")]
+    NoStandardPaintLayer,
+}
+
+/// The independently testable native editing session used before any Android bridge is switched.
+pub struct HanaCreateSession {
+    engine: DocumentSession,
+    input_sender: StrokeInputSender,
+    input_receiver: StrokeInputReceiver,
+}
+
+impl HanaCreateSession {
+    pub fn new(document: Document) -> Result<Self, SessionError> {
+        Ok(Self::from_engine(DocumentSession::new(document)?))
+    }
+
+    pub fn new_with_objects(
+        document: Document,
+        objects: std::collections::BTreeMap<[u8; 32], Vec<u8>>,
+    ) -> Result<Self, SessionError> {
+        Ok(Self::from_engine(DocumentSession::new_with_objects(document, objects)?))
+    }
+
+    fn from_engine(engine: DocumentSession) -> Self {
+        let (input_sender, input_receiver) = stroke_input_channel();
+        Self { engine, input_sender, input_receiver }
+    }
+
+    pub fn document(&self) -> &Document {
+        self.engine.document()
+    }
+
+    pub fn render_snapshot(&self) -> RenderSnapshot {
+        self.engine.render_snapshot()
+    }
+
+    /// Cloneable non-rendering input endpoint. Sending samples does not acquire a document or GPU lock.
+    pub fn input_sender(&self) -> StrokeInputSender {
+        self.input_sender.clone()
+    }
+
+    pub fn process_input(&mut self) -> Result<usize, SessionError> {
+        Ok(self.engine.process_input(&mut self.input_receiver)?)
+    }
+
+    pub fn process_input_with_limit(&mut self, max_commands: usize) -> Result<usize, SessionError> {
+        Ok(self.engine.process_input_with_limit(&mut self.input_receiver, max_commands)?)
+    }
+
+    /// Acknowledges and removes the rejected input command at the front of the actor queue.
+    /// Call only after handling the semantic error returned by process_input.
+    pub fn discard_rejected_input(&mut self) -> bool {
+        self.input_receiver.discard_rejected_command()
+    }
+
+    pub fn apply(&mut self, transaction: Transaction) -> Result<(), SessionError> {
+        self.engine.apply(transaction)?;
+        Ok(())
+    }
+
+    pub fn undo(&mut self) -> Result<(), SessionError> {
+        self.engine.undo()?;
+        Ok(())
+    }
+
+    pub fn redo(&mut self) -> Result<(), SessionError> {
+        self.engine.redo()?;
+        Ok(())
+    }
+
+    pub fn can_undo(&self) -> bool {
+        self.engine.can_undo()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        self.engine.can_redo()
+    }
+
+    /// Inserts an immutable payload and returns its content identity. The object is persisted only
+    /// when a document operation references it.
+    pub fn insert_object(&mut self, bytes: Vec<u8>) -> ContentId {
+        self.engine.insert_object(bytes)
+    }
+
+    /// Renders one bounded Standard Paint tile as little-endian linear RGBA16 bytes.
+    pub fn render_standard_paint_tile_rgba16(
+        &self,
+        origin_x: f64,
+        origin_y: f64,
+        width: u32,
+        height: u32,
+        pixels_per_logical_unit: f64,
+    ) -> Result<Vec<u8>, SessionError> {
+        let snapshot = self.engine.render_snapshot();
+        Self::render_snapshot_standard_paint_tile_rgba16(
+            &snapshot,
+            origin_x,
+            origin_y,
+            width,
+            height,
+            pixels_per_logical_unit,
+        )
+    }
+
+    /// Renders a previously captured immutable revision. Callers can release the document actor
+    /// lock immediately after `render_snapshot`; CPU/GPU work never holds that mutable-state lock.
+    pub fn render_snapshot_standard_paint_tile_rgba16(
+        snapshot: &RenderSnapshot,
+        origin_x: f64,
+        origin_y: f64,
+        width: u32,
+        height: u32,
+        pixels_per_logical_unit: f64,
+    ) -> Result<Vec<u8>, SessionError> {
+        const MAX_TILE_PIXELS: u64 = 1_048_576;
+        let tile_pixels = u64::from(width)
+            .checked_mul(u64::from(height))
+            .ok_or_else(|| SessionError::Storage(StorageError::Manifest("render tile area overflow".into())))?;
+        if width == 0
+            || height == 0
+            || tile_pixels > MAX_TILE_PIXELS
+            || !origin_x.is_finite()
+            || !origin_y.is_finite()
+            || !pixels_per_logical_unit.is_finite()
+            || pixels_per_logical_unit <= 0.0
+        {
+            return Err(SessionError::Storage(StorageError::Manifest(
+                "render tile dimensions, origin or scale are invalid".into(),
+            )));
+        }
+        let layer = snapshot.document.layers.first().ok_or(SessionError::NoStandardPaintLayer)?;
+        if !matches!(layer.content, hanacreate_document::LayerContent::StandardPaint(_)) {
+            return Err(SessionError::NoStandardPaintLayer);
+        }
+        let tile = render_standard_paint_layer_tile(
+            layer,
+            &snapshot.objects,
+            LogicalTileSpec {
+                origin_x,
+                origin_y,
+                width,
+                height,
+                pixels_per_logical_unit_x: pixels_per_logical_unit,
+                pixels_per_logical_unit_y: pixels_per_logical_unit,
+            },
+        )?;
+        let byte_count =
+            tile.pixels.len().checked_mul(8).ok_or_else(|| {
+                SessionError::Storage(StorageError::Manifest("render tile byte count overflow".into()))
+            })?;
+        let mut bytes = Vec::with_capacity(byte_count);
+        for pixel in tile.pixels {
+            bytes.extend_from_slice(&pixel.red.to_le_bytes());
+            bytes.extend_from_slice(&pixel.green.to_le_bytes());
+            bytes.extend_from_slice(&pixel.blue.to_le_bytes());
+            bytes.extend_from_slice(&pixel.alpha.to_le_bytes());
+        }
+        Ok(bytes)
+    }
+
+    /// Renders the immutable current revision to bounded rows. The callback receives one row at a
+    /// time; this method never materializes a full-canvas pixel buffer.
+    pub fn render_scanlines(
+        &self,
+        width: u32,
+        height: u32,
+        logical_width: f64,
+        logical_height: f64,
+        write_row: impl FnMut(u32, &[LinearRgba16]) -> Result<(), CpuRenderError>,
+    ) -> Result<(), SessionError> {
+        let snapshot = self.engine.render_snapshot();
+        render_document_scanlines(
+            &snapshot.document,
+            &snapshot.objects,
+            width,
+            height,
+            logical_width,
+            logical_height,
+            write_row,
+        )?;
+        Ok(())
+    }
+
+    pub fn save_sqlite(
+        &self,
+        path: impl AsRef<Path>,
+        saved_at_unix_ms: u64,
+        label: Option<&str>,
+    ) -> Result<SqliteSaveReport, SessionError> {
+        let snapshot = self.engine.render_snapshot();
+        Self::save_snapshot_sqlite(path, &snapshot, saved_at_unix_ms, label)
+    }
+
+    /// Persists an already-captured immutable revision. Callers can take the snapshot while
+    /// holding the document actor lock, then release it before slow SQLite I/O.
+    pub fn save_snapshot_sqlite(
+        path: impl AsRef<Path>,
+        snapshot: &RenderSnapshot,
+        saved_at_unix_ms: u64,
+        label: Option<&str>,
+    ) -> Result<SqliteSaveReport, SessionError> {
+        let source = SessionObjectSource { objects: Arc::clone(&snapshot.objects) };
+        let mut store = SqliteDocumentStore::open(path)?;
+        Ok(store.save(&snapshot.document, &source, saved_at_unix_ms, label)?)
+    }
+
+    pub fn open_sqlite(path: impl AsRef<Path>) -> Result<Self, SessionError> {
+        let store = SqliteDocumentStore::open(path)?;
+        let revision = store.current()?.ok_or(SessionError::NoSavedRevision)?;
+        let objects = store.read_revision_objects(revision.id)?;
+        Self::new_with_objects(revision.document, objects)
+    }
+
+    /// Restoring a revision creates a new current revision, then replaces the in-memory document
+    /// session. Active, uncommitted strokes are intentionally not restored.
+    pub fn restore_sqlite_revision(
+        &mut self,
+        path: impl AsRef<Path>,
+        revision_id: i64,
+        saved_at_unix_ms: u64,
+    ) -> Result<SqliteSaveReport, SessionError> {
+        let mut store = SqliteDocumentStore::open(path)?;
+        let current = store.current()?.ok_or(SessionError::NoSavedRevision)?;
+        let historical = store.revision(revision_id)?;
+        let objects = store.read_revision_objects(revision_id)?;
+        let next_document_revision = current.document.revision.max(historical.document.revision).saturating_add(1);
+        let mut restored_document = historical.document;
+        restored_document.revision = next_document_revision;
+        // Build and validate the replacement session before committing the restore revision.
+        let restored_engine = DocumentSession::new_with_objects(restored_document, objects)?;
+        let report = store.restore(revision_id, saved_at_unix_ms)?;
+        let committed = store.current()?.ok_or(SessionError::NoSavedRevision)?;
+        if committed.document.revision != next_document_revision {
+            return Err(SessionError::Storage(StorageError::Manifest(
+                "restored revision did not match the prepared session".into(),
+            )));
+        }
+        self.engine = restored_engine;
+        let (sender, receiver) = stroke_input_channel();
+        self.input_sender = sender;
+        self.input_receiver = receiver;
+        Ok(report)
+    }
+
+    pub fn history(path: impl AsRef<Path>) -> Result<Vec<SqliteRevision>, SessionError> {
+        Ok(SqliteDocumentStore::open(path)?.revisions()?)
+    }
+
+    /// Lightweight Version History rows; does not deserialize the historical document graphs.
+    pub fn history_summaries(path: impl AsRef<Path>) -> Result<Vec<SqliteRevisionSummary>, SessionError> {
+        Ok(SqliteDocumentStore::open(path)?.revision_summaries()?)
+    }
+
+    pub fn rename_revision(path: impl AsRef<Path>, revision_id: i64, label: Option<&str>) -> Result<(), SessionError> {
+        SqliteDocumentStore::open(path)?.rename_revision(revision_id, label)?;
+        Ok(())
+    }
+
+    pub fn delete_revision(path: impl AsRef<Path>, revision_id: i64) -> Result<(), SessionError> {
+        let mut store = SqliteDocumentStore::open(path)?;
+        store.delete_revision(revision_id)?;
+        Ok(())
+    }
+}
+
+struct SessionObjectSource {
+    objects: Arc<DocumentObjectStore>,
+}
+
+impl StreamObjectSource for SessionObjectSource {
+    fn object_len(&self, id: ContentId) -> Result<u64, StorageError> {
+        if id.algorithm() != DigestAlgorithm::Sha256 {
+            return Err(StorageError::UnsupportedDigest(id.algorithm()));
+        }
+        self.objects.get(id.digest()).map(|bytes| bytes.len() as u64).ok_or(StorageError::MissingObject(id))
+    }
+
+    fn write_object(&self, id: ContentId, output: &mut dyn Write) -> Result<(), StorageError> {
+        if id.algorithm() != DigestAlgorithm::Sha256 {
+            return Err(StorageError::UnsupportedDigest(id.algorithm()));
+        }
+        let bytes = self.objects.get(id.digest()).ok_or(StorageError::MissingObject(id))?;
+        output.write_all(bytes).map_err(StorageError::Io)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+    use hanacreate_document::{
+        AffineTransform, BlendMode, BrushId, BrushInput, BrushNode, BrushNodeId, BrushNodeKind, BrushProgram,
+        CURRENT_PROCEDURAL_STROKE_VERSION, CanvasExtent, CanvasUnit, ColorProfile, DocumentId, Fixed, Layer, LayerId,
+        LinearRgba16, Opacity, Rational, StampShape, StandardPaintOperation, StandardPaintOperationKind,
+    };
+    use hanacreate_engine::Edit;
+
+    fn document() -> Document {
+        Document {
+            id: DocumentId::from_bytes([7; 16]),
+            title: "Session integration".into(),
+            extent: CanvasExtent::new(
+                Rational::new(64, 1).expect("width"),
+                Rational::new(64, 1).expect("height"),
+                CanvasUnit::Pixel,
+                Rational::new(300, 1).expect("dpi"),
+            )
+            .expect("extent"),
+            color_profile: ColorProfile::Srgb,
+            revision: 0,
+            layers: vec![Layer::standard(LayerId::from_bytes([8; 16]), "Ink")],
+        }
+    }
+
+    fn stroke_payload() -> Vec<u8> {
+        hanacreate_document::ProceduralStroke {
+            payload_version: CURRENT_PROCEDURAL_STROKE_VERSION,
+            brush_id: BrushId::from_bytes([9; 16]),
+            brush_version: 1,
+            program: BrushProgram {
+                nodes: vec![
+                    BrushNode { id: BrushNodeId(0), kind: BrushNodeKind::Input(BrushInput::Constant(Fixed::ONE)) },
+                    BrushNode { id: BrushNodeId(1), kind: BrushNodeKind::Input(BrushInput::Pressure) },
+                ],
+                diameter_output: BrushNodeId(0),
+                opacity_output: BrushNodeId(1),
+                shape: StampShape::Circle,
+                spacing: Fixed::from_raw(250_000),
+            },
+            base_diameter: Fixed::from_integer(8).expect("diameter"),
+            color: LinearRgba16 { red: u16::MAX, green: 0, blue: 0, alpha: u16::MAX },
+            blend_mode: hanacreate_document::BlendMode::Normal,
+            deterministic_seed: 17,
+            transform: AffineTransform::default(),
+            samples: vec![hanacreate_document::StrokeSample {
+                x: Fixed::from_integer(16).expect("sample x"),
+                y: Fixed::from_integer(16).expect("sample y"),
+                pressure: u16::MAX,
+                tilt_x: 0,
+                tilt_y: 0,
+                azimuth: 0,
+                timestamp_ns: 1,
+            }],
+        }
+        .encode_payload()
+        .expect("encode stroke")
+    }
+
+    fn append_stroke(session: &mut HanaCreateSession) {
+        let payload = session.insert_object(stroke_payload());
+        let mut transaction = Transaction::new();
+        transaction.push(Edit::AppendPaintOperation {
+            id: LayerId::from_bytes([8; 16]),
+            operation: StandardPaintOperation { kind: StandardPaintOperationKind::ProceduralStroke { payload } },
+        });
+        session.apply(transaction).expect("append Standard Paint stroke");
+    }
+
+    #[test]
+    fn headless_session_saves_reopens_and_renders_a_retained_procedural_stroke() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("session.hanacreate");
+        let mut session = HanaCreateSession::new(document()).expect("new native session");
+        append_stroke(&mut session);
+        session.save_sqlite(&path, 1_000, Some("First paint")).expect("save revision");
+
+        let reopened = HanaCreateSession::open_sqlite(&path).expect("reopen native session");
+        assert_eq!(reopened.document(), session.document());
+        let snapshot = reopened.render_snapshot();
+        assert_eq!(snapshot.objects.len(), 1);
+
+        let mut rows = 0u32;
+        let mut saw_paint = false;
+        reopened
+            .render_scanlines(64, 64, 64.0, 64.0, |row, pixels| {
+                assert_eq!(row, rows);
+                assert_eq!(pixels.len(), 64);
+                saw_paint |= pixels.iter().any(|pixel| pixel.alpha > 0);
+                rows += 1;
+                Ok(())
+            })
+            .expect("render native session");
+        assert_eq!(rows, 64);
+        assert!(saw_paint);
+    }
+
+    #[test]
+    fn rendering_a_published_snapshot_is_independent_of_later_document_edits() {
+        let mut session = HanaCreateSession::new(document()).expect("new native session");
+        append_stroke(&mut session);
+        let published = session.render_snapshot();
+        let published_pixels =
+            HanaCreateSession::render_snapshot_standard_paint_tile_rgba16(&published, 0.0, 0.0, 64, 64, 1.0)
+                .expect("render published revision");
+        assert!(
+            published_pixels.as_chunks::<8>().0.iter().any(|pixel| { u16::from_le_bytes([pixel[6], pixel[7]]) > 0 })
+        );
+
+        let mut remove = Transaction::new();
+        remove.push(Edit::RemovePaintOperation { id: LayerId::from_bytes([8; 16]), index: 0 });
+        session.apply(remove).expect("remove current operation");
+        let current_pixels =
+            session.render_standard_paint_tile_rgba16(0.0, 0.0, 64, 64, 1.0).expect("render current revision");
+        assert!(
+            current_pixels.as_chunks::<8>().0.iter().all(|pixel| { u16::from_le_bytes([pixel[6], pixel[7]]) == 0 })
+        );
+
+        let rendered_again =
+            HanaCreateSession::render_snapshot_standard_paint_tile_rgba16(&published, 0.0, 0.0, 64, 64, 1.0)
+                .expect("render retained published revision");
+        assert_eq!(rendered_again, published_pixels);
+    }
+
+    #[test]
+    fn restore_creates_a_new_history_revision_instead_of_rewinding() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("history.hanacreate");
+        let mut session = HanaCreateSession::new(document()).expect("new native session");
+        append_stroke(&mut session);
+        let first = session.save_sqlite(&path, 1_000, Some("Initial")).expect("save first");
+
+        let mut edit = Transaction::new();
+        edit.push(Edit::SetOpacity {
+            id: LayerId::from_bytes([8; 16]),
+            opacity: Opacity::from_basis_points(5_000).expect("opacity"),
+        });
+        session.apply(edit).expect("change opacity");
+        session.save_sqlite(&path, 2_000, Some("Dimmed")).expect("save second");
+        assert_eq!(HanaCreateSession::history(&path).expect("history").len(), 2);
+
+        let restored =
+            session.restore_sqlite_revision(&path, first.revision_id, 3_000).expect("restore historical version");
+        assert_eq!(restored.revision_id, 3);
+        assert_eq!(session.document().revision, 3);
+        assert_eq!(session.document().layers[0].opacity, Opacity::from_basis_points(10_000).expect("full opacity"));
+        let history = HanaCreateSession::history(&path).expect("history after restore");
+        assert_eq!(history.len(), 3);
+        assert_eq!(history[0].label.as_deref(), Some("Restored version"));
+        assert_eq!(history[0].parent_id, Some(2));
+
+        let summaries = HanaCreateSession::history_summaries(&path).expect("lightweight history");
+        assert_eq!(summaries.len(), 3);
+        assert_eq!(summaries[0].id, 3);
+        assert_eq!(summaries[0].document_revision, 3);
+        assert_eq!(summaries[0].label.as_deref(), Some("Restored version"));
+    }
+
+    #[test]
+    fn session_exposes_undo_redo_without_mutating_published_snapshots() {
+        let mut session = HanaCreateSession::new(document()).expect("new native session");
+        let published = session.render_snapshot();
+        let mut edit = Transaction::new();
+        edit.push(Edit::SetBlendMode { id: LayerId::from_bytes([8; 16]), blend_mode: BlendMode::Multiply });
+        session.apply(edit).expect("apply blend mode");
+        assert_eq!(published.document.layers[0].blend_mode, BlendMode::Normal);
+        assert!(session.can_undo());
+        session.undo().expect("undo");
+        assert_eq!(session.document().layers[0].blend_mode, BlendMode::Normal);
+        assert!(session.can_redo());
+        session.redo().expect("redo");
+        assert_eq!(session.document().layers[0].blend_mode, BlendMode::Multiply);
+    }
+}
