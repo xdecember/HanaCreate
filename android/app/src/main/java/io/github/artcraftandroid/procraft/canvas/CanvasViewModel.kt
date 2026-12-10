@@ -199,6 +199,10 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** The native Standard Paint session held beside [session]; the legacy canvas still draws. */
     private var hanaSession: HanaSession? = null
 
+    /** The native session's own render of the open artwork, shown beside the canvas. */
+    var hanaPreview by mutableStateOf<ImageBitmap?>(null)
+        private set
+
     /** Frosted panels open over the canvas, for the engine to blur what is behind them. */
     val backdrops = io.github.artcraftandroid.procraft.ui.Backdrops { regions, windows -> session?.setGlass(regions, windows) }
 
@@ -3453,7 +3457,13 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             s.onSuccess {
                 val m = it.openingViewMatrix(windowPx.width.toUInt(), windowPx.height.toUInt())
                 galleryZoom = cell?.let { c -> GalleryZoom(c, canvasPlace(it, m), opening = true, turns = a.turns) }
-                start(it, a.dir, brushesLoaded = true, hana = withContext(Dispatchers.IO) { openHanaSession(it, a.dir) })
+                start(
+                    it,
+                    a.dir,
+                    brushesLoaded = true,
+                    hana = withContext(Dispatchers.IO) { openHanaSession(it, a.dir) },
+                )
+                hanaPreview = withContext(Dispatchers.IO) { hanaSession?.previewImage(PREVIEW_SIDE) }
                 then?.invoke()
             }.onFailure { message = "This artwork can't be opened." }
         }
@@ -3728,6 +3738,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         val lapse = timeLapse
         val hana = hanaSession
         hanaSession = null
+        hanaPreview = null
         session = null
         wideColorWindow = false
         artworkDir = null
@@ -4055,7 +4066,10 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     private fun openHanaSession(s: CanvasSession, dir: File): HanaSession? {
         val info = s.info()
         return HanaSession.openOrCreate(dir, info.width.toInt(), info.height.toInt(), info.dpi.toInt(), s.name())
-            ?.also { AppLog.i("HanaCreate", "native session open at ${it.file.path}, revision ${it.revision}") }
+            ?.also {
+                if (it.revision == 0L) it.paintFirstMark()
+                AppLog.i("HanaCreate", "native session open at ${it.file.path}, revision ${it.revision}")
+            }
     }
 
     private fun start(s: CanvasSession, dir: File, brushesLoaded: Boolean = false, hana: HanaSession? = null) {
@@ -10297,6 +10311,9 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
         /** What a HanaCreate package starts with, its first bytes. */
         private const val OWN_MAGIC = "HNCREAT1"
+
+        /** How many pixels across the native preview is rendered. */
+        private const val PREVIEW_SIDE = 110
 
         /** What is said when some of the artworks shared as HanaCreate had to go as the layered package. */
         private const val OWN_PACKAGE_FALLBACK =

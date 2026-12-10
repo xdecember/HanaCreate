@@ -277,7 +277,7 @@ The new Rust workspace currently provides:
 - `hanacreate-session`: headless session composing engine, renderer and SQLite.
 - `hanacreate-bridge`: legacy raster/package adapter.
 
-The headless acceptance path is covered by Rust integration tests, including paint -> render -> save -> close -> reopen -> render at a different density. GPU stamp execution is covered by a headless wgpu test. The Android UniFFI surface exposes `NativeStandardPaintSession`. `CanvasViewModel` opens one for each artwork it opens, keeps it for the artwork's lifetime and closes it when the artwork is left. It has no input and no renderer on Android yet, so the legacy canvas stays the drawing and saving path.
+The headless acceptance path is covered by Rust integration tests, including paint -> render -> save -> close -> reopen -> render at a different density. GPU stamp execution is covered by a headless wgpu test. The Android UniFFI surface exposes `NativeStandardPaintSession`. `CanvasViewModel` opens one for each artwork it opens, keeps it for the artwork's lifetime and closes it when the artwork is left. The canvas screen shows the session's own render, a whole-canvas tile from `render_tile_rgba16`, at the top right under the label "HanaCreate engine". The session draws one ring of its own through its input API, because no pen sample reaches it yet and the render would otherwise be empty. It is not in the artwork save path, so the artwork folder gains no `native.hanacreate` and the legacy canvas stays the drawing and saving path.
 
 ### Migration constraints found
 
