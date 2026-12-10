@@ -188,6 +188,8 @@ internal fun pendingBrushFileName(stamp: Long, name: String): String {
 private fun isPicture(kinds: android.content.ClipDescription) = (0 until kinds.mimeTypeCount).any { kinds.getMimeType(it).startsWith("image/") }
 
 /** The gallery, the open artwork and the state of the controls around it; outlives configuration changes. */
+private const val STARTUP_BRUSH_LIBRARY_BUDGET_BYTES = 33554432uL
+
 class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     // (read on the fill's thread too)
     @Volatile
@@ -2083,10 +2085,16 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     init {
         refreshGallery()
-        // the GPU made while the gallery shows, so the first artwork opens at once
-        viewModelScope.launch(Dispatchers.Default) { io.github.artcraftandroid.procraft.core.warmGpu() }
-        // and the brushes read (with many imported, reading them took seconds at each open)
-        viewModelScope.launch(Dispatchers.IO) { io.github.artcraftandroid.procraft.core.prepareBrushes(brushesDir.path) }
+    }
+
+    fun prepareBackgroundResources() {
+        StartupPreloader.schedule(
+            viewModelScope,
+            getApplication(),
+            canContinue = { inFront && screen == Screen.GALLERY && !opening && session == null && closingSaves.get() == 0 },
+            prepareGpu = { io.github.artcraftandroid.procraft.core.warmGpu() },
+            prepareBrushes = { io.github.artcraftandroid.procraft.core.prepareBrushesBounded(brushesDir.path, STARTUP_BRUSH_LIBRARY_BUDGET_BYTES) },
+        )
     }
 
     // ---- gallery ----
@@ -2993,38 +3001,48 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         // another program's palette
         val foreign = String(head, Charsets.US_ASCII).startsWith("ASEF") || name?.endsWith(".aco", ignoreCase = true) == true
         val zip = head[0] == 'P'.code.toByte() && head[1] == 'K'.code.toByte()
+        // ours opens from a copy too, as it is read by its own reader, not as a zip
+        val own = isOwnPackage(head)
         // a zip is copied once and told by the names it holds, read from its end: a big artwork
         // isn't read into memory to find out what it is
-        val zipFile = if (zip) withContext(Dispatchers.IO) { cacheCopy(uri) } else null
-        if (zip && zipFile == null) {
+        val copied = if (zip || own) withContext(Dispatchers.IO) { cacheCopy(uri) } else null
+        if ((zip || own) && copied == null) {
             if (!importCancelled) message = if (copyNoRoom) NO_ROOM_TO_IMPORT else "This file can't be opened."
             return
         }
         try {
-            importOne(uri, head, name, foreign, zipFile)
+            importOne(uri, head, name, foreign, copied)
         } finally {
-            zipFile?.delete()
+            copied?.delete()
         }
     }
 
-    /** [importOne] past the file's first bytes: [zipFile], a copy of a zip, read as what it holds. */
-    private suspend fun importOne(uri: android.net.Uri, head: ByteArray?, name: String?, foreign: Boolean, zipFile: File?) {
-        val kind = zipFile?.let { f -> withContext(Dispatchers.IO) { io.github.artcraftandroid.procraft.core.zipFileKind(f.path) } }
+    /** Whether [head], a file's first bytes, are the start of a HanaCreate package. */
+    private fun isOwnPackage(head: ByteArray?): Boolean = head != null && String(head, Charsets.US_ASCII) == OWN_MAGIC
+
+    /**
+     * [importOne] past the file's first bytes: [copied], a copy of a zip or of our own package, read
+     * as what it holds.
+     */
+    private suspend fun importOne(uri: android.net.Uri, head: ByteArray?, name: String?, foreign: Boolean, copied: File?) {
+        // a zip is told by the names it holds; ours by its first bytes
+        val kind = copied?.takeIf { !isOwnPackage(head) }
+            ?.let { f -> withContext(Dispatchers.IO) { io.github.artcraftandroid.procraft.core.zipFileKind(f.path) } }
         // the zip whole, read only for what needs all of it (a model's files)
-        suspend fun zipBytes() = zipFile?.let { f -> withContext(Dispatchers.IO) { runCatching { f.readBytes() }.getOrNull() } }
-        if (kind == io.github.artcraftandroid.procraft.core.ZipKind.Brushes && zipFile != null) {
-            addBrushesFile(zipFile, name)
+        suspend fun zipBytes() = copied?.let { f -> withContext(Dispatchers.IO) { runCatching { f.readBytes() }.getOrNull() } }
+        if (kind == io.github.artcraftandroid.procraft.core.ZipKind.Brushes) {
+            addBrushesFile(copied, name)
         } else if ((foreign || kind == io.github.artcraftandroid.procraft.core.ZipKind.Swatches) && importSwatches(uri)) {
             message = "Palette added."
         } else if (foreign) {
             message = "This palette can't be read."
         } else if (name != null && isModelName(name)) {
             newFromModel(uri, name)
-        } else if (kind == io.github.artcraftandroid.procraft.core.ZipKind.ModelArtwork && zipFile != null) {
+        } else if (kind == io.github.artcraftandroid.procraft.core.ZipKind.ModelArtwork) {
             // a model's artwork, whole
             val ok = withContext(Dispatchers.IO) {
                 val dir = importFolder()
-                io.github.artcraftandroid.procraft.core.unpackModelArtwork(zipFile.path, dir.path).also { if (!it) dir.deleteRecursively() }
+                io.github.artcraftandroid.procraft.core.unpackModelArtwork(copied.path, dir.path).also { if (!it) dir.deleteRecursively() }
             }
             if (ok) refreshGallery() else message = "This file can't be opened."
         } else if (kind is io.github.artcraftandroid.procraft.core.ZipKind.Model) {
@@ -3033,14 +3051,14 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             newFromModel(uri, if (name?.endsWith(".zip", ignoreCase = true) == true) name else "${name ?: "model"}.zip", bytes = zipBytes(), title = title)
         } else if (name != null && isOtherBrushFile(name)) {
             // another app's brushes, read from a copy (a zip's is made already)
-            val copy = zipFile ?: withContext(Dispatchers.IO) { cacheCopy(uri) }
+            val copy = copied ?: withContext(Dispatchers.IO) { cacheCopy(uri) }
             if (copy == null) {
                 if (!importCancelled) message = if (copyNoRoom) NO_ROOM_TO_IMPORT else "This file has no brushes in it."
             } else {
                 try {
                     addBrushesFile(copy, name)
                 } finally {
-                    if (copy !== zipFile) withContext(Dispatchers.IO) { copy.delete() }
+                    if (copy !== copied) withContext(Dispatchers.IO) { copy.delete() }
                 }
             }
         } else if (head?.let { String(it, Charsets.ISO_8859_1) }?.startsWith("CSFCHUNK") == true) {
@@ -3049,15 +3067,15 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             importPsd(uri, name)
         } else if (head?.let { String(it, Charsets.ISO_8859_1) }?.startsWith("%PDF") == true) {
             importPdf(uri, name)
-        } else if (zipFile != null) {
-            // an artwork file of ours, or a layered package
+        } else if (copied != null) {
+            // a HanaCreate package of ours, an artwork file of ours, or a layered package
             val fullBefore = io.github.artcraftandroid.procraft.core.storageFullWrites()
             var failure: Throwable? = null
             val ok = withContext(Dispatchers.IO) {
                 val dir = importFolder()
-                val read = runCatching { zipFile.inputStream().use { io.github.artcraftandroid.procraft.gallery.ArtworkFile.read(it, dir) } }
+                val read = runCatching { copied.inputStream().use { io.github.artcraftandroid.procraft.gallery.ArtworkFile.read(it, dir) } }
                 failure = read.exceptionOrNull()
-                (read.getOrNull() == true || importPackage(zipFile, dir)).also { if (!it) dir.deleteRecursively() }
+                (read.getOrNull() == true || importPackage(copied, dir)).also { if (!it) dir.deleteRecursively() }
             }
             if (ok) refreshGallery() else message = if (noRoom(fullBefore, failure)) NO_ROOM_TO_IMPORT else "This file can't be opened."
         } else {
@@ -3254,24 +3272,30 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * The layered package in [source] (a copy in the cache) made into the artwork folder [dir]: its
-     * layers, settings and preview (as the gallery's thumbnail until it is opened); false if it isn't one.
+     * The artwork in [source] (a copy in the cache) made into the artwork folder [dir]: its layers
+     * and settings, and the preview a layered package holds (the gallery's thumbnail until it is
+     * opened); false if it isn't one.
      */
     private fun importPackage(source: File, dir: File): Boolean {
         return try {
-            val s = runCatching { CanvasSession.openPackage(source.path) }.getOrNull() ?: return false
+            // ours is a HanaCreate package; one holding what a HanaCreate document doesn't keep yet
+            // is the layered package the same name has always been, read as it has been
+            val native = runCatching { CanvasSession.openHanacreate(source.path) }.getOrNull()
+            val s = native ?: runCatching { CanvasSession.openPackage(source.path) }.getOrNull() ?: return false
             s.save(dir.path)
-            // its time-lapse: the settings, and its videos as they are
-            val segments = File(getApplication<Application>().cacheDir, "segments-${System.nanoTime()}")
-            try {
-                runCatching { io.github.artcraftandroid.procraft.core.packageTimeLapse(source.path, segments.path) }
-                    .getOrNull()?.let { TimeLapse(dir).take(it) }
-            } finally {
-                segments.deleteRecursively()
-            }
-            java.util.zip.ZipFile(source).use { zip ->
-                zip.getEntry("QuickLook/Thumbnail.png")?.let { e ->
-                    zip.getInputStream(e).use { input -> File(dir, "thumbnail.png").outputStream().use { input.copyTo(it) } }
+            if (native == null) {
+                // its time-lapse: the settings, and its videos as they are
+                val segments = File(getApplication<Application>().cacheDir, "segments-${System.nanoTime()}")
+                try {
+                    runCatching { io.github.artcraftandroid.procraft.core.packageTimeLapse(source.path, segments.path) }
+                        .getOrNull()?.let { TimeLapse(dir).take(it) }
+                } finally {
+                    segments.deleteRecursively()
+                }
+                java.util.zip.ZipFile(source).use { zip ->
+                    zip.getEntry("QuickLook/Thumbnail.png")?.let { e ->
+                        zip.getInputStream(e).use { input -> File(dir, "thumbnail.png").outputStream().use { input.copyTo(it) } }
+                    }
                 }
             }
             true
@@ -3282,15 +3306,29 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** The open artwork as a layered package in the cache, to share, named with [extension] (ours or the other app's). */
-    suspend fun exportPackageFile(extension: String = OWN_EXTENSION): File? = withExportCard("The artwork couldn't be exported.") { s ->
-        withContext(Dispatchers.IO) {
-            runCatching {
-                val base = io.github.artcraftandroid.procraft.core.exportFileName(s.name(), true)
-                val out = File(File(getApplication<Application>().cacheDir, "exports").apply { mkdirs() }, "$base.$extension")
-                s.exportPackage(out.path, System.nanoTime().toULong(), timeLapse?.forPackage())
-                out
-            }.onFailure { AppLog.e("HanaCreate", "exporting a package", it) }.getOrNull()
+    suspend fun exportPackageFile(extension: String = OWN_EXTENSION): File? {
+        var refused: String? = null
+        val file = withExportCard("The artwork couldn't be exported.") { s ->
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    val base = io.github.artcraftandroid.procraft.core.exportFileName(s.name(), true)
+                    val out = File(File(getApplication<Application>().cacheDir, "exports").apply { mkdirs() }, "$base.$extension")
+                    val packaged = timeLapse?.forPackage()
+                    // ours a HanaCreate package, the other app's the package it has always been
+                    if (extension == OWN_EXTENSION) {
+                        val own = io.github.artcraftandroid.procraft.gallery.writeOwnFormat(s, out, packaged)
+                        refused = own.reason
+                        own.file
+                    } else {
+                        s.exportPackage(out.path, System.nanoTime().toULong(), packaged)
+                        out
+                    }
+                }.onFailure { AppLog.e("HanaCreate", "exporting a package", it) }.getOrNull()
+            }
         }
+        // told after the export card has gone, so the card's own messages aren't disturbed
+        refused?.let { message = "$it It has been shared as a $PACKAGE_LABEL package instead." }
+        return file
     }
 
     /**
@@ -3447,6 +3485,9 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         return withCard("The artwork couldn't be exported.", { galleryShared }) {
             shareableFiles(list, format, pdfQuality, group) { written -> galleryShared = written / list.size.coerceAtLeast(1).toFloat() }
                 .takeIf { it.first.isNotEmpty() }
+        }?.also { (files, _) ->
+            // ones a HanaCreate artwork doesn't keep went out as the layered package, named for it
+            if (format == OWN_LABEL && files.any { it.extension == PACKAGE_EXTENSION }) message = OWN_PACKAGE_FALLBACK
         }
     }
 
@@ -3476,7 +3517,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             var name = base
             var n = 2
             while (!used.add(name)) name = "$base ${n++}"
-            File(dir, "$name.$extension").takeIf { io.github.artcraftandroid.procraft.gallery.exportArtwork(a.dir, format, it, pdfQuality) }?.let(files::add)
+            io.github.artcraftandroid.procraft.gallery.exportArtwork(a.dir, format, File(dir, "$name.$extension"), pdfQuality)?.let(files::add)
             written(i + 1)
         }
         files to mime
@@ -3708,6 +3749,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             }
             galleryVersion++
             refreshGallery()
+            if (inFront && screen == Screen.GALLERY) prepareBackgroundResources()
         }
         then?.invoke()
     }
@@ -10236,6 +10278,13 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
         const val OWN_EXTENSION = "hanacreate"
         const val OWN_LABEL = "HanaCreate"
+
+        /** What a HanaCreate package starts with, its first bytes. */
+        private const val OWN_MAGIC = "HNCREAT1"
+
+        /** What is said when some of the artworks shared as HanaCreate had to go as the layered package. */
+        private const val OWN_PACKAGE_FALLBACK =
+            "Artworks with a mask, clipping, a filter or a plugin's layer are shared as Procreate packages: a HanaCreate artwork doesn't keep them yet."
         private const val MODEL_REFERENCE_PIXELS = 720
         private const val SELECTION_X_RAY = "selection_x_ray"
         const val PACKAGE_EXTENSION = "procreate"

@@ -36,6 +36,7 @@ private const val TAP_DRIFT_DP = 24f
 
 class MainActivity : ComponentActivity() {
     private val vm: CanvasViewModel by viewModels()
+    private var contentHasDrawn = false
 
     /** Hides the system's bars, as the model asks (let go as this activity goes: the model outlives it). */
     private val barsHider: () -> Unit = { hideSystemBars() }
@@ -90,6 +91,18 @@ class MainActivity : ComponentActivity() {
                 androidx.compose.ui.platform.LocalLayoutDirection provides androidx.compose.ui.unit.LayoutDirection.Ltr,
             ) { AppRoot(model) }
         }
+        val contentRoot = window.decorView
+        contentRoot.viewTreeObserver.addOnDrawListener(object : android.view.ViewTreeObserver.OnDrawListener {
+            override fun onDraw() {
+                if (contentHasDrawn) return
+                contentHasDrawn = true
+                // taken away after this draw: Android 16 refuses to remove it from inside one
+                contentRoot.post {
+                    contentRoot.viewTreeObserver.removeOnDrawListener(this)
+                    model.prepareBackgroundResources()
+                }
+            }
+        })
         lifecycleScope.launch { snapshotFlow { model.projectCanvas }.collect { showProjection() } }
         // wide colour while a Display P3 canvas is open, so its colours show as they are around it
         // too; else the default, as the canvas's surface then is: a wide window has had the
@@ -144,6 +157,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        if (contentHasDrawn) vm.prepareBackgroundResources()
         vm.readAppSettings()
         vm.resumeTracking()
         vm.appInFront(true)

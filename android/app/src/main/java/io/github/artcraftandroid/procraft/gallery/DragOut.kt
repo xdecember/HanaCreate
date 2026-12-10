@@ -14,8 +14,10 @@ import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
 import android.view.View
+import android.widget.Toast
 import io.github.artcraftandroid.procraft.canvas.CanvasViewModel
 import io.github.artcraftandroid.procraft.core.CanvasSession
+import io.github.artcraftandroid.procraft.core.PackageTimeLapse
 import java.io.File
 
 /**
@@ -43,9 +45,15 @@ class DragProvider : ContentProvider() {
         val dir = File(root, segments[1]).canonicalFile
         if (!dir.path.startsWith(root.path + File.separator) || !File(dir, "artwork.json").exists()) return null
         val out = made(ctx, uri) ?: return null
-        // made again only if the artwork changed since
+        // made again only if the artwork changed since; the address names the file, so one written
+        // under another name isn't served
         if (out.lastModified() < File(dir, "artwork.json").lastModified() || !out.exists()) {
-            if (!exportArtwork(dir, segments[0], out)) return null
+            val written = exportArtwork(dir, segments[0], out)
+            if (written?.path != out.path) {
+                written?.delete()
+                out.delete()
+                return null
+            }
         }
         return ParcelFileDescriptor.open(out, ParcelFileDescriptor.MODE_READ_ONLY)
     }
@@ -57,7 +65,14 @@ class DragProvider : ContentProvider() {
     override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?) = 0
 
     companion object {
-        private val Extensions = mapOf(CanvasViewModel.OWN_LABEL to CanvasViewModel.OWN_EXTENSION, "PSD" to "psd", "JPEG" to "jpg", "PNG" to "png", "TIFF" to "tif")
+        private val Extensions = mapOf(
+            CanvasViewModel.OWN_LABEL to CanvasViewModel.OWN_EXTENSION,
+            CanvasViewModel.PACKAGE_LABEL to CanvasViewModel.PACKAGE_EXTENSION,
+            "PSD" to "psd",
+            "JPEG" to "jpg",
+            "PNG" to "png",
+            "TIFF" to "tif",
+        )
 
         fun mime(format: String): String = when (format) {
             "PSD" -> "image/vnd.adobe.photoshop"
@@ -86,25 +101,61 @@ class DragProvider : ContentProvider() {
 
 /**
  * Writes the artwork saved in [dir] to [out] as [format] (one of [CanvasViewModel.DRAG_FORMATS], or
- * of the gallery's still [CanvasViewModel.SHARE_FORMATS]).
+ * of the gallery's still [CanvasViewModel.SHARE_FORMATS]), answering the file it wrote.
  */
-fun exportArtwork(dir: File, format: String, out: File, pdfQuality: Int = 100): Boolean = runCatching {
+fun exportArtwork(dir: File, format: String, out: File, pdfQuality: Int = 100): File? = runCatching {
     CanvasSession.open(dir.path).use { s ->
-        if (!s.prepareOffscreen()) return@runCatching false
+        if (!s.prepareOffscreen()) return@runCatching null
         when (format) {
-            // ours and the other app's are the same package
-            CanvasViewModel.OWN_LABEL, CanvasViewModel.PACKAGE_LABEL ->
+            // ours a HanaCreate package, or the layered package named for what it is
+            CanvasViewModel.OWN_LABEL ->
+                writeOwnFormat(s, out, io.github.artcraftandroid.procraft.canvas.TimeLapse(dir).forPackage()).file
+            CanvasViewModel.PACKAGE_LABEL -> {
                 s.exportPackage(out.path, System.nanoTime().toULong(), io.github.artcraftandroid.procraft.canvas.TimeLapse(dir).forPackage())
-            "PDF" -> s.exportPdf(out.path, false, pdfQuality.toUByte())
-            "PSD" -> s.exportPsd(out.path)
-            "TIFF" -> s.exportTiff(out.path)
-            "PNG" -> s.exportPng(out.path)
-            "JPEG" -> s.exportJpeg(out.path)
-            else -> return@runCatching false
+                out
+            }
+            "PDF" -> out.also { s.exportPdf(out.path, false, pdfQuality.toUByte()) }
+            "PSD" -> out.also { s.exportPsd(out.path) }
+            "TIFF" -> out.also { s.exportTiff(out.path) }
+            "PNG" -> out.also { s.exportPng(out.path) }
+            "JPEG" -> out.also { s.exportJpeg(out.path) }
+            else -> null
         }
     }
-    true
-}.getOrDefault(false)
+}.getOrNull()
+
+/** The newest of an artwork's generations a HanaCreate package keeps, as the desktop app keeps eight. */
+private const val KEPT_GENERATIONS = 8
+
+/**
+ * What an artwork was written as: its [file], and [reason], the HanaCreate document's limit this
+ * artwork meets, when the file is the layered package instead (none when it is a HanaCreate one).
+ */
+class OwnWrite(val file: File, val reason: String? = null)
+
+/**
+ * Writes the artwork [s] has to [out] as HanaCreate's own format. An artwork a HanaCreate document
+ * doesn't keep yet is written as the layered package it has been saved as, beside [out] and named
+ * for what it is, rather than left in a `.hanacreate` file that isn't one.
+ */
+fun writeOwnFormat(s: CanvasSession, out: File, timeLapse: PackageTimeLapse? = null): OwnWrite {
+    val packageFile = File(out.parentFile, "${out.nameWithoutExtension}.${CanvasViewModel.PACKAGE_EXTENSION}")
+    // a share's file is scratch, written again from scratch: an export left there by an earlier share
+    // would otherwise hold a newer revision than this session's and refuse to be saved over
+    out.delete()
+    packageFile.delete()
+    val refused = s.ownFormatRefusal()
+    if (refused != null) {
+        s.exportPackage(packageFile.path, System.nanoTime().toULong(), timeLapse)
+        return OwnWrite(packageFile, refused)
+    }
+    s.exportHanacreate(out.path, KEPT_GENERATIONS.toUInt())
+    return OwnWrite(out)
+}
+
+/** Why artwork [a] can't be a HanaCreate artwork yet, as the app says it; null if it can. */
+private fun refusalOf(a: Artwork): String? =
+    runCatching { CanvasSession.open(a.dir.path).use { it.ownFormatRefusal() } }.getOrNull()
 
 /** What the gallery's own drags carry, so it can tell them from another app's. */
 class GalleryDrag(val entry: GalleryEntry)
@@ -121,7 +172,12 @@ private const val DRAG_PICTURE_ALPHA = 204
 fun startArtworkDrag(view: View, a: Artwork, root: File, width: Int, height: Int, touch: Point): Boolean {
     val ctx = view.context
     val prefs = ctx.getSharedPreferences("interface", Context.MODE_PRIVATE)
-    val file = CanvasViewModel.DRAG_FORMATS.getOrElse(prefs.getInt(CanvasViewModel.DRAG_FORMAT, 0)) { "HanaCreate" }
+    val preferred = CanvasViewModel.DRAG_FORMATS.getOrElse(prefs.getInt(CanvasViewModel.DRAG_FORMAT, 0)) { "HanaCreate" }
+    // an artwork a HanaCreate document doesn't keep yet goes out as the layered package, so the
+    // file the other app gets is named for what it holds
+    val refused = if (preferred == CanvasViewModel.OWN_LABEL) refusalOf(a) else null
+    if (refused != null) Toast.makeText(ctx, "$refused It is dragged out as a ${CanvasViewModel.PACKAGE_LABEL} package instead.", Toast.LENGTH_LONG).show()
+    val file = if (refused != null) CanvasViewModel.PACKAGE_LABEL else preferred
     val image = CanvasViewModel.DRAG_IMAGE_FORMATS.getOrElse(prefs.getInt(CanvasViewModel.DRAG_IMAGE_FORMAT, 0)) { "JPEG" }
     val formats = if (file in CanvasViewModel.DRAG_IMAGE_FORMATS) listOf(file) else listOf(file, image)
     val clip = ClipData(ClipDescription(a.name, formats.map(DragProvider::mime).toTypedArray()), ClipData.Item(DragProvider.uri(ctx, formats[0], a, root)))
