@@ -1860,6 +1860,7 @@ mod procedural_tests {
 /// Portable GPU stamp kernel. Brush-program evaluation remains a document-level semantic and
 /// produces these parameters; WGSL is only one execution backend.
 pub const STANDARD_PAINT_WGSL: &str = include_str!("../shaders/standard_paint.wgsl");
+pub const TILE_PRESENT_WGSL: &str = include_str!("../shaders/tile_present.wgsl");
 
 pub fn validate_standard_paint_wgsl() -> Result<(), String> {
     validate_wgsl(STANDARD_PAINT_WGSL)
@@ -1885,6 +1886,7 @@ mod shader_tests {
     fn standard_paint_wgsl_parses_and_validates() {
         validate_standard_paint_wgsl().expect("WGSL stamp shader must validate");
         validate_layer_composite_wgsl().expect("WGSL layer compositor must validate");
+        validate_wgsl(TILE_PRESENT_WGSL).expect("WGSL tile presenter must validate");
     }
 }
 
@@ -2057,6 +2059,127 @@ impl GpuStampKernel {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, bind_group, &[]);
         pass.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), 1);
+    }
+}
+
+/// Draws a finished RGBA16 tile buffer into a canvas render target. The target is any
+/// `TextureView`: a window or Android surface, or an offscreen texture the caller reads back.
+/// The compute kernels stay buffer-based; this is the one present step between them and a surface.
+pub struct GpuTilePresenter {
+    pipeline: wgpu::RenderPipeline,
+    bind_group_layout: wgpu::BindGroupLayout,
+}
+
+impl GpuTilePresenter {
+    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("HanaCreate tile presenter"),
+            source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(TILE_PRESENT_WGSL)),
+        });
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("HanaCreate tile presenter bindings"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("HanaCreate tile presenter pipeline layout"),
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("HanaCreate tile presenter pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("present_vs"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("present_fs"),
+                targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        Self { pipeline, bind_group_layout }
+    }
+
+    pub fn create_size_buffer(&self, device: &wgpu::Device, width: u32, height: u32) -> wgpu::Buffer {
+        use wgpu::util::DeviceExt;
+        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("HanaCreate tile presenter size"),
+            contents: bytemuck::bytes_of(&[width, height, 0, 0]),
+            usage: wgpu::BufferUsages::UNIFORM,
+        })
+    }
+
+    pub fn create_bind_group(
+        &self,
+        device: &wgpu::Device,
+        tile: &wgpu::Buffer,
+        size: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("HanaCreate tile presenter bind group"),
+            layout: &self.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: tile.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: size.as_entire_binding() },
+            ],
+        })
+    }
+
+    pub fn encode_present(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        bind_group: &wgpu::BindGroup,
+    ) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("HanaCreate tile present pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            depth_stencil_attachment: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, bind_group, &[]);
+        pass.draw(0..3, 0..1);
     }
 }
 
