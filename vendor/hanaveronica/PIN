@@ -1,8 +1,9 @@
-source repository: git@github.com:xdecember/HanaVeronica.git
-source commit: a9b0223d396770127393476267d482bc7006b2f1
+source repository: https://github.com/xdecember/HanaVeronica.git
+source commit: 3410455a1837223f4ca339e43b4754d57549713b
 crates: hv-identity hanacreate-format
 
-2e5fba8a8060279cfa5e8be040203b6aa62ec40a496269f0dcb9f77f4f07e1ba  Cargo.toml
+e5bf1d71cd601b30ae90972cd8814906e077d42410c8453d5c9221cc356e1a64  Cargo.toml
+578b2331866ee648a1e4081d605f958ce47297635b1fee8b1eab8242708dcefd  LICENSE-MIT
 4c7bbebbae0c0f17ed2d7f6265983ff8fe6d26a202e2c2a185ff121281e67f28  crates/hanacreate-format/Cargo.toml
 d816d844ee6a37c09bed7f043c7f13500aa8f27e2bfaa4c0808631a24c8499db  crates/hanacreate-format/src/lib.rs
 63837adddc1ec9fa9ce468d94ece112ca72963bb98b475c1dfcd9b1aede6e16b  crates/hv-identity/Cargo.toml

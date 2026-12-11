@@ -39,9 +39,40 @@ write_pin() {
     printf '\n'
     while IFS= read -r file; do
       printf '%s  %s\n' "$(digest_file "$DESTINATION/$file")" "$file"
-    done < <(cd "$DESTINATION" && find . -type f -name '*.rs' -o -type f -name 'Cargo.toml' | sed 's|^\./||' | sort)
+    done < <(cd "$DESTINATION" && pinned_files)
   } > "$DESTINATION/PIN.edited"
   mv "$DESTINATION/PIN.edited" "$DESTINATION/PIN"
+}
+
+pinned_files() {
+  find . -type f \( -name '*.rs' -o -name 'Cargo.toml' -o -name 'LICENSE-*' \) | sed 's|^\./||' | sort
+}
+
+# The copied crates inherit the workspace license, so the vendored workspace manifest must carry
+# the source workspace's license instead of a frozen placeholder. The license files travel with it.
+sync_license() {
+  local license
+  license="$(awk '
+    /^\[workspace.package\]/ { inside = 1; next }
+    /^\[/ { inside = 0 }
+    inside && /^license[[:space:]]*=/ {
+      sub(/^license[[:space:]]*=[[:space:]]*/, "")
+      gsub(/["[:space:]]/, "")
+      print
+      exit
+    }
+  ' "$SOURCE/Cargo.toml")"
+  [[ -n "$license" ]] || { echo "error: $SOURCE/Cargo.toml has no workspace license" >&2; exit 1; }
+  awk -v license="$license" '
+    /^license[[:space:]]*=/ { print "license = \"" license "\""; next }
+    { print }
+  ' "$DESTINATION/Cargo.toml" > "$DESTINATION/Cargo.toml.edited"
+  mv "$DESTINATION/Cargo.toml.edited" "$DESTINATION/Cargo.toml"
+  local file
+  for file in "$SOURCE"/LICENSE-* "$SOURCE"/NOTICE; do
+    [[ -f "$file" ]] && cp "$file" "$DESTINATION/"
+  done
+  return 0
 }
 
 check_pin() {
@@ -62,7 +93,7 @@ check_pin() {
       echo "drift: $file is not in PIN" >&2
       status=1
     fi
-  done < <(cd "$DESTINATION" && find . -type f -name '*.rs' -o -type f -name 'Cargo.toml' | sed 's|^\./||' | sort)
+  done < <(cd "$DESTINATION" && pinned_files)
 
   if [[ $status -eq 0 ]]; then
     echo "vendored HanaVeronica snapshot matches PIN ($(grep -c -E '^[0-9a-f]{64}  ' "$DESTINATION/PIN") files)"
@@ -91,5 +122,6 @@ for crate in "${CRATES[@]}"; do
   rm -rf "$DESTINATION/crates/$crate/target"
 done
 
+sync_license
 write_pin "$(git -C "$SOURCE" rev-parse HEAD)"
 check_pin

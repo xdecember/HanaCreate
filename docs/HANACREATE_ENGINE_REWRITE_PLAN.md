@@ -20,7 +20,7 @@ Working branch: main.
 - The main worktree already contains uncommitted startup-preload, stroke, brush-library and architecture-document changes. These were preserved.
 - The stylus SDK remains isolated in HanaCreate-stylus-sdk; it was not merged or modified.
 - upstream points to https://github.com/artcraft-android/procraft.git. Its current fetched main is 4bd8947d.
-- HanaVeronica at ~/Projects/HanaVeronica has a baseline commit (`3410455a1837223f4ca339e43b4754d57549713b`) and now declares MIT with `LICENSE-MIT`. Its `hanacreate-format` and `hv-identity` crates are consumed as a vendored snapshot under `vendor/hanaveronica/`; that snapshot is still pinned to the older `a9b0223d…` commit until it is refreshed. Do not add HanaVeronica as a public Git dependency or point Cargo at an absolute path into it.
+- HanaVeronica at ~/Projects/HanaVeronica declares MIT with `LICENSE-MIT` at workspace commit `3410455a1837223f4ca339e43b4754d57549713b`. Its `hanacreate-format` and `hv-identity` crates are consumed as a vendored snapshot under `vendor/hanaveronica/`, pinned to that commit with `license = "MIT"` and the license file beside `PIN`. Do not add HanaVeronica as a public Git dependency or point Cargo at an absolute path into it.
 - FigCraft is available at ~/Projects/GitReferences/figcraft. Use its crate-layer enforcement, command catalog, local xtask and reproducible CI approach as architectural references, not as a dependency.
 
 ## ProCraft investigation: evidence, not assumptions

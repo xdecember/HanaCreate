@@ -33,7 +33,6 @@ transaction assumptions that a painting document does not want.
 
 ## License
 
-The HanaVeronica workspace is `UNLICENSED` today, so these crates cannot ship in a public HanaCreate
-build until the owner sets a license. The plan is for HanaCreate to take ownership of the format
-crate under MIT OR Apache-2.0 once the format stops changing, with HanaVeronica keeping the
-research copy.
+HanaVeronica declares MIT. The sync copies its workspace license into this manifest and brings
+`LICENSE-MIT` with it, so the vendored crates ship under the same terms. `PIN` records that file
+too, and `--check` reports a missing or changed license as drift.
