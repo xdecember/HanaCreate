@@ -1,8 +1,7 @@
 name: CI
 
 # Run for pull requests and by hand (Actions > CI > Run workflow), not on every push to main. A
-# private copy pays for each minute, so there even a pull request's run skips every job.
-# contributors' pull requests, and by hand (Actions > CI > Run workflow); not every push to main
+# private copy pays for each minute, so there a pull request's run skips every job too.
 on:
   pull_request:
   workflow_dispatch:
@@ -17,7 +16,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_VERSION: "1.99.0"
-  NDK_VERSION: "29.0.14206865"
+  NDK_VERSION: "30.0.16248370"
 
 jobs:
   rust:
