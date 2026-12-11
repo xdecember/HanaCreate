@@ -33,6 +33,22 @@ fn session_on(gpu: Gpu, canvas: u32, window: u32) -> std::sync::Arc<CanvasSessio
     s
 }
 
+#[test]
+fn a_window_point_finds_the_canvas_point_the_view_shows_there() {
+    let s = CanvasSession::new(200, 100);
+    {
+        let mut st = s.shared.lock();
+        st.window_size = (400, 400);
+        st.view = Some(View::fit((200, 100), (400, 400)));
+    }
+    let (x, y) = (90.0_f32, 210.0_f32);
+    let at = s.canvas_point(x, y);
+    let m = s.view_matrix();
+    let shown = (m[0] * at[0] + m[2] * at[1] + m[4], m[1] * at[0] + m[3] * at[1] + m[5]);
+    assert!((shown.0 - x).abs() < 1e-3 && (shown.1 - y).abs() < 1e-3, "{at:?} shown at {shown:?}");
+    assert!(CanvasSession::new(10, 10).canvas_point(5.0, 5.0).is_empty());
+}
+
 /// The current brush draws just where the input goes.
 pub(crate) fn no_streamline(s: &CanvasSession) {
     s.studio_begin();

@@ -727,6 +727,13 @@ impl CanvasSession {
         vec![m.a, m.b, m.c, m.d, m.e, m.f]
     }
 
+    /// The canvas pixel a window point (`x`, `y`) is shown at, through the view as
+    /// [`CanvasSession::view_matrix`] gives it. Empty before the canvas has a view.
+    pub fn canvas_point(&self, x: f32, y: f32) -> Vec<f32> {
+        let st = self.shared.lock();
+        st.window_to_canvas(x, y).map_or_else(Vec::new, |p| vec![p.x, p.y])
+    }
+
     /// The view the canvas opens with in a window of `width` × `height` pixels (fitted, turned as
     /// the gallery shows it), as [`CanvasSession::view_matrix`] gives it; once shown, the view it
     /// has.

@@ -4082,39 +4082,14 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         val stroke = points.toList()
         val rgb = colorRgb()
         viewModelScope.launch(Dispatchers.IO) {
-            val m = runCatching { s.viewMatrix() }.getOrNull()
-            if (m == null) return@launch AppLog.w("HanaCreate", "the view gave no matrix for a stroke")
-            val drawn = onCanvas(stroke, m)
-            if (drawn == null) return@launch AppLog.w("HanaCreate", "a stroke's view could not be turned back")
+            val drawn = stroke.mapNotNull { p ->
+                val at = runCatching { s.canvasPoint(p.x, p.y) }.getOrNull()
+                if (at == null || at.size < 2) null else HanaStrokePoint(at[0].toDouble(), at[1].toDouble(), p.pressure.toDouble())
+            }
+            if (drawn.size < 2) return@launch AppLog.w("HanaCreate", "a stroke's window points found no canvas points")
             if (!hana.addStroke(drawn, rgb)) return@launch
             val render = hana.previewImage(PREVIEW_SIDE)
-            AppLog.i("HanaCreate", "native stroke taken: ${drawn.size} points, revision ${hana.revision}, render ${if (render == null) "none" else "made"}")
             withContext(Dispatchers.Main) { if (hanaSession === hana) hanaPreview = render }
-        }
-    }
-
-    /** The window pixels [points] in the canvas's own pixels, through the view [m] `viewMatrix` gives. */
-    private fun onCanvas(
-        points: List<io.github.artcraftandroid.procraft.core.PenSample>,
-        m: List<Float>,
-    ): List<HanaStrokePoint>? {
-        if (m.size < 6) return null
-        val a = m[0]
-        val b = m[1]
-        val c = m[2]
-        val d = m[3]
-        val e = m[4]
-        val f = m[5]
-        val det = a * d - b * c
-        if (det == 0f || !det.isFinite()) return null
-        return points.map { p ->
-            val sx = p.x - e
-            val sy = p.y - f
-            HanaStrokePoint(
-                x = ((d * sx - c * sy) / det).toDouble(),
-                y = ((a * sy - b * sx) / det).toDouble(),
-                pressure = p.pressure.toDouble(),
-            )
         }
     }
 
