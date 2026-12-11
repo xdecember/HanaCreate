@@ -181,6 +181,8 @@ Some GPU tests require a compatible graphics device. Device-specific Android and
 - [Architecture and implementation status](docs/HANACREATE_ARCHITECTURE.md)
 - [Native engine rewrite plan](docs/HANACREATE_ENGINE_REWRITE_PLAN.md)
 - [Native .hanacreate package format](docs/HANACREATE_FORMAT.md)
+- [Compatibility corpus](docs/COMPATIBILITY_CORPUS.md)
+- [Procreate 5.4.8 evidence](docs/PROCREATE_548_EVIDENCE.md)
 - [Plugin development](docs/plugins.md)
 - [Startup resource preparation](docs/STARTUP_RESOURCE_ADMISSION_AND_PRELOAD.md)
 - [Third-party notices](NOTICE)
