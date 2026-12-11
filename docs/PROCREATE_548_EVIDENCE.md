@@ -65,12 +65,12 @@ Marker presence is observed. It does not prove the reader's field layout.
 
 Archived class names, most common first:
 
-- `ValkyrieBrushRollParameters`: 6408
-- `NSMutableArray`: 5740
-- `ValkyrieMagnitudinalCurve`: 5740
-- `NSArray`: 538
-- `NSDate`: 534
-- `SilicaBrush`: 534
+- `ValkyrieBrushRollParameters`: 4728
+- `NSMutableArray`: 4253
+- `ValkyrieMagnitudinalCurve`: 4253
+- `NSArray`: 395
+- `NSDate`: 394
+- `SilicaBrush`: 394
 
 ## Findings
 

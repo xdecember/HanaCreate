@@ -173,7 +173,7 @@ def read_brushes(archive: zipfile.ZipFile, names: list[str]) -> tuple[list[tuple
                 continue
             if member.lower().endswith("thumbnail.png"):
                 thumb_bytes = len(data)
-            if member.endswith(".archive") or member.endswith(".plist"):
+            if member == "Brush.archive":
                 try:
                     parsed = plistlib.loads(data)
                 except Exception:
