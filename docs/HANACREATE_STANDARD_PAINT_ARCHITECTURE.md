@@ -1,6 +1,6 @@
 # HanaCreate Standard Paint and Rendering Architecture
 
-Status: native Standard Paint model, CPU/GPU rendering prototype, bounded tile scheduler, streaming export, and SQLite/HNCREAT1 storage prototypes are implemented and tested. The native editing session is independently usable in Rust. Android still runs the legacy canvas session. Kotlin owns one native session per open artwork through `native_session_bridge`, but nothing paints into it and nothing reads its pixels yet.
+Status: native Standard Paint model, CPU/GPU rendering prototype, bounded tile scheduler, streaming export, and SQLite/HNCREAT1 storage prototypes are implemented and tested. The native editing session is independently usable in Rust. Android still runs the legacy canvas session for drawing and saving. Kotlin owns one native session per open artwork through `native_session_bridge`, sends completed pen strokes to it, shows its CPU render as a small preview, and saves a `native.hanacreate` revision when the artwork is backgrounded or left.
 
 ## 1. Product contract
 
@@ -277,7 +277,7 @@ The new Rust workspace currently provides:
 - `hanacreate-session`: headless session composing engine, renderer and SQLite.
 - `hanacreate-bridge`: legacy raster/package adapter.
 
-The headless acceptance path is covered by Rust integration tests, including paint -> render -> save -> close -> reopen -> render at a different density. GPU stamp execution is covered by a headless wgpu test. The Android UniFFI surface exposes `NativeStandardPaintSession`. `CanvasViewModel` opens one for each artwork it opens, keeps it for the artwork's lifetime and closes it when the artwork is left. Every stroke the pen ends on the canvas goes to the session, its window points turned into the artwork's pixels by the core's `canvas_point`, the one map the canvas itself draws with, and the canvas screen shows the session's own render of it, a whole-canvas tile from `render_tile_rgba16`, at the top right. The map and the render run off the touch thread, and the render is replaced once the session has taken the stroke. The stroke keeps the paint colour and is drawn at the least width that still reads on the card, because the pen's own width is under a pixel at that size. The session is not in the artwork save path, so the artwork folder gains no `native.hanacreate` and the legacy canvas stays the drawing and saving path. Gestures of two or more pointers, cancelled touches and the samples a tool consumes for itself do not reach it.
+The headless acceptance path is covered by Rust integration tests, including paint -> render -> save -> close -> reopen -> render at a different density. GPU stamp execution is covered by a headless wgpu test. The Android UniFFI surface exposes `NativeStandardPaintSession`. `CanvasViewModel` opens one for each artwork it opens, keeps it for the artwork's lifetime and closes it when the artwork is left. Every stroke the pen ends on the canvas goes to the session, its window points turned into the artwork's pixels by the core's `canvas_point`, the one map the canvas itself draws with, and the canvas screen shows the session's own render of it, a whole-canvas tile from `render_tile_rgba16`, at the top right. The map and the render run off the touch thread, and the render is replaced once the session has taken the stroke. The stroke keeps the paint colour and is drawn at the least width that still reads on the card, because the pen's own width is under a pixel at that size. The session writes its own `native.hanacreate` revision in the artwork folder when the artwork is backgrounded or left, and reopens it on the next open. The legacy canvas stays the drawing and saving path for the user. Gestures of two or more pointers, cancelled touches and the samples a tool consumes for itself do not reach it.
 
 ### Migration constraints found
 
@@ -300,7 +300,7 @@ The headless acceptance path is covered by Rust integration tests, including pai
 
 The separate debug test package is gone. A device check runs on the main package, which now owns the native session beside the legacy canvas, so it exercises the app the user has.
 
-The Android canvas still runs the legacy `CanvasSession` drawing route. Kotlin owns the native session for each open artwork but gives it no input and no Android renderer, so this proves ownership and lifecycle, not native Standard Paint on-device.
+The Android canvas still runs the legacy `CanvasSession` drawing and saving route. Kotlin sends each completed single-pointer stroke to the native session and shows its CPU render as a 320 px preview in the corner, so this proves ownership, persistence and stroke capture, not native Standard Paint as the drawing path. Tilt, azimuth, pointer identity and real event times are still dropped, and the full-window renderer is not attached.
 
 ## 12. Verification and storage benchmark (2026-12-10)
 
@@ -311,7 +311,7 @@ The current native Standard Paint milestone passed the focused test script:
   requested-size scanline renderer tests.
 - Clippy passed for those six crates with warnings denied.
 - The Android assembleDebug task built and installed the arm64-v8a debug APK.
-- The arm64 APK compiled and installed. scrcpy secondary-display launch was attempted, but the interactive host session did not remain active; native Standard Paint has not yet been exercised through Android UI.
+- The arm64 APK compiled and installed. scrcpy secondary-display launch was attempted, but the interactive host session did not remain active. The native session's stroke capture and persistence still need an on-device check; its preview is not the drawing path.
 - `cargo test --locked --workspace` was attempted as a broader cross-workspace check, but its cold compile of Naga/wgpu and the legacy engine exceeded the tool window before tests started. It was stopped after targeted HanaCreate tests/clippy had already passed.
 
 ### Storage bake-off results

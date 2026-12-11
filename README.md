@@ -8,7 +8,7 @@ HanaCreate is a free and open-source digital painting app for Android tablets, W
 
 The repository keeps its ProCraft-derived history for provenance. HanaCreate is developed as its own product and does not routinely merge upstream branches. Useful upstream changes are fetched as individual PR references or commits, reviewed, then reimplemented or selectively ported. Legacy crate names, Android namespaces and build properties are still being migrated.
 
-**Project status:** active development. The existing Android app has working painting and editing features, but it still runs the legacy ProCraft-derived engine. The new HanaCreate document model, transaction engine and renderer memory policy pass their current host tests. They are not connected to the app drawing path yet. Native .hanacreate saving, the tiled GPU renderer, cross-platform qualification and standalone release infrastructure remain in progress.
+**Project status:** active development. The existing Android app has working painting and editing features, but it still runs the legacy ProCraft-derived engine. The new HanaCreate document model, transaction engine and renderer memory policy pass their current host tests. Android keeps a native Standard Paint session beside the legacy canvas, sends completed pen strokes to it, and saves its own `native.hanacreate` revision when the artwork is backgrounded or left. The legacy engine still draws for the user and saves the artwork. The tiled GPU renderer, cross-platform qualification and standalone release infrastructure remain in progress.
 
 ## Project links and availability
 
