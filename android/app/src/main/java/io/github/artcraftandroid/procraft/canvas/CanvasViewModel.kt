@@ -3753,8 +3753,9 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                     // its memory free at once, not when the object is collected
                     s.releaseCanvas()
                     hana?.let {
+                        it.save()
                         runCatching { it.close() }
-                        AppLog.i("HanaCreate", "native session closed")
+                        AppLog.i("HanaCreate", "native session saved and closed")
                     }
                     // the frames it recorded made into one more video, their pictures then gone, as
                     // the artwork file keeps a time-lapse
@@ -4027,9 +4028,11 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         keepColour()
         val s = session ?: return
         val dir = artworkDir ?: return
+        val hana = hanaSession
         noteTime()
         keepChoices(s)
         viewModelScope.launch(Dispatchers.IO) {
+            hana?.save()
             told(runCatching { s.save(dir.path) }.map { true })
             // its new picture on the home screen's widget
             io.github.artcraftandroid.procraft.gallery.RecentArtworkWidget.refresh(getApplication<Application>())
@@ -4083,8 +4086,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         val rgb = colorRgb()
         viewModelScope.launch(Dispatchers.IO) {
             val drawn = stroke.mapNotNull { p ->
-                val at = runCatching { s.canvasPoint(p.x, p.y) }.getOrNull()
-                if (at == null || at.size < 2) null else HanaStrokePoint(at[0].toDouble(), at[1].toDouble(), p.pressure.toDouble())
+                val at = s.canvasPoint(p.x, p.y)
+                if (at.isEmpty()) null else HanaStrokePoint(at[0].toDouble(), at[1].toDouble(), p.pressure.toDouble())
             }
             if (drawn.size < 2) return@launch AppLog.w("HanaCreate", "a stroke's window points found no canvas points")
             if (!hana.addStroke(drawn, rgb)) return@launch
@@ -9330,7 +9333,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Window pixels to canvas pixels, as the core maps them, or none when it has no view to map through. */
     fun windowToCanvas(p: Offset): Offset? {
-        val at = session?.canvasPoint(p.x, p.y)?.takeIf { it.size >= 2 } ?: return null
+        val at = session?.canvasPoint(p.x, p.y)?.takeIf { it.isNotEmpty() } ?: return null
         return Offset(at[0], at[1])
     }
 
@@ -10186,6 +10189,11 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         runCatching { systemClipboard?.removePrimaryClipChangedListener(clipChanged) }
         strokeSound.follow(null, false)
         saveNow()
+        hanaSession?.let {
+            it.save()
+            runCatching { it.close() }
+        }
+        hanaSession = null
         session?.stopAutosave()
         session = null
         pourThread.shutdown()

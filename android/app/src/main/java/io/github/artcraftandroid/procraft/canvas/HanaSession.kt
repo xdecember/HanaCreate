@@ -28,16 +28,36 @@ class HanaStrokePoint(val x: Double, val y: Double, val pressure: Double) {
 
 /**
  * The native Standard Paint session Kotlin owns for one artwork, kept in `native.hanacreate` in its
- * folder. The legacy canvas still draws and saves; this session is opened beside it so the native
- * input path and renderer have an owner to draw into.
+ * folder. It opens an existing revision and saves a new one as the artwork is used. The legacy
+ * canvas still draws for the user and saves the artwork.
  */
 class HanaSession private constructor(
     val file: File,
     private val session: NativeStandardPaintSession,
     private val canvasWidth: Int,
     private val canvasHeight: Int,
+    alreadySavedAt: Long?,
 ) : AutoCloseable {
     val revision: Long get() = session.documentRevision().toLong()
+
+    private var savedDocumentRevision: Long? = alreadySavedAt
+
+    /**
+     * Writes the session's latest revision to its file and returns the new revision id. Null when
+     * nothing has changed since the last save, or when the write failed.
+     */
+    @Synchronized
+    fun save(): Long? {
+        val documentRevision = revision
+        if (documentRevision == savedDocumentRevision) return null
+        return runCatching { session.save(null, 0uL) }
+            .onSuccess {
+                savedDocumentRevision = documentRevision
+                AppLog.i("HanaCreate", "the native session saved revision $it")
+            }
+            .onFailure { AppLog.w("HanaCreate", "the native session did not save", it) }
+            .getOrNull()
+    }
 
     /**
      * The pen's own width is under a pixel in a preview this small, so the stroke is drawn at the least
@@ -115,7 +135,8 @@ class HanaSession private constructor(
         /** The artwork's kept native session, else one started for it. Null when it can't be made. */
         fun openOrCreate(dir: File, width: Int, height: Int, dpi: Int, title: String): HanaSession? = try {
             val file = File(dir, FILE_NAME)
-            val session = if (file.isFile) {
+            val existing = file.isFile
+            val session = if (existing) {
                 NativeStandardPaintSession.open(file.path)
             } else {
                 NativeStandardPaintSession.create(
@@ -126,7 +147,13 @@ class HanaSession private constructor(
                     title,
                 )
             }
-            HanaSession(file, session, width.coerceAtLeast(1), height.coerceAtLeast(1))
+            HanaSession(
+                file,
+                session,
+                width.coerceAtLeast(1),
+                height.coerceAtLeast(1),
+                if (existing) session.documentRevision().toLong() else null,
+            )
         } catch (e: NativeSessionBridgeException) {
             AppLog.w("HanaCreate", "the native session did not open", e)
             null
