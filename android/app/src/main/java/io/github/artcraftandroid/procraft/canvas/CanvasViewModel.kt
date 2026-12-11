@@ -9328,16 +9328,10 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** Window pixels to canvas pixels through the view, or none when it cannot be inverted. */
+    /** Window pixels to canvas pixels, as the core maps them, or none when it has no view to map through. */
     fun windowToCanvas(p: Offset): Offset? {
-        val (a, b, c, d) = viewMatrix
-        val e = viewMatrix[4]
-        val f = viewMatrix[5]
-        val det = a * d - b * c
-        if (kotlin.math.abs(det) < 1e-9f) return null
-        val x = p.x - e
-        val y = p.y - f
-        return Offset((d * x - c * y) / det, (a * y - b * x) / det)
+        val at = session?.canvasPoint(p.x, p.y)?.takeIf { it.size >= 2 } ?: return null
+        return Offset(at[0], at[1])
     }
 
     fun canvasToWindow(p: Offset): Offset {
