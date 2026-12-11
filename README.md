@@ -8,7 +8,7 @@ HanaCreate is a free and open-source digital painting app for Android tablets, W
 
 The repository keeps its ProCraft-derived history for provenance. HanaCreate is developed as its own product and does not routinely merge upstream branches. Useful upstream changes are fetched as individual PR references or commits, reviewed, then reimplemented or selectively ported. Legacy crate names, Android namespaces and build properties are still being migrated.
 
-**Project status:** active development. The existing Android app has working painting and editing features, but it still runs the legacy ProCraft-derived engine. The new HanaCreate document model, transaction engine and renderer memory policy pass their current host tests. Android keeps a native Standard Paint session beside the legacy canvas, sends completed pen strokes to it, and saves its own `native.hanacreate` revision when the artwork is backgrounded or left. The legacy engine still draws for the user and saves the artwork. The tiled GPU renderer, cross-platform qualification and standalone release infrastructure remain in progress.
+**Project status:** active development. The existing Android app has working painting and editing features, but it still runs the legacy ProCraft-derived engine. The new HanaCreate document model, transaction engine and renderer memory policy pass their current host tests. Android keeps a native Standard Paint session beside the legacy canvas, sends completed pen strokes to it, and saves its own `native.hanacreate` revision when the artwork is backgrounded or left. The desktop app saves and reopens `.hanacreate` through the bridge. The legacy engine still draws for the user and saves the artwork. The tiled GPU renderer's kernels are not yet attached to an app canvas surface, and cross-platform qualification and standalone release infrastructure remain in progress.
 
 ## Project links and availability
 
@@ -85,8 +85,8 @@ The importer preserves the source `.clip` archive when it is within the current 
 
 ## Work in progress
 
-- Native HanaCreate document architecture and .hanacreate file format. The first HNCREAT1 package prototype lives in HanaVeronica and is not yet connected to the app save path.
-- HanaCreate-owned document, editing and renderer-policy crates. The existing app still uses the legacy engine until the new renderer and UI adapter pass migration gates.
+- Native HanaCreate document architecture and .hanacreate file format. HNCREAT1 packages are the desktop save format and the native Android session's revision format; the legacy engine remains the user's drawing and artwork-save path. Recovery journals, spool-backed package writing and large-canvas qualification remain open.
+- HanaCreate-owned document, editing and renderer-policy crates. The existing app still uses the legacy engine for the user's drawing and artwork saving until the native renderer and UI adapter pass migration gates.
 - Complete 3D painting workflows and validation for OBJ and USDZ models.
 - Lossless vector editing and raster/vector hybrid layers.
 - CLIP BrushStyle and effector-graph integration.
@@ -163,7 +163,10 @@ Some GPU tests require a compatible graphics device. Device-specific Android and
 |---|---|
 | `crates/hanacreate-document` | HanaCreate-owned document graph, canvas extents, layer content and blend-mode IDs. |
 | `crates/hanacreate-engine` | HanaCreate-owned editing transactions and undo/redo. |
-| `crates/hanacreate-renderer` | Nonzero memory budgets and tile-residency admission policy. GPU integration is not connected yet. |
+| `crates/hanacreate-renderer` | CPU reference rasterizer, GPU stamp/composite kernels, nonzero memory budgets and tile-residency admission. The GPU kernels are not yet attached to an app canvas surface. |
+| `crates/hanacreate-storage` | HNCREAT1 package save/open, atomic publication, history pruning and the SQLite revision store. |
+| `crates/hanacreate-session` | Headless native session composing the document engine, renderer and storage. |
+| `crates/hanacreate-bridge` | Adapter between the legacy flat layer stack and the native document tile tree. |
 | `crates/engine` | Legacy ProCraft-derived document, brush, stroke, import/export and geometry code. |
 | `crates/gpu` | Legacy ProCraft-derived GPU canvas, rendering, compositing and 3D scene support. |
 | `crates/core` | Legacy shared app behavior, gallery, editing tools, exports, plugins and time-lapse storage. |

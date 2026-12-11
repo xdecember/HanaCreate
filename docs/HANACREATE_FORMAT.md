@@ -6,7 +6,7 @@ Status: HNCREAT1 envelope implemented in HanaVeronica on 2026-12-01 and consumed
 
 - hanacreate-document in HanaCreate owns document meaning: canvas extent, layer graph, blend modes, retained operations, rasterization boundaries, color profile and compatibility features.
 - hanacreate-format in HanaVeronica owns package framing, object identity, compression and verified object reads.
-- HanaCreate will own the storage adapter, save generations, snapshot history and recovery policy.
+- HanaCreate owns the storage adapter, save generations, snapshot history and recovery policy.
 - hv-format and HVS-Archive remain legacy HanaVeronica formats. The native .hanacreate path does not use their file format or Unix-specific implementation.
 
 ## HNCREAT1 envelope
@@ -74,7 +74,7 @@ Tile maps serialize as an ordered entry list because JSON cannot key a map by a 
 - Filter layers and plugin layers change how an artwork looks and the document model has no place for them yet. A save refuses such an artwork with a message instead of writing it without them.
 - A layer's editable text, alpha lock, lock, private flag and drawing assist are not kept: their pixels are.
 
-The desktop save reads every layer into memory before writing. A large multi-layer canvas therefore costs its plain pixel size in memory while it saves; streaming the tiles is the next step.
+The `hanacreate-bridge` adapter still reads each legacy layer into full-canvas pixels before it hands tiles to storage, so saving a large multi-layer canvas costs its plain pixel size in memory. `hanacreate-storage` and the SQLite working store can take objects from a streaming source (`StreamObjectSource`, incremental BLOB I/O); the bridge does not use that path yet.
 
 ## Vendored dependency
 
@@ -90,6 +90,8 @@ Canvas extent is stored in logical units and rational values. Presets such as 16
 
 ## Current implementation limits
 
-The initial HanaVeronica crate is portable Rust and has round-trip, deduplication, corruption and trailing-data tests. It currently buffers objects and compressed output in memory. It does not yet implement streaming/spool-backed writes, content-defined sub-object chunking, atomic save publication, multi-generation snapshots, recovery journals, encryption or signature policy. Do not use it as the production large-canvas save path until those gates pass.
+The vendored `hanacreate-format` envelope writer is portable Rust with round-trip, deduplication, corruption and trailing-data tests. Its builder still buffers the object set and the compressed output in memory, and it has no content-defined sub-object chunking, encryption or signature policy.
 
-The HanaVeronica workspace currently declares UNLICENSED. HanaCreate must not import this crate through an absolute path or copy it into a public distribution until the repository owner sets the intended license and pins a stable revision. This keeps clean-clone builds reproducible and the ownership boundary explicit.
+Those writer limits do not apply to every part of the save path. `crates/hanacreate-storage` implements the HanaCreate side that the envelope does not: multi-generation manifests, atomic publication through a temporary file plus flush, sync and rename, `reuse_existing` object carry-forward, `HistoryPolicy` pruning, and a SQLite working store with incremental object streaming, revision summaries, labels, restore-as-new-revision and storage accounting. Recovery journals and qualification on large real canvases remain open. HNCREAT1 is now the desktop and native Android save format; do not treat the remaining writer limits as an unimplemented storage layer.
+
+The HanaVeronica workspace now declares MIT (workspace commit `3410455a1837223f4ca339e43b4754d57549713b`) and ships `LICENSE-MIT`. The snapshot in `vendor/hanaveronica/` is still pinned to the older `a9b0223d…` commit, whose metadata still says UNLICENSED and `sha2 = "=0.10.9"`. Run `tools/sync-hanaveronica.sh` from a clean HanaVeronica checkout to refresh the snapshot and PIN, then `tools/sync-hanaveronica.sh --check` to confirm. HanaCreate must not depend on an absolute path into HanaVeronica; the vendored snapshot keeps clean-clone builds reproducible and the ownership boundary explicit.

@@ -230,10 +230,12 @@ Place the entry in Actions > Canvas directly below Canvas Information, as reques
 
 The SQLite revision/history API is implemented (list summaries, inspect revisions, label, delete,
 restore as a new revision, and history storage accounting). The Android Version History entry and
-screen are **not yet wired**: the app's active CanvasViewModel still owns a legacy UniFFI
-`CanvasSession`, while the native `HanaCreateSession` is not yet exposed through the Android FFI
-surface. Do not show a disconnected history panel or fake history rows; finish the session bridge
-and persistence ownership before enabling the UI.
+screen are **not yet wired**: `CanvasViewModel` still owns the legacy UniFFI `CanvasSession` for
+drawing and saving, while the native `HanaCreateSession` is exposed through `native_session_bridge`
+as a side-by-side session that captures completed strokes and persists `native.hanacreate`. A
+Version History panel attached to the native store would list revisions the user's artwork does not
+produce. Do not show a disconnected history panel or fake history rows; finish the canvas and
+persistence cutover first.
 
 ## 9. Delivery gates
 

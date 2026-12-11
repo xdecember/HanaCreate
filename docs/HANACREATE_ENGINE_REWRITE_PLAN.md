@@ -20,7 +20,7 @@ Working branch: main.
 - The main worktree already contains uncommitted startup-preload, stroke, brush-library and architecture-document changes. These were preserved.
 - The stylus SDK remains isolated in HanaCreate-stylus-sdk; it was not merged or modified.
 - upstream points to https://github.com/artcraft-android/procraft.git. Its current fetched main is 4bd8947d.
-- HanaVeronica at ~/Projects/HanaVeronica has a baseline commit and existing uncommitted foundation work. Its workspace license is currently UNLICENSED. Do not add it as a public Git dependency or copy its source into HanaCreate until the ownership and licensing boundary is explicit.
+- HanaVeronica at ~/Projects/HanaVeronica has a baseline commit (`3410455a1837223f4ca339e43b4754d57549713b`) and now declares MIT with `LICENSE-MIT`. Its `hanacreate-format` and `hv-identity` crates are consumed as a vendored snapshot under `vendor/hanaveronica/`; that snapshot is still pinned to the older `a9b0223d…` commit until it is refreshed. Do not add HanaVeronica as a public Git dependency or point Cargo at an absolute path into it.
 - FigCraft is available at ~/Projects/GitReferences/figcraft. Use its crate-layer enforcement, command catalog, local xtask and reproducible CI approach as architectural references, not as a dependency.
 
 ## ProCraft investigation: evidence, not assumptions
@@ -111,11 +111,11 @@ The native package implementation lives in HanaVeronica at crates/hanacreate-for
 
 HanaVeronica stays the development home for that crate. HanaCreate consumes a byte-exact snapshot in `vendor/hanaveronica/` with `PIN` recording the source commit and one SHA-256 per file. `tools/sync-hanaveronica.sh` refreshes the snapshot and `--check` fails the build on drift, so nothing is developed or edited in the vendored copy.
 
-The HNCREAT1 implementation is not ready for production saves. It buffers object payloads and compressed output in memory, and it has no streaming spool, canonical manifest schema, atomic snapshot publisher, generation journal or recovery. Its reader limits are format safety limits, not a device-specific memory policy. The workspace license remains UNLICENSED, so the crate must not be consumed by a public HanaCreate build until the owner chooses a license and publishes or otherwise pins an immutable revision. No absolute home-directory path may enter Cargo.toml.
+The HNCREAT1 envelope builder still buffers its object set and compressed output in memory. HanaCreate's `hanacreate-storage` layer now supplies the pieces the envelope leaves out: a manifest schema, multi-generation snapshots, atomic publication, history pruning, object reuse and a SQLite working store with incremental object streaming. Recovery journals, content-defined chunking and qualification on large real canvases remain open. Reader limits are format safety limits, not a device-specific memory policy. HanaVeronica is MIT-licensed; refresh `vendor/hanaveronica/` and `PIN` from a clean checkout with `tools/sync-hanaveronica.sh` so the snapshot names the current commit. No absolute home-directory path may enter Cargo.toml.
 
 Keep hv-format, HVS-Archive, hv-store and hv-repository out of the native document path for now. They remain HanaVeronica's legacy/storage research projects. Qualify their transaction and recovery behavior independently before considering them for version-history storage. The native .hanacreate envelope must not inherit HVS archive naming, BLAKE2b object IDs, XZ compatibility, Unix file APIs or repository transaction assumptions.
 
-Do not put source crates under Cargo's target/ directory. Cargo owns it as disposable build output and cargo clean removes it. Use a stable workspace crate/vendor location. HanaVeronica already has a baseline commit, but the new format crate and the user's other working changes are uncommitted. Pinning it into HanaCreate requires a clean, reviewed commit and a deliberate license/ownership decision.
+Do not put source crates under Cargo's target/ directory. Cargo owns it as disposable build output and cargo clean removes it. Use a stable workspace crate/vendor location. The HanaVeronica workspace is now MIT-licensed and committed; `tools/sync-hanaveronica.sh` refuses to pin a dirty checkout, so commit there before refreshing the snapshot.
 
 ## Native .hanacreate document model
 
@@ -189,7 +189,7 @@ Add crate dependency-layer checks so UI/platform adapters cannot leak into the d
 
 ## Implementation sequence
 
-1. Foundation qualification: settle HanaVeronica API and license, select a portable dependency integration method, and qualify the HNCREAT1 writer/reader, spool-backed object streaming, snapshot publication and recovery.
+1. Foundation qualification: the HanaVeronica API and MIT licence are settled; refresh the vendored snapshot, then qualify the HNCREAT1 writer/reader together with HanaCreate's atomic publication, history and recovery path.
 2. Document kernel: create HanaCreate-owned document/layer IDs, canvas units, stable graph, hybrid layer representation and deterministic serialization tests. [Initial model crate implemented.]
 3. Editing engine: move document mutations, transactions and undo/redo behind hanacreate-engine. [Initial transaction/session slice implemented.]
 4. Tile renderer: build bounded CPU/GPU tile pools, a CPU compositor and blend-mode oracle; then GPU implementation and parity fixtures. [Nonzero budgets and priority admission policy implemented.]

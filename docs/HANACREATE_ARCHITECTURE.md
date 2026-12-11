@@ -1,6 +1,6 @@
 # HanaCreate architecture and implementation plan
 
-Status: native engine rewrite in progress, 2026-12-01.
+Status: native engine rewrite in progress, 2026-12-11.
 
 ## Product boundary
 
@@ -16,8 +16,8 @@ HanaCreate is a standalone drawing application. ProCraft supplies a reference fo
 - Native document code currently reads a Procreate-compatible ZIP package (Document.archive, 256 px LZ4 tiles, preview and time-lapse segments). This is an interoperability path, not HanaCreate's own format.
 - Existing GPU layer tiles and memory-trimming paths exist. Large-canvas performance work must measure allocation, residency, upload/readback, compositing and frame pacing rather than assume the renderer has no memory policy.
 - Android startup preparation is an optional, low-priority lane: it waits until after the first frame plus a five-second quiet period, admits work using system memory headroom, and only prepares GPU/brush resources while the gallery is idle. See `docs/STARTUP_RESOURCE_ADMISSION_AND_PRELOAD.md`; this is not a hard resource budget or a substitute for the future byte-bounded render/tile scheduler.
-- HanaVeronica has a new HNCREAT1 prototype for native HanaCreate packages. The existing hv-format HVS container and HVS-Archive remain separate legacy formats and are not used by the native save path. HNCREAT1 still needs streaming writes, atomic snapshots, recovery and licensing/pinning before production use.
-- Zig 0.17.1 and Rust 1.98.0 are installed on the development machine.
+- HanaVeronica's HNCREAT1 prototype is the native package envelope. The hv-format HVS container and HVS-Archive remain separate legacy formats and are not used by the native save path. HanaCreate's `hanacreate-storage` layer supplies multi-generation manifests, atomic publication, history pruning and a streaming SQLite store; the envelope builder itself still buffers its object set in memory, and recovery journals plus large-canvas qualification remain open. HanaVeronica now declares MIT; the vendored snapshot still needs refreshing to the current commit.
+- The Rust workspace requires Rust 1.95 (edition 2024); CI and release builds use 1.99.0. Zig 0.17.1 is installed on the development machine for the startup-preload policy.
 - The current CLIP importer uses `clipfile` 1.2.0. It reads canvas metadata, layer hierarchy, raster mipmaps, masks, blend IDs, vector records, previews, time-lapse records and animation metadata. CLIP vector layers retain their original raw vector records in native layer-data sidecars and keep a raster projection for immediate display and paint compatibility. The projection now uses per-point width and opacity factors rather than averaging them across a stroke. The original source `.clip` is also retained as `source.clip` when the source file is at most 512 MiB. The HanaCreate vector-path editor is not yet connected to these records. For the supplied 13.5 MiB `Illustration2clip`, the complete source archive is retained, including referenced brush records; velocity/stabilization settings are preserved only as source data and are not yet decoded or replayed by HanaCreate.
 - `Illustration1clip` is 2280 × 3450 at 300 DPI with 47 layers and 45 pixel sources. All 47 layers were inspected individually and have raw blend mode 0 (Normal). It has one V1 time-lapse record spread over 11 blobs (565,314,008 decoded bytes), which remains unsupported. `Illustration2clip` is 4961 × 7016 at 600 DPI with five layers, 723 vector strokes and one V2 time-lapse record (13,231,811 decoded bytes, 12 PNG snapshots). Its V2 snapshots are imported into HanaCreate time-lapse JPEG frames; the original timing is not retained. Its original source file is preserved beside the artwork, and the vector layer's raw source records are stored in its native layer-data sidecar. Both samples have only Normal layer blends, no masks or animation tracks, and three unsupported-content layers each. These are corpus checks, not proof of full-fidelity conversion.
 
@@ -60,7 +60,7 @@ Create a versioned .hanacreate package with:
 - forward-compatible unknown optional records and fail-closed unknown required features;
 - an importer for existing .procraft/Procreate-compatible projects and explicit export where fidelity is representable.
 
-Native .hanacreate uses the HanaVeronica hanacreate-format package's HNCREAT1 envelope, not HVS v2 or HVS-Archive. The first implementation uses SHA-256 object IDs and Zstandard/raw payloads. Keep the document schema independent from this envelope. The current builder is in-memory and remains a prototype until spool-backed writing, atomic snapshot publication, recovery, and Android/Windows qualification pass. Do not mix legacy HVS BLAKE2b object IDs with HanaVeronica SHA-256 identities.
+Native .hanacreate uses the HanaVeronica hanacreate-format package's HNCREAT1 envelope, not HVS v2 or HVS-Archive. The first implementation uses SHA-256 object IDs and Zstandard/raw payloads. Keep the document schema independent from this envelope. The vendored envelope builder is still in-memory, but `hanacreate-storage` publishes snapshots atomically, prunes history and streams objects into SQLite; spool-backed package writing, recovery journals and Android/Windows qualification remain open. Do not mix legacy HVS BLAKE2b object IDs with HanaVeronica SHA-256 identities.
 
 ### 5. Rust and Zig responsibilities
 
