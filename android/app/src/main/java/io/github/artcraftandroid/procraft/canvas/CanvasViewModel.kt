@@ -3105,21 +3105,24 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                             val scale = minOf(PDF_DPI / 72f, PDF_CANVAS_EDGE / maxOf(p.width, p.height).toFloat())
                             (p.width * scale).roundToInt().coerceAtLeast(1) to (p.height * scale).roundToInt().coerceAtLeast(1)
                         }
-                        val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
                         for (i in 0 until pdf.pageCount) {
                             pdf.openPage(i).use { p ->
-                                bitmap.eraseColor(android.graphics.Color.WHITE)
-                                // each page fitted into the canvas, in its middle
-                                val s = minOf(w / p.width.toFloat(), h / p.height.toFloat())
-                                val m = android.graphics.Matrix().apply {
-                                    postScale(s, s)
-                                    postTranslate((w - p.width * s) / 2f, (h - p.height * s) / 2f)
-                                }
-                                p.render(bitmap, null, m, android.graphics.pdf.PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                                // Fit each page into the first page's canvas, then rasterize bounded
+                                // strips directly into a streamed PNG. No page-sized Bitmap exists.
+                                val scale = minOf(w / p.width.toFloat(), h / p.height.toFloat())
+                                val offsetX = (w - p.width * scale) / 2f
+                                val offsetY = (h - p.height * scale) / 2f
+                                PdfPageStripPng.render(
+                                    p,
+                                    File(pages, "page-${i + 1}.png"),
+                                    w,
+                                    h,
+                                    scale,
+                                    offsetX,
+                                    offsetY,
+                                )
                             }
-                            File(pages, "page-${i + 1}.png").outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
                         }
-                        bitmap.recycle()
                         io.github.artcraftandroid.procraft.core.importPages(
                             pages.path, pdf.pageCount.toUInt(), w.toUInt(), h.toUInt(), PDF_DPI, dir.path,
                             name?.substringBeforeLast('.')?.trim().orEmpty(),

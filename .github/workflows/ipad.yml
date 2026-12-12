@@ -25,7 +25,7 @@ env:
 jobs:
   ipa:
     name: iPadOS (unsigned IPA)
-    if: ${{ !github.event.repository.private }}
+    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
     runs-on: macos-15
     env:
       DIST: ${{ github.workspace }}/dist
@@ -68,7 +68,7 @@ jobs:
   # here, cut off if a guard fails to.
   metal:
     name: Plugin filters on Metal
-    if: ${{ !github.event.repository.private }}
+    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
     runs-on: macos-15
     timeout-minutes: 40
     steps:
@@ -130,7 +130,7 @@ jobs:
   # the app on the iPad mini simulator (the reference's model), each screen captured, to compare
   screens:
     name: iPad screens (simulator)
-    if: ${{ !github.event.repository.private }}
+    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4

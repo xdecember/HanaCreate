@@ -2379,6 +2379,101 @@ pub(crate) fn unreadable_path(dir: &Path, id: LayerId) -> PathBuf {
     dir.join(format!("unreadable-{}.png", id.0))
 }
 
+/// Opens a non-interlaced RGBA8 PNG for bounded row-by-row validation or thumbnailing.
+fn open_png_rows(path: &Path, width: u32, height: u32) -> Result<png::Reader<BufReader<fs::File>>, MobileError> {
+    let file = fs::File::open(path).map_err(|e| file_error("opening a layer", e))?;
+    let reader = png::Decoder::new(BufReader::new(file)).read_info().map_err(|e| file_error("opening a layer", e))?;
+    let (color, depth) = reader.output_color_type();
+    let info = reader.info();
+    if info.width != width || info.height != height || color != png::ColorType::Rgba || depth != png::BitDepth::Eight {
+        return Err(file_error("opening a layer", format!("{}×{} {color:?}", info.width, info.height)));
+    }
+    Ok(reader)
+}
+
+/// Validates a PNG without retaining its full RGBA image. Used for imported PDF pages that remain
+/// file-backed until the canvas actually needs to load the corresponding layer.
+fn validate_png_rows(path: &Path, width: u32, height: u32) -> Result<(), MobileError> {
+    let reader = open_png_rows(path, width, height)?;
+    if reader.info().interlaced {
+        drop(reader);
+        return read_png(path, width, height).map(|_| ());
+    }
+    let mut reader = reader;
+    for row in 0..height {
+        if reader.next_row().map_err(|e| file_error("opening a layer", e))?.is_none() {
+            return Err(file_error("opening a layer", format!("PNG ended before row {row}")));
+        }
+    }
+    if reader.next_row().map_err(|e| file_error("opening a layer", e))?.is_some() {
+        return Err(file_error("opening a layer", "PNG contains more rows than its header"));
+    }
+    Ok(())
+}
+
+/// Makes the gallery thumbnail from a PNG's scanlines. Working memory is one decoded source row
+/// plus one output thumbnail row, independent of the page's height.
+fn read_png_thumbnail(path: &Path, width: u32, height: u32, side: u32) -> Result<(u32, u32, Vec<u8>), MobileError> {
+    let reader = open_png_rows(path, width, height)?;
+    if reader.info().interlaced {
+        drop(reader);
+        let rgba = read_png(path, width, height)?;
+        return Ok(thumbnail(&rgba, width, height, side));
+    }
+    let mut reader = reader;
+    let scale = (side as f32 / width.max(height).max(1) as f32).min(1.0);
+    let tw = ((width as f32 * scale).round() as u32).max(1);
+    let th = ((height as f32 * scale).round() as u32).max(1);
+    let mut output = Vec::with_capacity(tw as usize * th as usize * 4);
+    let mut source_y = 0u32;
+
+    for target_y in 0..th {
+        let y0 = target_y * height / th;
+        let y1 = ((target_y + 1) * height / th).max(y0 + 1).min(height);
+        let mut sums = vec![[0u64; 4]; tw as usize];
+        let mut counts = vec![0u64; tw as usize];
+        while source_y < y1 {
+            let row = reader
+                .next_row()
+                .map_err(|e| file_error("opening a layer", e))?
+                .ok_or_else(|| file_error("opening a layer", format!("PNG ended before row {source_y}")))?;
+            let pixels = row.data();
+            for target_x in 0..tw {
+                let x0 = target_x * width / tw;
+                let x1 = ((target_x + 1) * width / tw).max(x0 + 1).min(width);
+                let sum = sums
+                    .get_mut(target_x as usize)
+                    .ok_or_else(|| file_error("opening a layer", "thumbnail row overflow"))?;
+                for source_x in x0..x1 {
+                    let offset = source_x as usize * 4;
+                    let pixel = pixels
+                        .get(offset..offset + 4)
+                        .ok_or_else(|| file_error("opening a layer", "PNG row is truncated"))?;
+                    for (total, channel) in sum.iter_mut().zip(pixel) {
+                        *total = total.saturating_add(u64::from(*channel));
+                    }
+                    let count = counts
+                        .get_mut(target_x as usize)
+                        .ok_or_else(|| file_error("opening a layer", "thumbnail count overflow"))?;
+                    *count = count.saturating_add(1);
+                }
+            }
+            source_y += 1;
+        }
+        for (sum, count) in sums.into_iter().zip(counts) {
+            let count = count.max(1);
+            let [red, green, blue, alpha] = sum.map(|channel| (channel / count).min(255) as u32);
+            let straight =
+                |channel: u32| (channel * 255 + alpha / 2).checked_div(alpha).map_or(0, |value| value.min(255) as u8);
+            output.extend_from_slice(&[straight(red), straight(green), straight(blue), alpha as u8]);
+        }
+    }
+    if source_y != height || reader.next_row().map_err(|e| file_error("opening a layer", e))?.is_some() {
+        return Err(file_error("opening a layer", "PNG row count does not match its header"));
+    }
+    Ok((tw, th, output))
+}
+
 /// A PNG's RGBA8 pixels, which must be `width` × `height`.
 pub(crate) fn read_png(path: &Path, width: u32, height: u32) -> Result<Vec<u8>, MobileError> {
     let file = fs::File::open(path).map_err(|e| file_error("opening a layer", e))?;
@@ -2570,13 +2665,14 @@ pub fn import_pages(
         let page_path = Path::new(&pages).join(format!("page-{n}.png"));
         // Validate and decode one page at a time; only the first page is retained long enough to
         // make the gallery thumbnail. All page files remain file-backed for the subsequent save.
-        match read_png(&page_path, w, h) {
-            Ok(rgba) if n == 1 => first = Some(thumbnail(&rgba, w, h, THUMBNAIL_SIDE)),
-            Ok(_) => {}
-            Err(e) => {
-                log::error!("PDF page {n}: {e}");
-                return PagesOutcome::Unreadable;
-            }
+        let checked = if n == 1 {
+            read_png_thumbnail(&page_path, w, h, THUMBNAIL_SIDE).map(|thumb| first = Some(thumb))
+        } else {
+            validate_png_rows(&page_path, w, h)
+        };
+        if let Err(e) = checked {
+            log::error!("PDF page {n}: {e}");
+            return PagesOutcome::Unreadable;
         }
         pending_pages.push((id, Opened::File(page_path)));
         layers.push(Layer {
