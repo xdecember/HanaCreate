@@ -193,6 +193,46 @@ Archived class names, most common first:
 - `NSDate`: 394
 - `SilicaBrush`: 394
 
+## Brush schema
+
+One row per key path in the archived brush object graph, most shared first. A range is the
+numeric minimum and maximum. A sample stands in where the values are not numbers. The
+`distinct_values` column counts distinct sample texts with no cap; texts over 60 characters
+are cut, so a difference past that point would not show.
+
+| Key path | Types | Presets | Occurrences | Range or sample |
+|---|---|---:|---:|---|
+| `dynamicsPressureOpacityCurve.points.NS.objects[]` | string | 394 | 896 | `{0.000000, 0.000000}` |
+| `dynamicsPressureOverall.points.NS.objects[]` | string | 394 | 878 | `{0.000000, 0.000000}` |
+| `dynamicsPressureSizeCurve.points.NS.objects[]` | string | 394 | 852 | `{0.000000, 0.000000}` |
+| `dynamicsPressureTransferModulationCurve.points.NS.objects[]` | string | 394 | 835 | `{0.000000, 0.000000}` |
+| `dynamicsPressureBleedCurve.points.NS.objects[]` | string | 394 | 800 | `{0.000000, 0.000000}` |
+| `dynamicsPressureBrightnessCurve.points.NS.objects[]` | string | 394 | 796 | `{0.000000, 0.000000}` |
+| `dynamicsPressureHueCurve.points.NS.objects[]` | string | 394 | 788 | `{0.000000, 0.000000}` |
+| `dynamicsPressureSaturationCurve.points.NS.objects[]` | string | 394 | 788 | `{0.000000, 0.000000}` |
+| `dynamicsPressureSecondaryColorCurve.points.NS.objects[]` | string | 394 | 788 | `{0.000000, 0.000000}` |
+| `dynamicsPressureShapeRoundnessCurve.points.NS.objects[]` | string | 394 | 788 | `{0.000000, 0.000000}` |
+| `alphaThreshold` | bool | 394 | 394 | `false` |
+| `alphaThresholdAmount` | float | 394 | 394 | 0.0 to 1.0 |
+| `attackRoll` | bool | 394 | 394 | `false` |
+| `attackRollParameters` | dict | 394 | 394 | `dict(4 keys)` |
+| `attackRollParameters.activationFalloff` | float | 394 | 394 | 0.0 to 1.5707963705062866 |
+| `attackRollParameters.activationOrigin` | float | 394 | 394 | 0.0 to 3.1415927410125732 |
+| `attackRollParameters.activationRange` | float | 394 | 394 | 0.0 to 3.1415927410125732 |
+| `attackRollParameters.mode` | int | 394 | 394 | 1.0 to 1.0 |
+| `attackTilt` | bool | 394 | 394 | `false` |
+| `attackTiltAngle` | float | 394 | 394 | 0.0 to 0.4004327058792114 |
+| `authorName` | string | 394 | 394 | `Procreate` |
+| `bleedTiltAngle` | float | 394 | 394 | 0.0 to 0.4004327058792114 |
+| `blendGammaCorrect` | bool | 394 | 394 | `false` |
+| `blendMode` | int | 394 | 394 | 0.0 to 19.0 |
+| `brightnessTiltAngle` | float | 394 | 394 | 0.0 to 0.4004327058792114 |
+| `bundledGrainPath` | string | 394 | 394 | `Brush-Preset-Hexagon.png` |
+| `bundledHeightPath` | string | 394 | 394 | `$null` |
+| `bundledMetallicPath` | string | 394 | 394 | `$null` |
+| `bundledRoughnessPath` | string | 394 | 394 | `$null` |
+| `bundledShapePath` | string | 394 | 394 | `Brush-Preset-Hex.png` |
+
 ## Findings
 
 | Id | Topic | Statement | Confidence | Evidence |
@@ -209,6 +249,11 @@ Archived class names, most common first:
 | `container-marker` | format | The executable contains 1 occurrence(s) of Document.archive at offset 13379874, and 5 LZ4 occurrence(s). | observed | markers table |
 | `brush-container` | brushes | 394 .brush presets are present; 394 are ZIP archives whose Brush.archive is an NSKeyedArchiver binary plist. | observed | brushes table |
 | `brush-corpus` | brushes | The presets name 6 distinct archived classes, so the corpus covers more than plain dabs. | observed | brush_classes table |
+| `brush-schema` | brushes | The 394 presets yield 415 key paths, 326 of them in every preset; 210 carry numbers and the deepest path is 4 steps long. | observed | brush_schema table |
+| `brush-model-shape` | brushes | 263 of the key paths are top level and 326 appear in every preset, so the model is one flat settings dictionary per brush, not a tree of sub-objects. | observed | brush_schema table |
+| `brush-dynamics` | brushes | 220 key paths start with dynamics and 29 are curve settings. A curve keeps its points as strings such as {0.000000, 0.000000} under .points.NS.objects, so a reader must parse the pair text before it can use the curve. | observed | brush_schema table |
+| `brush-stroke-keys` | brushes | Stroke placement is carried by plotSpacing (0 to 0.73 of the tip), plotSpacingJitter (0 to 2.06), plotSpacingSpeed (0 to 3.20) and plotMovingAverageStabilization (0 to 0.30). | observed | brush_schema table |
+| `brush-feature-keys` | brushes | The schema names the expected paint features: blendMode (0 to 19), dualBlendMode (0 to 28), wetEdgesAmount and dynamicsWetAccumulation (0 to 1), smudgeOpacity (0 to 1), burntEdgesAmount (0 to 1), plus bundledGrainPath and bundledShapePath, which name PNG files for grain and tip. | observed | brush_schema table |
 | `texture-corpus` | brushes | 1097 texture bundle files are present (825795803 bytes). | observed | textures table |
 | `document-layout` | format | The Document.archive payload layout, tile naming and time-lapse record layout are not confirmed by a real Procreate document. No .procreate sample is in the corpus. | unknown | no sample document in Databases/ or Resources/ |
 | `reader-agreement` | format | HanaCreate's reader expects Document.archive, LZ4 tiles and a preview segment; the binary strings agree with that target, but agreement of markers is not layout proof. | inferred | crates/engine/src/native.rs plus markers table |

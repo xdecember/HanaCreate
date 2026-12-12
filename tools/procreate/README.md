@@ -40,6 +40,10 @@ shared byte and ZIP checks.
       --sqlite ../Databases/procreate-5.4.8-evidence.sqlite \
       --query 'SELECT path, bytes FROM binaries ORDER BY bytes DESC'
 
+    python3 tools/procreate/toolkit.py schema \
+      --sqlite ../Databases/procreate-5.4.8-evidence.sqlite \
+      --limit 40
+
     python3 tools/procreate/toolkit.py audit \
       --sqlite ../Databases/procreate-5.4.8-evidence.sqlite
 
@@ -120,6 +124,7 @@ verifier and the Clip Studio manifest.
 | `markers` | Count and first offset of container strings in the executable. |
 | `brushes` | Every `.brush` preset, its nested archive, plist archiver and thumbnail size. |
 | `brush_classes` | The `NSKeyedArchiver` classes the presets use, with counts. |
+| `brush_schema` | Every key path in the archived brush graph with its types, preset count, occurrences, numeric range and a sample. `distinct_values` counts distinct sample texts with no cap; texts over 60 characters are cut. |
 | `textures` | The brush texture bundle file list. |
 | `findings` | One conclusion per row with a confidence and its evidence. |
 

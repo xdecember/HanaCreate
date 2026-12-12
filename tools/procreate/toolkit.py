@@ -7,6 +7,7 @@ Commands:
     summary   print the shape of an evidence database
     sql       run one read-only SQL query and print the rows
     findings  list the recorded conclusions, optionally by confidence
+    schema    print the brush key paths and their value ranges
     audit     fail when a findings statement has no database row behind it
     fixtures  write a member manifest for the whole app bundle
     extract   copy those members out of the IPA into a chosen directory
@@ -267,6 +268,20 @@ def command_audit(database: Path) -> int:
     return 1 if failures else 0
 
 
+def command_schema(database: Path, limit: int) -> int:
+    """Print the brush key paths, most shared first."""
+    db = open_read_only(database)
+    rows = db.execute(
+        "SELECT path, types, presets, occurrences, min_value, max_value, distinct_values, sample"
+        " FROM brush_schema ORDER BY presets DESC, occurrences DESC, path LIMIT ?",
+        (limit,),
+    ).fetchall()
+    print("path\ttypes\tpresets\toccurrences\tmin\tmax\tdistinct_values\tsample")
+    for row in rows:
+        print("\t".join("" if value is None else str(value) for value in row))
+    return 0
+
+
 def build_manifest(ipa: Path) -> dict:
     """Hash every member of the app bundle once, grouped by role."""
     archive = zipfile.ZipFile(ipa)
@@ -505,6 +520,10 @@ def main(argv: list[str] | None = None) -> int:
     audit_parser = sub.add_parser("audit", help="check findings against the database rows")
     audit_parser.add_argument("--sqlite", required=True, type=Path)
 
+    schema_parser = sub.add_parser("schema", help="print the brush key paths")
+    schema_parser.add_argument("--sqlite", required=True, type=Path)
+    schema_parser.add_argument("--limit", type=int, default=40)
+
     fixtures_parser = sub.add_parser("fixtures", help="write the member manifest")
     fixtures_parser.add_argument("--ipa", required=True, type=Path)
     fixtures_parser.add_argument("--manifest", required=True, type=Path)
@@ -535,6 +554,8 @@ def main(argv: list[str] | None = None) -> int:
         return command_findings(args.sqlite, args.confidence)
     if args.command == "audit":
         return command_audit(args.sqlite)
+    if args.command == "schema":
+        return command_schema(args.sqlite, args.limit)
     if args.command == "fixtures":
         return command_fixtures(args.ipa, args.manifest)
     if args.command == "extract":
