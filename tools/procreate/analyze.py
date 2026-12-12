@@ -297,7 +297,7 @@ def _walk_archive(parsed: dict, stats: dict, preset: int) -> None:
     if not isinstance(objects, list) or not objects:
         return
     top = parsed.get("$top") if isinstance(parsed.get("$top"), dict) else {}
-    steps = [0]
+    steps = 0
 
     def record(path: str, name: str, value: object) -> None:
         if not path:
@@ -319,46 +319,38 @@ def _walk_archive(parsed: dict, stats: dict, preset: int) -> None:
             bucket["sample"] = _sample(value)
 
     def visit(value: object, path: str, depth: int) -> None:
-        if depth > 8 or steps[0] > 50_000 or value is None:
+        nonlocal steps
+        if depth > 8 or steps > 50_000 or value is None:
             return
-        steps[0] += 1
+        steps += 1
         if isinstance(value, plistlib.UID):
-            target = objects[value.data] if 0 <= value.data < len(objects) else None
-            record(path, _plist_type(target, objects), target)
-            visit_body(target, path, depth + 1)
-            return
+            value = objects[value.data] if 0 <= value.data < len(objects) else None
+            if value is None:
+                return
         record(path, _plist_type(value, objects), value)
         visit_body(value, path, depth + 1)
 
     def visit_body(value: object, path: str, depth: int) -> None:
         if isinstance(value, dict):
             for key, item in value.items():
-                if key.startswith("$"):
-                    continue
-                visit(item, path + "." + key if path else key, depth)
+                if not key.startswith("$"):
+                    visit(item, path + "." + key if path else key, depth)
         elif isinstance(value, list):
             for item in value:
                 visit(item, path + "[]", depth)
 
-    roots = list(top.values())
-    if roots:
-        for root in roots:
-            visit(root, "", 0)
-    else:
-        visit(objects[0], "", 0)
+    roots = list(top.values()) or [objects[0]]
+    for root in roots:
+        visit(root, "", 0)
 
 
 def read_brush_schema(archive: zipfile.ZipFile, names: list[str]) -> list[tuple]:
     """Build the key-path table from every preset's archived brush object graph."""
     stats: dict = {}
     for preset, name in enumerate(names):
-        blob = archive.read(name)
         try:
-            nested = zipfile.ZipFile(io.BytesIO(blob))
-            data = nested.read("Brush.archive")
-        except (zipfile.BadZipFile, KeyError):
-            continue
-        try:
+            blob = archive.read(name)
+            data = zipfile.ZipFile(io.BytesIO(blob)).read("Brush.archive")
             parsed = plistlib.loads(data)
         except Exception:
             continue
