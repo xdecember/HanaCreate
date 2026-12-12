@@ -31,9 +31,16 @@ class HanaStrokePoint(
         pressure = pressure.coerceIn(0.0, 1.0),
         tiltX = (-sin(tiltRadians) * sin(orientationRadians)).coerceIn(-1.0, 1.0),
         tiltY = (sin(tiltRadians) * cos(orientationRadians)).coerceIn(-1.0, 1.0),
-        azimuthDegrees = 0.0,
+        // Android orientation is clockwise from the screen's positive Y axis; the native
+        // sample stores azimuth clockwise from positive X.
+        azimuthDegrees = nativeAzimuthDegrees(),
         timestampNs = (timestampMillis * 1_000_000.0).roundToLong().coerceAtLeast(0L).toULong(),
     )
+
+    private fun nativeAzimuthDegrees(): Double {
+        val degrees = Math.toDegrees(orientationRadians) + 90.0
+        return (degrees % 360.0 + 360.0) % 360.0
+    }
 }
 
 /**

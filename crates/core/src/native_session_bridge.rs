@@ -43,7 +43,7 @@ pub struct NativePenSample {
     pub tilt_y: f64,
     /// Pen azimuth in degrees clockwise from the positive x axis.
     pub azimuth_degrees: f64,
-    /// Monotonic nanoseconds in the Android input clock domain.
+    /// Monotonic nanoseconds in the platform input clock domain.
     pub timestamp_ns: u64,
 }
 

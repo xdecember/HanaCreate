@@ -21,6 +21,7 @@ class HanaStrokePointTest {
         assertEquals(0.75, sample.pressure, 1e-9)
         assertEquals(-0.5, sample.tiltX, 1e-9)
         assertEquals(0.0, sample.tiltY, 1e-9)
+        assertEquals(180.0, sample.azimuthDegrees, 1e-9)
         assertEquals(123_000_000uL, sample.timestampNs)
     }
 }
