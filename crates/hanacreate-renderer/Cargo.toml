@@ -12,6 +12,7 @@ hanacreate-document = { path = "../hanacreate-document" }
 naga = { version = "30", default-features = false, features = ["wgsl-in"] }
 wgpu.workspace = true
 bytemuck.workspace = true
+sha2 = "0.10.9"
 
 [dev-dependencies]
 pollster = { workspace = true }

@@ -9,6 +9,7 @@ use hanacreate_document::{
     LayerContent, LinearRgba16, Opacity, ProceduralStroke, StampShape, StandardPaintContent,
     StandardPaintOperationKind, StrokeSample, TileCoord,
 };
+use sha2::{Digest, Sha256};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::Hash;
@@ -407,7 +408,7 @@ where
         let limits = device.limits();
         if size == 0
             || size > limits.max_buffer_size
-            || (usage.contains(wgpu::BufferUsages::STORAGE) && size > u64::from(limits.max_storage_buffer_binding_size))
+            || (usage.contains(wgpu::BufferUsages::STORAGE) && size > limits.max_storage_buffer_binding_size)
         {
             return GpuBufferAdmission::RenderOnDemand { reason: BudgetError::RequestExceedsCapacity };
         }
@@ -1038,6 +1039,105 @@ pub fn resolve_standard_paint_strokes(
         }
     }
     Ok(strokes)
+}
+
+/// Fingerprints the immutable operations that can affect one tile. Procedural strokes outside
+/// the tile are omitted, so appending or editing a distant stroke does not invalidate this tile.
+/// Pixel-native operations conservatively depend on the complete ordered operation stream because
+/// their spatial influence is not yet represented in the document contract.
+pub fn standard_paint_tile_dependency(
+    layer: &Layer,
+    objects: &std::collections::BTreeMap<[u8; 32], std::sync::Arc<[u8]>>,
+    tile: LogicalTileSpec,
+) -> Result<[u8; 32], CpuRenderError> {
+    if tile.width == 0
+        || tile.height == 0
+        || !tile.origin_x.is_finite()
+        || !tile.origin_y.is_finite()
+        || !tile.pixels_per_logical_unit_x.is_finite()
+        || !tile.pixels_per_logical_unit_y.is_finite()
+        || tile.pixels_per_logical_unit_x <= 0.0
+        || tile.pixels_per_logical_unit_y <= 0.0
+    {
+        return Err(CpuRenderError::InvalidTile);
+    }
+    let LayerContent::StandardPaint(content) = &layer.content else {
+        return Err(CpuRenderError::WrongLayerContent);
+    };
+    let mut hash = Sha256::new();
+    hash.update(b"HanaCreateTileDependencyV1");
+    hash.update(tile.origin_x.to_bits().to_le_bytes());
+    hash.update(tile.origin_y.to_bits().to_le_bytes());
+    hash.update(tile.width.to_le_bytes());
+    hash.update(tile.height.to_le_bytes());
+    hash.update(tile.pixels_per_logical_unit_x.to_bits().to_le_bytes());
+    hash.update(tile.pixels_per_logical_unit_y.to_bits().to_le_bytes());
+
+    let min_x = tile.origin_x - 1.0 / tile.pixels_per_logical_unit_x;
+    let min_y = tile.origin_y - 1.0 / tile.pixels_per_logical_unit_y;
+    let max_x =
+        tile.origin_x + f64::from(tile.width) / tile.pixels_per_logical_unit_x + 1.0 / tile.pixels_per_logical_unit_x;
+    let max_y =
+        tile.origin_y + f64::from(tile.height) / tile.pixels_per_logical_unit_y + 1.0 / tile.pixels_per_logical_unit_y;
+
+    for operation in &content.operations {
+        match &operation.kind {
+            StandardPaintOperationKind::ProceduralStroke { payload } => {
+                let bytes = objects.get(payload.digest()).ok_or(CpuRenderError::MissingStrokePayload(*payload))?;
+                let stroke = ProceduralStroke::decode_payload(bytes)
+                    .map_err(|_| CpuRenderError::InvalidStrokePayload(*payload))?;
+                if stroke_intersects_bounds(&stroke, min_x, min_y, max_x, max_y) {
+                    hash.update([0u8]);
+                    hash.update([match payload.algorithm() {
+                        hanacreate_document::DigestAlgorithm::Blake2b256 => 0,
+                        hanacreate_document::DigestAlgorithm::Sha256 => 1,
+                    }]);
+                    hash.update(payload.digest());
+                }
+            }
+            StandardPaintOperationKind::PixelEffect(effect) => {
+                // Until effects carry spatial footprints, every such operation is a dependency.
+                hash.update([1u8]);
+                hash.update([effect.kind as u8]);
+                hash.update(effect.source_checkpoint.digest());
+                hash.update(effect.output_checkpoint.digest());
+                hash.update(effect.sampling_dpi.to_le_bytes());
+            }
+        }
+    }
+    Ok(hash.finalize().into())
+}
+
+fn stroke_intersects_bounds(stroke: &ProceduralStroke, min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> bool {
+    let radius = stroke.base_diameter.to_f64() * 0.5;
+    let (radius_x, radius_y) = match stroke.program.shape {
+        StampShape::Circle => (
+            radius * stroke.transform.a.to_f64().hypot(stroke.transform.c.to_f64()),
+            radius * stroke.transform.b.to_f64().hypot(stroke.transform.d.to_f64()),
+        ),
+        StampShape::Square => (
+            radius * (stroke.transform.a.to_f64().abs() + stroke.transform.c.to_f64().abs()),
+            radius * (stroke.transform.b.to_f64().abs() + stroke.transform.d.to_f64().abs()),
+        ),
+    };
+    let mut stroke_min_x = f64::INFINITY;
+    let mut stroke_min_y = f64::INFINITY;
+    let mut stroke_max_x = f64::NEG_INFINITY;
+    let mut stroke_max_y = f64::NEG_INFINITY;
+    for sample in &stroke.samples {
+        let (x, y) = transformed_position(*sample, stroke.transform);
+        stroke_min_x = stroke_min_x.min(x);
+        stroke_min_y = stroke_min_y.min(y);
+        stroke_max_x = stroke_max_x.max(x);
+        stroke_max_y = stroke_max_y.max(y);
+    }
+    if !stroke_min_x.is_finite() || !stroke_min_y.is_finite() {
+        return false;
+    }
+    stroke_max_x + radius_x >= min_x
+        && stroke_min_x - radius_x <= max_x
+        && stroke_max_y + radius_y >= min_y
+        && stroke_min_y - radius_y <= max_y
 }
 
 /// CPU reference renderer for an isolated Standard Paint layer. Layer opacity and blend mode are
@@ -1972,6 +2072,29 @@ mod procedural_tests {
                 timestamp_ns: 1,
             }],
         }
+    }
+
+    #[test]
+    fn tile_dependency_bounds_cover_rotated_square_stamps() {
+        let mut square = stroke();
+        square.program.shape = StampShape::Square;
+        square.transform = AffineTransform {
+            a: Fixed::from_raw(707_107),
+            b: Fixed::from_raw(707_107),
+            c: Fixed::from_raw(-707_107),
+            d: Fixed::from_raw(707_107),
+            tx: Fixed::from_integer(16).unwrap_or(Fixed::ZERO),
+            ty: Fixed::from_integer(16).unwrap_or(Fixed::ZERO),
+        };
+        square.samples[0].x = Fixed::ZERO;
+        square.samples[0].y = Fixed::ZERO;
+        let circle = ProceduralStroke {
+            program: BrushProgram { shape: StampShape::Circle, ..square.program.clone() },
+            ..square.clone()
+        };
+
+        assert!(!stroke_intersects_bounds(&circle, 21.0, 15.0, 22.0, 17.0));
+        assert!(stroke_intersects_bounds(&square, 21.0, 15.0, 22.0, 17.0));
     }
 
     #[test]

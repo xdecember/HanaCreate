@@ -1811,6 +1811,7 @@ dependencies = [
  "hanacreate-document",
  "naga",
  "pollster",
+ "sha2",
  "wgpu",
 ]
 

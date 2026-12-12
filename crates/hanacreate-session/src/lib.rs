@@ -10,6 +10,7 @@ pub use hanacreate_engine::{InputQueueError, PendingInput, StrokeId, StrokeInput
 use hanacreate_renderer::{
     BudgetError, CpuRenderError, DeviceMemory, LogicalTileSpec, MemoryBudgets, RenderAdmission,
     RendererResourceManager, TilePriority, render_document_scanlines, render_standard_paint_layer_tile,
+    standard_paint_tile_dependency,
 };
 use hanacreate_storage::{
     SqliteDocumentStore, SqliteRevision, SqliteRevisionSummary, SqliteSaveReport, StorageError, StreamObjectSource,
@@ -38,8 +39,8 @@ pub enum SessionError {
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct DecodedTileKey {
-    revision: u64,
     layer: hanacreate_document::LayerId,
+    dependency: [u8; 32],
     origin_x: u64,
     origin_y: u64,
     width: u32,
@@ -165,9 +166,18 @@ impl HanaCreateSession {
     ) -> Result<Arc<[u8]>, SessionError> {
         let snapshot = self.engine.render_snapshot();
         let layer = snapshot.document.layers.first().ok_or(SessionError::NoStandardPaintLayer)?;
+        let tile_spec = LogicalTileSpec {
+            origin_x,
+            origin_y,
+            width,
+            height,
+            pixels_per_logical_unit_x: pixels_per_logical_unit,
+            pixels_per_logical_unit_y: pixels_per_logical_unit,
+        };
+        let dependency = standard_paint_tile_dependency(layer, &snapshot.objects, tile_spec)?;
         let key = DecodedTileKey {
-            revision: snapshot.document.revision,
             layer: layer.id,
+            dependency,
             origin_x: origin_x.to_bits(),
             origin_y: origin_y.to_bits(),
             width,
@@ -176,10 +186,10 @@ impl HanaCreateSession {
         };
         {
             let mut residency = self.tile_residency.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if residency.manager.as_mut().is_some_and(|manager| manager.touch_cpu_decoded(&key, priority)) {
-                if let Some(tile) = residency.decoded_tiles.get(&key) {
-                    return Ok(Arc::clone(tile));
-                }
+            if residency.manager.as_mut().is_some_and(|manager| manager.touch_cpu_decoded(&key, priority))
+                && let Some(tile) = residency.decoded_tiles.get(&key)
+            {
+                return Ok(Arc::clone(tile));
             }
         }
 
@@ -459,7 +469,7 @@ mod tests {
         }
     }
 
-    fn stroke_payload() -> Vec<u8> {
+    fn stroke_payload_at(x: i64, y: i64) -> Vec<u8> {
         hanacreate_document::ProceduralStroke {
             payload_version: CURRENT_PROCEDURAL_STROKE_VERSION,
             brush_id: BrushId::from_bytes([9; 16]),
@@ -480,8 +490,8 @@ mod tests {
             deterministic_seed: 17,
             transform: AffineTransform::default(),
             samples: vec![hanacreate_document::StrokeSample {
-                x: Fixed::from_integer(16).expect("sample x"),
-                y: Fixed::from_integer(16).expect("sample y"),
+                x: Fixed::from_integer(x).expect("sample x"),
+                y: Fixed::from_integer(y).expect("sample y"),
                 pressure: u16::MAX,
                 tilt_x: 0,
                 tilt_y: 0,
@@ -494,7 +504,11 @@ mod tests {
     }
 
     fn append_stroke(session: &mut HanaCreateSession) {
-        let payload = session.insert_object(stroke_payload());
+        append_stroke_at(session, 16, 16);
+    }
+
+    fn append_stroke_at(session: &mut HanaCreateSession, x: i64, y: i64) {
+        let payload = session.insert_object(stroke_payload_at(x, y));
         let mut transaction = Transaction::new();
         transaction.push(Edit::AppendPaintOperation {
             id: LayerId::from_bytes([8; 16]),
@@ -556,6 +570,39 @@ mod tests {
             HanaCreateSession::render_snapshot_standard_paint_tile_rgba16(&published, 0.0, 0.0, 64, 64, 1.0)
                 .expect("render retained published revision");
         assert_eq!(rendered_again, published_pixels);
+    }
+
+    #[test]
+    fn tile_cache_keeps_unaffected_tiles_when_a_distant_stroke_is_added() {
+        let mut session = HanaCreateSession::new(document()).expect("new native session");
+        append_stroke(&mut session);
+        session
+            .update_memory(DeviceMemory {
+                total_system_bytes: 2 << 30,
+                available_system_bytes: 1 << 30,
+                gpu_memory_cap_bytes: Some(256 << 20),
+            })
+            .expect("initial memory sample");
+
+        let near_before = session
+            .render_standard_paint_tile_cached(0.0, 0.0, 32, 32, 1.0, TilePriority::Visible)
+            .expect("render near tile");
+        let far_before = session
+            .render_standard_paint_tile_cached(32.0, 32.0, 32, 32, 1.0, TilePriority::Visible)
+            .expect("render far tile before edit");
+
+        append_stroke_at(&mut session, 56, 56);
+
+        let near_after = session
+            .render_standard_paint_tile_cached(0.0, 0.0, 32, 32, 1.0, TilePriority::Visible)
+            .expect("reuse unaffected near tile");
+        let far_after = session
+            .render_standard_paint_tile_cached(32.0, 32.0, 32, 32, 1.0, TilePriority::Visible)
+            .expect("rerender affected far tile");
+
+        assert!(Arc::ptr_eq(&near_before, &near_after));
+        assert!(!Arc::ptr_eq(&far_before, &far_after));
+        assert_ne!(&*far_before, &*far_after);
     }
 
     #[test]
