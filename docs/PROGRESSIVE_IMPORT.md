@@ -3,12 +3,26 @@
 Import is a conversion workflow, not a one-shot decode that either succeeds completely or drops
 unsupported content.
 
+## Current implementation status
+
+PSD import has a bounded-memory regression test for 113 full-canvas layers. PDF import creates
+file-backed layers, and the Android PDF rasterizer renders each page through a 128-row bitmap strip
+and a streamed PNG encoder. The native PDF import test covers 1,001 pages. It does not exercise the
+Android `PdfRenderer` strip encoder on a device or emulator.
+
+The original-source object, per-layer retry state, and source-backed unsupported-layer nodes in
+this document are target behavior. They are not yet connected end to end to the Android and iOS
+import flows. Do not report an unsupported layer as preserved until the original bytes and its
+metadata are committed and can be reopened.
+
 ## Retained source record
 
-Each imported document retains a content-addressed reference to the original source bytes (subject
-to an explicit user setting to discard them). Each source layer records its stable source ID and
-order, hierarchy, name, visibility, opacity, blend mode, transform, clipping/mask relationships,
-text/effect metadata, color profile, and decoder/schema version.
+The target import record retains a content-addressed reference to the original source bytes
+(subject to an explicit user setting to discard them). Each source layer records its stable source ID
+and order, hierarchy, name, visibility, opacity, blend mode, transform, clipping and mask
+relationships, text and effect metadata, color profile, and decoder/schema version. Preserve unknown
+fields and binary chunks as opaque source data. Do not drop them because the current decoder does not
+understand them.
 
 ## Per-layer conversion state
 
@@ -37,9 +51,11 @@ retry conversion without asking the user to locate the original file again.
 7. Report fidelity losses by layer and operation; never imply that an unsupported layer was imported
    faithfully just because a thumbnail exists.
 
-Resource estimates guide scheduling and warnings; they are not arbitrary layer-count, file-size, or
-physical-RAM rejection thresholds. Conversion uses bounded queues and yields to interactive work.
-Cancellation leaves a recoverable import checkpoint and does not corrupt already committed objects.
+Estimate each layer from its compressed bytes, decoded tile footprint, effect radius, and
+conversion cost. Use the estimate to choose bounded concurrency and warn about expensive work. Do
+not use it as an arbitrary layer-count, file-size, or physical-RAM rejection threshold. Conversion
+uses bounded queues and yields to interactive work. Cancellation leaves a recoverable import
+checkpoint and does not corrupt already committed objects.
 
 ## Retry and migration
 

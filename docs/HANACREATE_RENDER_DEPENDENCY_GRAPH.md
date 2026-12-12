@@ -37,6 +37,24 @@ Rust ownership is explicit: a render snapshot keeps its `Arc`-backed objects ali
 while cache eviction only removes the cache's own strong reference. No collector or cache callback
 owns document lifetime.
 
+## Scheduling and high-DPI quality
+
+The scheduler first enforces hard classes: active edit, visible, prefetch, then background. Within a
+class, the next version should score work by its frame deadline, distance from the stylus, visible
+area, density gap, expected render cost, memory cost, and likely reuse. A cheap tile near the stylus
+can beat an expensive tile at the far edge of the viewport. A tile that misses its deadline must not
+block input or cause an edit to fail.
+
+Zoom changes the required pixel density. It does not lower the detail of the artwork. Before a
+zoom-in transform becomes visible, the renderer must prepare the target-density tiles for the new
+viewport. It must not fill the gap with a lower-density preview. If the target tiles are not ready,
+keep the last fully resolved view while the renderer prepares them. Continue collecting stylus input
+in the independent input queue. Give the stylus tile and its immediate neighbors the first render
+deadline. Lower-density tiles are allowed for thumbnails and offscreen navigation caches. They are
+not a substitute for focused canvas detail or an export source. A cache miss renders from the
+retained document data at the requested density. Zooming out can reuse higher-density tiles and
+filter them for display.
+
 ## Known limits / next steps
 
 1. Dependency lookup and a cache-miss render currently decode the operation payloads separately.
@@ -46,13 +64,12 @@ owns document lifetime.
    still scans and decodes the operation stream to find those candidates. The same spatial index
    should feed dependency lookup and rendering so off-tile payloads are not decoded per tile.
 3. The current native session renders the first Standard Paint layer in isolation. A production
-   compositor must add group/layer/mask/blend dependencies, color transforms, and child tile
-   dependencies before its output can replace the application canvas.
+   compositor must add group, layer, mask, blend, color-transform, and child-tile dependencies
+   before its output can replace the application canvas.
 4. Pixel-native operations need explicit footprints or a declared full-layer dependency. Until then,
    conservative invalidation is intentional.
-5. Density/LOD is a sampling choice, not permission to lower final detail. Visible tiles must refine
-   to the density required by the current zoom; the stylus focus gets scheduling priority without
-   reducing the final-resolution source or export quality.
+5. The scheduler has priority classes and density-aware work. It does not yet use a measured cost
+   model or frame-deadline feedback. Add those inputs without weakening the high-DPI display rule.
 
 ## Required regression
 

@@ -58,13 +58,16 @@ only one operation is pixel-native; report the affected region and operation.
 ## High-DPI and interactive rendering invariant
 
 Zoom is a view transform, not a request to discard source detail. Tile density follows the pixel
-footprint at the current zoom and display scale. The stylus neighborhood receives scheduling
-priority, but its final visible tile must reach the density required by that view. Lower-density tiles
-may be used only as transient placeholders while a higher-density tile is being produced; they must
-refine without changing the source resolution, delaying input, or becoming the export source.
+footprint at the target zoom and display scale. Before a zoom-in transform appears, the renderer
+prepares the target-density tiles for the new viewport. It does not show a lower-density preview
+under the stylus or across the visible canvas. If those tiles are not ready, the canvas keeps its last
+fully resolved view while the independent input queue continues to collect samples. The stylus tile
+and its immediate neighbors receive the first render deadlines.
 
-Pan and zoom may reprioritize work and reuse existing mip/tile levels. They must never silently lower
-the quality ceiling of a pixel-native layer or the requested export resolution.
+Pan and zoom may reprioritize work and reuse higher-density tiles. Zooming out can filter those tiles
+for display. Lower-density copies belong in offscreen navigation caches and thumbnails, not as
+replacements for visible high-DPI tiles. Cache pressure evicts derived copies and never changes the
+source resolution or the requested export resolution.
 
 ## Required tests
 
