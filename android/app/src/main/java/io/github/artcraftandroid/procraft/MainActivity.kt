@@ -96,6 +96,7 @@ class MainActivity : ComponentActivity() {
             override fun onDraw() {
                 if (contentHasDrawn) return
                 contentHasDrawn = true
+                model.recordFirstContentFrame()
                 // taken away after this draw: Android 16 refuses to remove it from inside one
                 contentRoot.post {
                     contentRoot.viewTreeObserver.removeOnDrawListener(this)

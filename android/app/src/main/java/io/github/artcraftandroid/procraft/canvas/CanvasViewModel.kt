@@ -198,6 +198,10 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** The native Standard Paint session held beside [session]; the legacy canvas still draws. */
     private var hanaSession: HanaSession? = null
 
+    private val startupWorkload = StartupWorkloadProfile.from(app)
+    private val processStartedAt = android.os.SystemClock.elapsedRealtime()
+    private val firstStrokeRecorded = java.util.concurrent.atomic.AtomicBoolean(false)
+
     /** The native session's own render of the open artwork, shown beside the canvas. */
     var hanaPreview by mutableStateOf<ImageBitmap?>(null)
         private set
@@ -919,6 +923,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         if (c.size >= 3 && rgb != colorRgb()) setRgb(rgb)
         val brush = s.currentBrush()
         if (brush.set != currentBrush?.set || brush.index != currentBrush?.index) {
+            startupWorkload.recordBrush(brush.set, brush.index)
             currentBrush = brush
             readSliders()
             keepChoices(s)
@@ -2094,7 +2099,15 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         refreshGallery()
     }
 
+    fun recordFirstContentFrame() {
+        val elapsed = (android.os.SystemClock.elapsedRealtime() - processStartedAt).coerceAtLeast(0L)
+        startupWorkload.recordColdStart(elapsed)
+        AppLog.i("Startup", "cold_start_first_frame_ms=$elapsed ewma_ms=${startupWorkload.snapshot().coldStartMillis}")
+    }
+
     fun prepareBackgroundResources() {
+        val profile = startupWorkload.snapshot()
+        AppLog.i("Startup", "preload profile brushes=${profile.brushes.size} toolFamilies=${profile.toolFamilies} tileDensities=${profile.tileDensityBuckets} coldStartEwmaMs=${profile.coldStartMillis} timeToFirstStrokeEwmaMs=${profile.timeToFirstStrokeMillis} previewStrokeEwmaMs=${profile.nativeStrokePreviewMillis}")
         StartupPreloader.schedule(
             viewModelScope,
             getApplication(),
@@ -4058,6 +4071,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun trimHanaMemory() {
+        StartupPreloader.cancelForMemoryPressure()
         hanaSession?.trimMemory()
     }
 
@@ -4085,8 +4099,19 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         val hana = hanaSession ?: return
         val s = session ?: return
         if (points.size < 2) return
+        if (firstStrokeRecorded.compareAndSet(false, true)) {
+            val elapsed = (android.os.SystemClock.elapsedRealtime() - processStartedAt).coerceAtLeast(0L)
+            startupWorkload.recordTimeToFirstStroke(elapsed)
+            AppLog.i("Startup", "time_to_first_stroke_ms=$elapsed ewma_ms=${startupWorkload.snapshot().timeToFirstStrokeMillis}")
+        }
+        val brush = currentBrush
+        if (brush != null) startupWorkload.recordBrush(brush.set, brush.index)
+        val canvasInfo = s.info()
+        startupWorkload.recordToolFamily(canvasInfo.tool.name.lowercase())
+        startupWorkload.recordTileDensity(canvasInfo.zoom)
         val stroke = points.toList()
         val rgb = colorRgb()
+        val strokeStartedAt = android.os.SystemClock.elapsedRealtime()
         viewModelScope.launch(Dispatchers.IO) {
             val drawn = stroke.mapNotNull { p ->
                 val at = s.canvasPoint(p.x, p.y)
@@ -4095,7 +4120,12 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             if (drawn.size < 2) return@launch AppLog.w("HanaCreate", "a stroke's window points found no canvas points")
             if (!hana.addStroke(drawn, rgb)) return@launch
             val render = hana.previewImage(PREVIEW_SIDE)
-            withContext(Dispatchers.Main) { if (hanaSession === hana) hanaPreview = render }
+            withContext(Dispatchers.Main) {
+                if (hanaSession === hana) hanaPreview = render
+                val elapsed = (android.os.SystemClock.elapsedRealtime() - strokeStartedAt).coerceAtLeast(0L)
+                startupWorkload.recordNativeStrokePreview(elapsed)
+                AppLog.i("Startup", "native_stroke_preview_ms=$elapsed ewma_ms=${startupWorkload.snapshot().nativeStrokePreviewMillis}")
+            }
         }
     }
 
@@ -4175,6 +4205,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         brushSets = s.brushLibrary()
         readLibraries()
         currentBrush = s.currentBrush()
+        currentBrush?.let { startupWorkload.recordBrush(it.set, it.index) }
         screen = Screen.CANVAS
         // with the canvas shown (before, the sound had no canvas to follow and stayed off until
         // the plugins next changed)
@@ -6818,6 +6849,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         val s = session ?: return
         val before = currentBrush
         if (s.selectBrush(b.set, b.index)) {
+            startupWorkload.recordBrush(b.set, b.index)
             if (before != null && (before.set != b.set || before.index != b.index)) lastBrush = before.set to before.index
             currentBrush = s.currentBrush()
             readSliders()

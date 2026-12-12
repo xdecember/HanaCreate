@@ -3,6 +3,7 @@ package io.github.artcraftandroid.procraft.canvas
 import android.app.ActivityManager
 import android.app.Application
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.currentCoroutineContext
@@ -10,10 +11,12 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicBoolean
 
 internal object StartupPreloader {
-    private val scheduled = AtomicBoolean(false)
+    private val stateLock = Any()
+    private var scheduled = false
+    private var generation = 0L
+    private var activeJob: kotlinx.coroutines.Job? = null
     private val dispatcher = Executors.newSingleThreadExecutor { task ->
         Thread({
             android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_LOWEST)
@@ -29,10 +32,14 @@ internal object StartupPreloader {
         application: Application,
         canContinue: () -> Boolean,
         prepareGpu: () -> Unit,
-        prepareBrushes: (ULong) -> Unit,
+        prepareBrushes: (ULong) -> Boolean,
     ) {
-        if (!scheduled.compareAndSet(false, true)) return
-        scope.launch {
+        val runGeneration = synchronized(stateLock) {
+            if (scheduled) return
+            scheduled = true
+            generation
+        }
+        val job = scope.launch(start = CoroutineStart.LAZY) {
             var completed = false
             try {
                 if (!canContinue()) return@launch
@@ -54,13 +61,31 @@ internal object StartupPreloader {
                             32uL * 1024uL * 1024uL,
                         )
                         if (brushBudget == 0uL || !canContinue()) return@preload
-                        prepareBrushes(brushBudget)
-                        completed = true
+                        completed = prepareBrushes(brushBudget)
                     }
                 }
             } finally {
-                if (!completed) scheduled.set(false)
+                synchronized(stateLock) {
+                    if (generation == runGeneration) {
+                        if (!completed) scheduled = false
+                        activeJob = null
+                    }
+                }
             }
+        }
+        synchronized(stateLock) {
+            if (generation == runGeneration && scheduled) activeJob = job else job.cancel()
+        }
+        job.start()
+    }
+
+    /** A pressure callback invalidates speculative work; the next foreground opportunity may retry. */
+    fun cancelForMemoryPressure() {
+        synchronized(stateLock) {
+            generation++
+            activeJob?.cancel()
+            activeJob = null
+            scheduled = false
         }
     }
 }
