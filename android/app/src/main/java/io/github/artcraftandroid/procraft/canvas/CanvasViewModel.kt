@@ -2113,7 +2113,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             getApplication(),
             canContinue = { inFront && screen == Screen.GALLERY && !opening && session == null && closingSaves.get() == 0 },
             prepareGpu = { io.github.artcraftandroid.procraft.core.warmGpu() },
-            prepareBrushes = { budget -> io.github.artcraftandroid.procraft.core.prepareBrushesBounded(brushesDir.path, budget) },
+            prepareBrushes = { budget -> io.github.artcraftandroid.procraft.core.prepareRecentBrushesBounded(brushesDir.path, budget, 12u) },
         )
     }
 

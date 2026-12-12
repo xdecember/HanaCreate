@@ -493,6 +493,119 @@ pub fn prepare_brushes_bounded(dir: String, max_library_bytes: u64) -> bool {
     prepare_brushes_with_limit(dir, Some(max_library_bytes))
 }
 
+/// Prepares only the brushes most likely to be used next, without constructing the whole brush library in
+/// memory (the JSON reader retains only one set at a time). Their saved (set, index) places are used as-is: preparation never reorders or edits it.
+/// The choices are the three tools, pinned/recent brushes, then each set's last choice and
+/// QuickMenu brushes. Picture decoding is delegated to `warm_pictures` on its own worker.
+#[uniffi::export]
+pub fn prepare_recent_brushes_bounded(dir: String, max_library_bytes: u64, max_brushes: u32) -> bool {
+    let dir = std::path::PathBuf::from(dir);
+    let library_path = crate::brush_libraries::file_in_use(&dir);
+    let Ok(meta) = std::fs::metadata(&library_path) else { return false };
+    if meta.len() > max_library_bytes {
+        return false;
+    }
+    let Ok(json) = std::fs::read_to_string(&library_path) else { return false };
+    let choices_path = if library_path.file_name().is_some_and(|name| name == LIBRARY_FILE) {
+        dir.join(CHOICES_FILE)
+    } else {
+        library_path.with_file_name(format!(
+            "{}.choices.json",
+            library_path.file_stem().and_then(|name| name.to_str()).unwrap_or_default()
+        ))
+    };
+    let choices_text = match std::fs::read_to_string(choices_path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(_) => return false,
+    };
+    let choices: SavedChoices = if choices_text.is_empty() {
+        SavedChoices { tools: [(0, 0); 3], ..SavedChoices::default() }
+    } else {
+        match serde_json::from_str(&choices_text) {
+            Ok(choices) => choices,
+            Err(_) => return false,
+        }
+    };
+    if max_brushes == 0 {
+        return false;
+    }
+    let limit = (max_brushes as usize).min(64);
+    let mut places = Vec::with_capacity(limit);
+    let mut add = |place: (usize, usize)| {
+        if places.len() < limit && !places.contains(&place) {
+            places.push(place);
+        }
+    };
+    for place in choices.tools {
+        add(place);
+    }
+    for place in choices.pinned.iter().chain(choices.recents.iter()).rev() {
+        add(*place);
+    }
+    for place in choices.sets.iter().rev() {
+        add(*place);
+    }
+    for (_, set, index) in choices.quick.iter().rev() {
+        add((*set, *index));
+    }
+    if places.is_empty() {
+        return false;
+    }
+
+    let mut deserializer = serde_json::Deserializer::from_str(&json);
+    let selected =
+        match serde::de::Deserializer::deserialize_seq(&mut deserializer, SelectedBrushesVisitor { places: &places }) {
+            Ok(selected) => selected,
+            Err(_) => return false,
+        };
+    if selected.is_empty() {
+        return false;
+    }
+
+    crate::stock_library::prepare();
+    crate::big_pictures::use_folder(&dir);
+    let selected_json = serde_json::to_string(&selected).unwrap_or_default();
+    let pictures = crate::brush_pictures::read(&dir.join(crate::brush_pictures::FOLDER), &selected_json);
+    let shipped = crate::stock_library::shipped();
+    let brushes: Vec<Brush> =
+        selected.into_iter().map(|brush| State::restored_from(&shipped, brush, &pictures)).collect();
+    crate::brushes::warm_pictures(brushes.iter());
+    log::info!("{} likely brushes prepared selectively", brushes.len());
+    true
+}
+
+struct SelectedBrushesVisitor<'a> {
+    places: &'a [(usize, usize)],
+}
+
+impl<'de> serde::de::Visitor<'de> for SelectedBrushesVisitor<'_> {
+    type Value = Vec<SavedBrush>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("the saved brush sets")
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut sequence: A) -> Result<Self::Value, A::Error> {
+        let mut selected = Vec::new();
+        let mut set_index = 0usize;
+        while let Some(set) = sequence.next_element::<serde_json::Value>()? {
+            for &(_, brush_index) in self.places.iter().filter(|(set, _)| *set == set_index) {
+                let Some(entry) =
+                    set.get("brushes").and_then(serde_json::Value::as_array).and_then(|b| b.get(brush_index))
+                else {
+                    continue;
+                };
+                if let Some(brush) = read_brush(entry.clone()) {
+                    selected.push(brush);
+                }
+            }
+            set_index = set_index.saturating_add(1);
+        }
+        Ok(selected)
+    }
+}
+
 fn within_preload_budget(bytes: u64, limit: u64) -> bool {
     bytes <= limit
 }
@@ -2778,5 +2891,24 @@ mod stock {
         assert!(t.load_brush_library(s.saved_brush_library()));
         let st = t.shared.lock();
         assert!(st.library[set].brushes[i].shape.source.is_none());
+    }
+}
+
+#[cfg(test)]
+mod selective_preload_tests {
+    use super::*;
+
+    #[test]
+    fn selected_preload_reads_only_requested_brushes_and_keeps_their_saved_indices() {
+        let json = r#"[
+            {"name":"First","brushes":[{"name":"A0"},{"name":"A1"},{"name":"A2"}]},
+            {"name":"Second","brushes":[{"name":"B0"},{"name":"B1"}]}
+        ]"#;
+        let places = [(1, 0), (0, 1)];
+        let mut deserializer = serde_json::Deserializer::from_str(json);
+        let selected =
+            serde::de::Deserializer::deserialize_seq(&mut deserializer, SelectedBrushesVisitor { places: &places })
+                .unwrap();
+        assert_eq!(selected.iter().map(|brush| brush.name.as_str()).collect::<Vec<_>>(), ["A1", "B0"]);
     }
 }
