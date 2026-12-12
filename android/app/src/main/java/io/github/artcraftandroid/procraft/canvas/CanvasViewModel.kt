@@ -80,6 +80,7 @@ import io.github.artcraftandroid.procraft.gallery.Palette
 import io.github.artcraftandroid.procraft.core.blendModes
 import io.github.artcraftandroid.procraft.core.brushBlendModes
 import io.github.artcraftandroid.procraft.core.grainBlendModes
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -90,6 +91,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.text.input.TextFieldValue
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -197,6 +199,9 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     /** The native Standard Paint session held beside [session]; the legacy canvas still draws. */
     private var hanaSession: HanaSession? = null
+
+    /** Stroke copies already submitted to the native session and not yet finished. */
+    private val nativeStrokeJobs = java.util.concurrent.ConcurrentHashMap.newKeySet<Job>()
 
     private val startupWorkload = StartupWorkloadProfile.from(app)
     private val processStartedAt = android.os.SystemClock.elapsedRealtime()
@@ -3747,6 +3752,9 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             try {
                 withContext(Dispatchers.IO) {
+                    // Finish native stroke copies before releasing the legacy session they use for
+                    // coordinate conversion, then commit their final revision before closing it.
+                    nativeStrokeJobs.toList().joinAll()
                     // (saved: its autosave ended already; left without saving: it ends now)
                     s.stopAutosave()
                     // its memory free at once, not when the object is collected
@@ -4112,10 +4120,10 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         val stroke = points.toList()
         val rgb = colorRgb()
         val strokeStartedAt = android.os.SystemClock.elapsedRealtime()
-        viewModelScope.launch(Dispatchers.IO) {
+        val job = viewModelScope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
             val drawn = stroke.mapNotNull { p ->
                 val at = s.canvasPoint(p.x, p.y)
-                if (at.isEmpty()) null else HanaStrokePoint(at[0].toDouble(), at[1].toDouble(), p.pressure.toDouble())
+                if (at.isEmpty()) null else HanaStrokePoint(at[0].toDouble(), at[1].toDouble(), p.pressure.toDouble(), p.tilt.toDouble(), p.orientation.toDouble(), p.timeMs)
             }
             if (drawn.size < 2) return@launch AppLog.w("HanaCreate", "a stroke's window points found no canvas points")
             if (!hana.addStroke(drawn, rgb)) return@launch
@@ -4124,9 +4132,12 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 if (hanaSession === hana) hanaPreview = render
                 val elapsed = (android.os.SystemClock.elapsedRealtime() - strokeStartedAt).coerceAtLeast(0L)
                 startupWorkload.recordNativeStrokePreview(elapsed)
-                AppLog.i("Startup", "native_stroke_preview_ms=$elapsed ewma_ms=${startupWorkload.snapshot().nativeStrokePreviewMillis}")
+                AppLog.i("Startup", "native_stroke_preview_ms=" + elapsed + " ewma_ms=" + startupWorkload.snapshot().nativeStrokePreviewMillis)
             }
         }
+        nativeStrokeJobs += job
+        job.invokeOnCompletion { nativeStrokeJobs.remove(job) }
+        job.start()
     }
 
     private fun start(s: CanvasSession, dir: File, brushesLoaded: Boolean = false, hana: HanaSession? = null) {

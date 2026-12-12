@@ -11,18 +11,28 @@ import io.github.artcraftandroid.procraft.core.NativeStandardPaintSession
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlin.math.cos
 import kotlin.math.roundToInt
+import kotlin.math.roundToLong
+import kotlin.math.sin
 
 /** A point of a stroke the pen drew, in the canvas's own pixels. */
-class HanaStrokePoint(val x: Double, val y: Double, val pressure: Double) {
-    fun penSample(timestampNs: ULong) = NativePenSample(
+class HanaStrokePoint(
+    val x: Double,
+    val y: Double,
+    val pressure: Double,
+    val tiltRadians: Double,
+    val orientationRadians: Double,
+    val timestampMillis: Double,
+) {
+    fun penSample() = NativePenSample(
         x = x,
         y = y,
         pressure = pressure.coerceIn(0.0, 1.0),
-        tiltX = 0.0,
-        tiltY = 0.0,
+        tiltX = (-sin(tiltRadians) * sin(orientationRadians)).coerceIn(-1.0, 1.0),
+        tiltY = (sin(tiltRadians) * cos(orientationRadians)).coerceIn(-1.0, 1.0),
         azimuthDegrees = 0.0,
-        timestampNs = timestampNs,
+        timestampNs = (timestampMillis * 1_000_000.0).roundToLong().coerceAtLeast(0L).toULong(),
     )
 }
 
@@ -78,17 +88,47 @@ class HanaSession private constructor(
     private val diameter = (canvasWidth * 1.5 / PREVIEW_SIDE).coerceIn(1.5, 60.0)
     private var nextStroke = 1uL
 
-    /** Draws [points] into the session as one stroke in the colour [rgb]. False when it did not take it. */
+    /**
+     * The bridge may enqueue its retained retry suffix after a drain reports zero processed
+     * commands. Require two idle passes so that suffix is processed before a stroke is considered
+     * committed.
+     */
+    private fun drainPendingInput() {
+        var idlePasses = 0
+        while (idlePasses < 2) {
+            if (session.processPendingInput(64u) == 0u) idlePasses++ else idlePasses = 0
+        }
+    }
+
+    /** Draws [points] into the session as one stroke in the colour [rgb]. */
+    @Synchronized
     fun addStroke(points: List<HanaStrokePoint>, rgb: Int): Boolean = runCatching {
         if (points.size < 2) return false
         val id = nextStroke++
-        if (!session.beginStroke(id, brush(rgb), points.first().penSample(0uL))) return false
-        var at = 1uL
-        for (chunk in points.subList(1, points.size).chunked(APPEND_BATCH)) {
-            session.appendSamples(id, chunk.map { it.penSample(at++ * SAMPLE_PERIOD_NS) })
+        val first = points.first().penSample()
+        while (!session.beginStroke(id, brush(rgb), first)) {
+            session.processPendingInput(64u)
         }
-        session.endStroke(id)
-        session.processPendingInput(64u)
+
+        for (chunk in points.subList(1, points.size).chunked(APPEND_BATCH)) {
+            val samples = chunk.map(HanaStrokePoint::penSample)
+            var offset = 0
+            while (offset < samples.size) {
+                val remaining = samples.subList(offset, samples.size)
+                val accepted = session.appendSamples(id, remaining)
+                if (accepted == 0u) {
+                    session.processPendingInput(64u)
+                } else {
+                    check(accepted <= remaining.size.toUInt()) { "native bridge accepted more samples than supplied" }
+                    offset += accepted.toInt()
+                }
+            }
+        }
+
+        while (!session.endStroke(id)) {
+            session.processPendingInput(64u)
+        }
+        drainPendingInput()
         true
     }.getOrElse {
         AppLog.w("HanaCreate", "the native session did not take a stroke", it)
@@ -130,6 +170,7 @@ class HanaSession private constructor(
         return bitmap.asImageBitmap()
     }
 
+    @Synchronized
     override fun close() = session.close()
 
     companion object {
@@ -140,9 +181,6 @@ class HanaSession private constructor(
 
         /** Samples the session takes in one `appendSamples` call, well under its cap. */
         private const val APPEND_BATCH = 256
-
-        /** The pen's own rate, so the engine gets a smooth course whatever arrived with each event. */
-        private const val SAMPLE_PERIOD_NS = 4_000_000uL
 
         /** The artwork's kept native session, else one started for it. Null when it can't be made. */
         fun openOrCreate(dir: File, width: Int, height: Int, dpi: Int, title: String): HanaSession? = try {
