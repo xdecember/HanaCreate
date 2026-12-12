@@ -1,6 +1,6 @@
 //! UniFFI boundary for the HanaCreate Standard Paint session.
 //!
-//! Kotlin owns one session per open artwork. It stays side-by-side for now: the legacy
+//! The platform UI owns one session per open artwork. It stays side-by-side for now: the legacy
 //! CanvasSession still draws and saves, so canvas, plugin, export and gallery features keep the
 //! path they use.
 
@@ -75,7 +75,7 @@ struct InputIngress {
     pending: Option<PendingInput>,
 }
 
-/// Side-by-side, independently persisted Standard Paint session exposed to Kotlin through UniFFI.
+/// Side-by-side, independently persisted Standard Paint session exposed through UniFFI.
 ///
 /// Stylus submissions use a separate bounded input endpoint and never acquire the session mutex.
 /// process_pending_input, render and persistence are explicit worker-side operations.
