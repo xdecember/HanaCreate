@@ -1377,13 +1377,14 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         // artworks being opened, noted until they show: one the app ended while opening is asked
         // about when next picked, not opened at once into the same end
         io.github.artcraftandroid.procraft.core.setOpenMarksFile(File(app.filesDir, "opening.txt").path)
-        // layers may take half the device's memory, their textures a quarter: past that, those not
-        // worked on are kept compressed off the GPU until needed (set before Custom Canvas asks)
+        // All platforms feed the same pressure policy; this changes renderer budgets, never the
+        // document's layer count.
         val memory = android.app.ActivityManager.MemoryInfo()
         app.getSystemService(android.app.ActivityManager::class.java)?.getMemoryInfo(memory)
-        if (memory.totalMem > 0) {
-            io.github.artcraftandroid.procraft.core.setLayerBudget((memory.totalMem / 2).toULong())
-            io.github.artcraftandroid.procraft.core.setResidentBudget((memory.totalMem / 4).toULong())
+        if (memory.totalMem > 0 && memory.availMem > 0) {
+            io.github.artcraftandroid.procraft.core.updateDeviceMemorySample(
+                memory.totalMem.toULong(), memory.availMem.toULong(), null,
+            )
         }
     }
 
@@ -2266,16 +2267,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         return if (ownWayPortrait) turned else (turned + 3) % 4
     }
 
-    /** Says the canvas holds no more layers, and how many it holds. */
-    private fun noRoom(): String {
-        val (w, h) = canvasSize()
-        return "This canvas holds at most ${layersFor(w, h)} layers."
-    }
-
-    /** The layers a canvas [width] × [height] holds on this device (the core's cap). */
-    fun layersFor(width: Int, height: Int): Int =
-        io.github.artcraftandroid.procraft.core.layersFor(width.coerceAtLeast(1).toUInt(), height.coerceAtLeast(1).toUInt())
-            .coerceAtMost(Int.MAX_VALUE.toUInt()).toInt()
+    /** Reports that the requested layer operation could not be completed. */
+    private fun noRoom(): String = "The layer could not be added."
 
     /** A new artwork of `width` × `height` pixels (the screen's size), in Display P3, opened on the canvas; of a plugin's [kind] (`<id>.<key>`), its plugin keeping it. */
     fun newArtwork(width: Int, height: Int, kind: String? = null) {
@@ -3093,7 +3086,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     /**
      * A PDF from [uri] made into a new artwork named after its file: each page a layer ("Page 1"
-     * at the bottom), drawn on white at [PDF_DPI] (the long side kept within [PDF_MOST_SIDE]) and
+     * at the bottom), drawn on white at [PDF_DPI] (the long side kept within [PDF_CANVAS_EDGE]) and
      * fitted to the first page's size, with Page Assist on; a message says why if it can't be.
      */
     private suspend fun importPdf(uri: android.net.Uri, name: String?) {
@@ -3106,15 +3099,12 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 app.contentResolver.openFileDescriptor(uri, "r")?.use { fd ->
                     android.graphics.pdf.PdfRenderer(fd).use { pdf ->
-                        if (pdf.pageCount == 0) return@use io.github.artcraftandroid.procraft.core.PagesOutcome.Unreadable
+                        if (pdf.pageCount == 0) return@use io.github.artcraftandroid.procraft.core.PagesOutcome.UNREADABLE
                         // the canvas: the first page's size at the resolution, within the most side
                         val (w, h) = pdf.openPage(0).use { p ->
-                            val scale = minOf(PDF_DPI / 72f, PDF_MOST_SIDE / maxOf(p.width, p.height).toFloat())
+                            val scale = minOf(PDF_DPI / 72f, PDF_CANVAS_EDGE / maxOf(p.width, p.height).toFloat())
                             (p.width * scale).roundToInt().coerceAtLeast(1) to (p.height * scale).roundToInt().coerceAtLeast(1)
                         }
-                        // more pages than a canvas this size holds as layers: none drawn, as none will be taken
-                        val most = io.github.artcraftandroid.procraft.core.layersFor(w.toUInt(), h.toUInt())
-                        if (pdf.pageCount.toUInt() > most) return@use io.github.artcraftandroid.procraft.core.PagesOutcome.TooManyPages(most)
                         val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
                         for (i in 0 until pdf.pageCount) {
                             pdf.openPage(i).use { p ->
@@ -3135,20 +3125,18 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                             name?.substringBeforeLast('.')?.trim().orEmpty(),
                         )
                     }
-                } ?: io.github.artcraftandroid.procraft.core.PagesOutcome.Unreadable
+                } ?: io.github.artcraftandroid.procraft.core.PagesOutcome.UNREADABLE
             } catch (e: Exception) {
                 AppLog.e("HanaCreate", "importing a PDF", e)
                 failure = e
-                io.github.artcraftandroid.procraft.core.PagesOutcome.Unreadable
+                io.github.artcraftandroid.procraft.core.PagesOutcome.UNREADABLE
             } finally {
                 pages.deleteRecursively()
-            }.also { if (it != io.github.artcraftandroid.procraft.core.PagesOutcome.Imported) dir.deleteRecursively() }
+            }.also { if (it != io.github.artcraftandroid.procraft.core.PagesOutcome.IMPORTED) dir.deleteRecursively() }
         }
         when (outcome) {
-            io.github.artcraftandroid.procraft.core.PagesOutcome.Imported -> refreshGallery()
-            is io.github.artcraftandroid.procraft.core.PagesOutcome.TooManyPages ->
-                message = "This PDF has more pages than a canvas its size can hold as layers (${outcome.most})."
-            io.github.artcraftandroid.procraft.core.PagesOutcome.Unreadable ->
+            io.github.artcraftandroid.procraft.core.PagesOutcome.IMPORTED -> refreshGallery()
+            io.github.artcraftandroid.procraft.core.PagesOutcome.UNREADABLE ->
                 message = if (noRoom(fullBefore, failure)) NO_ROOM_TO_IMPORT else "This PDF can't be opened."
         }
     }
@@ -3187,8 +3175,6 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 )
                 if (warnings.isNotEmpty()) message = "Imported with limitations: ${warnings.joinToString("; ")}."
             }
-            is io.github.artcraftandroid.procraft.core.ClipOutcome.TooManyLayers ->
-                message = "This file has more layers than a canvas its size can hold (${outcome.most})."
             io.github.artcraftandroid.procraft.core.ClipOutcome.TooLarge -> message = "This file's canvas is larger than this device can hold."
             io.github.artcraftandroid.procraft.core.ClipOutcome.Unsupported -> message = "This kind of CLIP document can't be opened yet."
             io.github.artcraftandroid.procraft.core.ClipOutcome.Unreadable ->
@@ -3210,18 +3196,16 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             } catch (e: Exception) {
                 AppLog.e("HanaCreate", "importing a PSD", e)
                 failure = e
-                io.github.artcraftandroid.procraft.core.PsdOutcome.Unreadable
+                io.github.artcraftandroid.procraft.core.PsdOutcome.UNREADABLE
             } finally {
                 temp.delete()
-            }.also { if (it != io.github.artcraftandroid.procraft.core.PsdOutcome.Imported) dir.deleteRecursively() }
+            }.also { if (it != io.github.artcraftandroid.procraft.core.PsdOutcome.IMPORTED) dir.deleteRecursively() }
         }
         when (outcome) {
-            io.github.artcraftandroid.procraft.core.PsdOutcome.Imported -> refreshGallery()
-            is io.github.artcraftandroid.procraft.core.PsdOutcome.TooManyLayers ->
-                message = "This file has more layers than a canvas its size can hold (${outcome.most})."
-            io.github.artcraftandroid.procraft.core.PsdOutcome.TooLarge -> message = "This file's canvas is larger than this device can hold."
-            io.github.artcraftandroid.procraft.core.PsdOutcome.Unsupported -> message = "This kind of PSD can't be opened."
-            io.github.artcraftandroid.procraft.core.PsdOutcome.Unreadable ->
+            io.github.artcraftandroid.procraft.core.PsdOutcome.IMPORTED -> refreshGallery()
+            io.github.artcraftandroid.procraft.core.PsdOutcome.TOO_LARGE -> message = "This file's canvas is larger than this device can hold."
+            io.github.artcraftandroid.procraft.core.PsdOutcome.UNSUPPORTED -> message = "This kind of PSD can't be opened."
+            io.github.artcraftandroid.procraft.core.PsdOutcome.UNREADABLE ->
                 message = if (noRoom(fullBefore, failure)) NO_ROOM_TO_IMPORT else "This file can't be opened."
         }
     }
@@ -4065,9 +4049,26 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         if (!s.openBrushes(brushesDir.path)) brushPrefs.getString(BRUSH_CHANGES, null)?.let { s.applyBrushChanges(it) }
     }
 
+    fun updateMemoryPolicy(totalSystemBytes: ULong, availableSystemBytes: ULong) {
+        if (totalSystemBytes == 0uL || availableSystemBytes == 0uL) return
+        io.github.artcraftandroid.procraft.core.updateDeviceMemorySample(totalSystemBytes, availableSystemBytes, null)
+        hanaSession?.updateMemory(totalSystemBytes, availableSystemBytes)
+    }
+
+    fun trimHanaMemory() {
+        hanaSession?.trimMemory()
+    }
+
     private fun openHanaSession(s: CanvasSession, dir: File): HanaSession? {
         val info = s.info()
-        return HanaSession.openOrCreate(dir, info.width.toInt(), info.height.toInt(), info.dpi.toInt(), s.name())
+        val application = getApplication<Application>()
+        return HanaSession.openOrCreate(dir, info.width.toInt(), info.height.toInt(), info.dpi.toInt(), s.name())?.also { hana ->
+            val memory = android.app.ActivityManager.MemoryInfo()
+            application.getSystemService(android.app.ActivityManager::class.java)?.getMemoryInfo(memory)
+            if (memory.totalMem > 0 && memory.availMem > 0) {
+                hana.updateMemory(memory.totalMem.toULong(), memory.availMem.toULong())
+            }
+        }
             ?.also {
                 AppLog.i("HanaCreate", "native session open at ${it.file.path}, revision ${it.revision}")
             }
@@ -10457,9 +10458,9 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         /** The most frames a video brings in. */
         private const val MAX_VIDEO_FRAMES = 999
 
-        /** A PDF's pages come in at this resolution, their long side at most [PDF_MOST_SIDE] pixels. */
+        /** Explicit default PDF render target, dots per inch. */
         private const val PDF_DPI = 300f
-        private const val PDF_MOST_SIDE = 4096
+        private const val PDF_CANVAS_EDGE = MAX_CANVAS_EDGE
 
         /** How long the band offers Continue filling after a drop. */
         private const val DROP_BAND_MS = 2_500L

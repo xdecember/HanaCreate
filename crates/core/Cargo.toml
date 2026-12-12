@@ -26,6 +26,7 @@ hanacreate-bridge = { path = "../hanacreate-bridge" }
 hanacreate-document = { path = "../hanacreate-document" }
 hanacreate-storage = { path = "../hanacreate-storage" }
 hanacreate-session = { path = "../hanacreate-session" }
+hanacreate-renderer = { path = "../hanacreate-renderer" }
 log = { workspace = true }
 thiserror = { workspace = true }
 # waits for the GPU to say whether the window's surface took its configuration

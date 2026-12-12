@@ -4,18 +4,43 @@
 
 use std::path::Path;
 
-/// The resolution a PDF's pages are drawn at.
-pub const DPI: f32 = 300.0;
-/// The most a canvas side made from a PDF may be (pixels).
-const MOST_SIDE: f32 = 4096.0;
+/// Resolution and canvas boundary used to rasterize PDF pages into paint layers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PdfRenderTarget {
+    dpi: f32,
+    max_canvas_edge: u32,
+}
+
+impl PdfRenderTarget {
+    /// Creates a render target. The edge is capped by the document's actual canvas safety limit.
+    pub fn new(dpi: f32, max_canvas_edge: u32) -> Option<Self> {
+        if !dpi.is_finite() || dpi <= 0.0 || max_canvas_edge == 0 {
+            return None;
+        }
+        Some(Self { dpi, max_canvas_edge: max_canvas_edge.min(procraft_engine::document::MAX_CANVAS_EDGE) })
+    }
+
+    pub const fn dpi(self) -> f32 {
+        self.dpi
+    }
+    pub const fn max_canvas_edge(self) -> u32 {
+        self.max_canvas_edge
+    }
+}
+
+impl Default for PdfRenderTarget {
+    fn default() -> Self {
+        Self { dpi: 300.0, max_canvas_edge: procraft_engine::document::MAX_CANVAS_EDGE }
+    }
+}
 
 /// What is said where PDFs are drawn by poppler's tools and they aren't installed.
 pub const NO_POPPLER: &str = "Opening a PDF needs pdftoppm: install poppler-utils from your system's packages.";
 
-/// The canvas a PDF whose first page is `first` points (wide, tall) comes in at: [`DPI`], its
-/// longer side within [`MOST_SIDE`].
-fn canvas_size((first_w, first_h): (f32, f32)) -> (u32, u32) {
-    let scale = (DPI / 72.0).min(MOST_SIDE / first_w.max(first_h).max(1.0));
+/// The canvas a PDF whose first page is `first` points (wide, tall) comes in at the requested
+/// render target, with its longer side inside the supported canvas edge.
+fn canvas_size((first_w, first_h): (f32, f32), target: PdfRenderTarget) -> (u32, u32) {
+    let scale = (target.dpi() / 72.0).min(target.max_canvas_edge() as f32 / first_w.max(first_h).max(1.0));
     (((first_w * scale).round() as u32).max(1), ((first_h * scale).round() as u32).max(1))
 }
 
@@ -70,10 +95,14 @@ fn page_sizes(listing: &str) -> Vec<(f32, f32)> {
 }
 
 /// Draws the PDF at `path` into the folder `pages` as `page-N.png` (N from 1), each on white,
-/// fitted into the middle of the first page's size at [`DPI`] (its longer side within 4096):
-/// the number of pages and that size. None are drawn if a canvas that size holds fewer layers.
+/// fitted into the middle of the first page's size at `target`: the number of pages and that
+/// size. Pages are streamed to individual PNG files.
 #[cfg(windows)]
-pub fn draw_pages(path: &Path, pages: &Path) -> Result<(u32, u32, u32), Box<dyn std::error::Error>> {
+pub fn draw_pages(
+    path: &Path,
+    pages: &Path,
+    target: PdfRenderTarget,
+) -> Result<(u32, u32, u32), Box<dyn std::error::Error>> {
     use windows::Data::Pdf::{PdfDocument, PdfPage, PdfPageRenderOptions};
     use windows::Storage::StorageFile;
     use windows::Storage::Streams::{DataReader, InMemoryRandomAccessStream};
@@ -90,11 +119,7 @@ pub fn draw_pages(path: &Path, pages: &Path) -> Result<(u32, u32, u32), Box<dyn 
         let size = page.Size()?;
         Ok((size.Width * 0.75, size.Height * 0.75))
     };
-    let (w, h) = canvas_size(points(&pdf.GetPage(0)?)?);
-    // more pages than a canvas this size holds as layers: none drawn, as none will be taken
-    if count > procraft_core::layers_for(w, h) {
-        return Ok((count, w, h));
-    }
+    let (w, h) = canvas_size(points(&pdf.GetPage(0)?)?, target);
     for i in 0..count {
         let page = pdf.GetPage(i)?;
         let (dw, dh) = fitted(points(&page)?, w, h);
@@ -119,8 +144,12 @@ pub fn draw_pages(path: &Path, pages: &Path) -> Result<(u32, u32, u32), Box<dyn 
 
 /// As Windows' does, by a Mac's own PDF renderer (Core Graphics).
 #[cfg(target_os = "macos")]
-pub fn draw_pages(path: &Path, pages: &Path) -> Result<(u32, u32, u32), Box<dyn std::error::Error>> {
-    system::draw_pages(path, pages)
+pub fn draw_pages(
+    path: &Path,
+    pages: &Path,
+    target: PdfRenderTarget,
+) -> Result<(u32, u32, u32), Box<dyn std::error::Error>> {
+    system::draw_pages(path, pages, target)
 }
 
 /// Core Graphics' calls, unsafe as the system's are where they take pointers.
@@ -137,7 +166,11 @@ mod system {
         CGPDFBox, CGPDFDocument, CGPDFPage, kCGColorSpaceSRGB,
     };
 
-    pub fn draw_pages(path: &Path, pages: &Path) -> Result<(u32, u32, u32), Box<dyn Error>> {
+    pub fn draw_pages(
+        path: &Path,
+        pages: &Path,
+        target: super::PdfRenderTarget,
+    ) -> Result<(u32, u32, u32), Box<dyn Error>> {
         let url = CFURL::from_file_path(path).ok_or("not a file's path")?;
         let pdf = CGPDFDocument::with_url(Some(&url)).ok_or("not a PDF")?;
         // one locked only against printing or copying opens with no password
@@ -149,11 +182,7 @@ mod system {
         }
         let count = u32::try_from(CGPDFDocument::number_of_pages(Some(&pdf)))?;
         let page = |n: u32| CGPDFDocument::page(Some(&pdf), n as usize).ok_or("a page is missing");
-        let (w, h) = super::canvas_size(points(&*page(1)?));
-        // more pages than a canvas this size holds as layers: none drawn, as none will be taken
-        if count > procraft_core::layers_for(w, h) {
-            return Ok((count, w, h));
-        }
+        let (w, h) = super::canvas_size(points(&*page(1)?), target);
         for n in 1..=count {
             let page = page(n)?;
             let size = super::fitted(points(&page), w, h);
@@ -211,7 +240,11 @@ mod system {
 /// As Windows' does, by poppler's tools: `pdfinfo` for the pages and their sizes, `pdftoppm` to
 /// draw each.
 #[cfg(not(any(windows, target_os = "macos")))]
-pub fn draw_pages(path: &Path, pages: &Path) -> Result<(u32, u32, u32), Box<dyn std::error::Error>> {
+pub fn draw_pages(
+    path: &Path,
+    pages: &Path,
+    target: PdfRenderTarget,
+) -> Result<(u32, u32, u32), Box<dyn std::error::Error>> {
     use std::process::Command;
     let run = |command: &mut Command| -> Result<std::process::Output, Box<dyn std::error::Error>> {
         let out = command.output().map_err(|e| -> Box<dyn std::error::Error> {
@@ -230,11 +263,7 @@ pub fn draw_pages(path: &Path, pages: &Path) -> Result<(u32, u32, u32), Box<dyn 
     let listing = run(Command::new("pdfinfo").args(["-f", "1", "-l", &count.to_string()]).arg(path))?;
     let sizes = page_sizes(&String::from_utf8_lossy(&listing.stdout));
     let &first = sizes.first().ok_or("no pages")?;
-    let (w, h) = canvas_size(first);
-    // more pages than a canvas this size holds as layers: none drawn, as none will be taken
-    if count > procraft_core::layers_for(w, h) {
-        return Ok((count, w, h));
-    }
+    let (w, h) = canvas_size(first, target);
     for (i, &size) in sizes.iter().enumerate() {
         let (n, (dw, dh)) = ((i + 1).to_string(), fitted(size, w, h));
         let drawn = pages.join(format!("drawn-{n}"));
@@ -263,10 +292,16 @@ mod sizing_tests {
     }
 
     #[test]
-    fn a_pdf_comes_in_at_300_dpi_within_4096_and_its_pages_fitted() {
-        // letter at 300 dpi; a poster capped at 4096 on its longer side
-        assert_eq!(super::canvas_size((612.0, 792.0)), (2550, 3300));
-        assert_eq!(super::canvas_size((2000.0, 1000.0)), (4096, 2048));
+    fn a_pdf_comes_in_at_300_dpi_within_the_canvas_edge_limit_and_its_pages_fitted() {
+        // letter at 300 dpi; a poster is capped only by the supported canvas edge
+        let target = super::PdfRenderTarget::default();
+        assert_eq!(super::canvas_size((612.0, 792.0), target), (2550, 3300));
+        assert_eq!(super::canvas_size((5000.0, 2500.0), target), (16384, 8192));
+        let draft = super::PdfRenderTarget::new(150.0, 8192).expect("draft target");
+        assert_eq!(super::canvas_size((612.0, 792.0), draft), (1275, 1650));
+        assert_eq!(super::canvas_size((5000.0, 2500.0), draft), (8192, 4096));
+        assert!(super::PdfRenderTarget::new(f32::NAN, 8192).is_none());
+        assert!(super::PdfRenderTarget::new(300.0, 0).is_none());
         // a landscape page into a portrait canvas: as wide as it, centred down it
         assert_eq!(super::fitted((792.0, 612.0), 2550, 3300), (2550, 1970));
     }
@@ -286,7 +321,7 @@ mod tests {
         std::fs::create_dir_all(&pages).unwrap();
         let file = dir.join("two.pdf");
         std::fs::write(&file, bytes).unwrap();
-        let (count, w, h) = super::draw_pages(&file, &pages).unwrap();
+        let (count, w, h) = super::draw_pages(&file, &pages, super::PdfRenderTarget::default()).unwrap();
         // 2 inches at 300 dpi
         assert_eq!((count, w, h), (2, 600, 600));
         let middle =

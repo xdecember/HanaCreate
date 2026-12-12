@@ -2053,16 +2053,13 @@ final class CanvasModel {
         refresh()
     }
 
-    /// Says how many layers this canvas holds, there being no room for another.
-    /// Says the canvas holds no more layers, and how many it holds.
+    /// Reports that the requested layer operation could not be completed.
     func noRoomSaid() -> String {
-        let info = session.info()
-        return "This canvas holds at most \(layersFor(width: max(info.width, 1), height: max(info.height, 1))) layers."
+        "The layer could not be added."
     }
 
     func noRoomForLayers() {
-        let info = session.info()
-        showNotice("This canvas holds at most \(layersFor(width: max(info.width, 1), height: max(info.height, 1))) layers.", warning: true)
+        showNotice("The layer could not be added.", warning: true)
     }
 
     func selectLayer(_ id: UInt64) {

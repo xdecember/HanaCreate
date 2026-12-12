@@ -26,6 +26,8 @@ use crate::zip::{Ready, ZipReader, ZipWriter};
 pub const EXTENSION: &str = "procreate";
 /// The edge of a tile written.
 const TILE: u32 = 256;
+/// Bounds recursive group traversal without imposing a total layer-count limit.
+const MAX_GROUP_DEPTH: usize = 128;
 
 /// The names the video settings are kept by: quality Low, Good, Studio and Lossless; resolution
 /// 1080p, 2K and 4K.
@@ -143,7 +145,7 @@ pub fn read(bytes: &[u8]) -> Result<Imported, ReadError> {
     }
     // the archive lists the top first; ours goes bottom first
     for item in items.iter().rev() {
-        add_item(&canvas, item, None, &mut layers, &mut pixels, &mut holds, &mut next, &mut uuids)?;
+        add_item(&canvas, item, None, 0, &mut layers, &mut pixels, &mut holds, &mut next, &mut uuids)?;
     }
     let pointed = |key: &str| {
         let uuid = root.object(key).and_then(|l| l.string("UUID"))?;
@@ -611,13 +613,14 @@ fn add_item(
     canvas: &Canvas<'_>,
     item: &Object<'_>,
     parent: Option<LayerId>,
+    depth: usize,
     layers: &mut Vec<Layer>,
     pixels: &mut Vec<(LayerId, Vec<u8>)>,
     holds: &mut Vec<(LayerId, u32)>,
     next: &mut u64,
     uuids: &mut Vec<(String, LayerId)>,
 ) -> Result<(), ReadError> {
-    if layers.len() > 4096 {
+    if depth > MAX_GROUP_DEPTH {
         return Err(ReadError::TooLarge);
     }
     let mut id = || {
@@ -632,7 +635,7 @@ fn add_item(
             holds.extend(held.map(|n| (gid, n)));
             // the group sits above what it holds
             for child in item.array("children").iter().rev() {
-                add_item(canvas, child, Some(gid), layers, pixels, holds, next, uuids)?;
+                add_item(canvas, child, Some(gid), depth + 1, layers, pixels, holds, next, uuids)?;
             }
             layers.push(Layer {
                 id: gid,
@@ -1527,6 +1530,33 @@ mod tests {
             reference_picture: picture,
             turns: 0,
         })
+    }
+
+    #[test]
+    fn native_import_preserves_more_than_4096_layers() {
+        let mut document = Document::new(64, 48);
+        for _ in 0..4096 {
+            document.add_layer();
+        }
+        let pixels = HashMap::new();
+        let bytes = write(&Export {
+            document: &document,
+            pixels: &pixels,
+            composite: &[255; 64 * 48 * 4],
+            thumbnail_png: &[],
+            name: "Many layers",
+            author: "",
+            strokes: 0,
+            tracked_seconds: 0.0,
+            seed: 11,
+            time_lapse: None,
+            reference: None,
+            reference_picture: None,
+            turns: 0,
+        });
+
+        let imported = read(&bytes).expect("native package with more than 4096 layers");
+        assert_eq!(imported.document.pixel_layer_ids().count(), 4097);
     }
 
     #[test]

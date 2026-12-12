@@ -224,7 +224,9 @@ pub(crate) struct SaveSnapshot {
     layers: Vec<(LayerId, u64, Vec<u8>)>,
     /// Layers on their way back from the GPU, to be checked against the folder once here.
     reading: Vec<(LayerId, procraft_gpu::Readback)>,
-    /// Layers still the PNG files they were opened from (not shown yet), written as they are.
+    /// Layers still the PNG files they were opened from (not shown yet), copied as bounded streams.
+    file_copies: Vec<(LayerId, PathBuf)>,
+    /// Already-read PNG bytes from opened layers.
     files: Vec<(LayerId, Vec<u8>)>,
     /// The picture for the gallery, made small on the GPU (only it comes back, not the canvas).
     composite: Option<procraft_gpu::PendingThumbnail>,
@@ -474,6 +476,7 @@ impl crate::State {
         let mut unshown = None;
         let mut changed_ids = Vec::new();
         let (mut stores, mut stores_kept, mut store_files) = (Vec::new(), Vec::new(), Vec::new());
+        let mut file_copies = Vec::new();
         // shown but its canvas still being made (on another thread): made now, so the save has its
         // picture for the gallery
         if self.gpu.is_some() && self.canvas.is_none() {
@@ -575,10 +578,7 @@ impl crate::State {
                     Opened::File(from) => {
                         let to = layer_path(dir, *id);
                         if *from != to {
-                            let bytes = fs::read(from).map_err(|e| file_error("reading a layer", e))?;
-                            if fs::read(&to).ok().as_ref() != Some(&bytes) {
-                                files.push((*id, bytes));
-                            }
+                            file_copies.push((*id, from.clone()));
                         }
                     }
                     Opened::Png(bytes) => {
@@ -636,6 +636,7 @@ impl crate::State {
             file,
             layers,
             reading,
+            file_copies,
             files,
             composite,
             unshown,
@@ -942,6 +943,7 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
         file,
         mut layers,
         reading,
+        file_copies,
         files,
         composite,
         unshown,
@@ -1015,6 +1017,16 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
             let to = layer_path(dir, *id);
             stage(
                 write_beside(&to, |p| crate::storage::write(p, bytes).map_err(|e| file_error("writing a layer", e))),
+                to,
+                &mut staged,
+            )?;
+        }
+        // File-backed imports (PDF pages, for example) are copied one at a time. Keeping only
+        // paths here avoids materializing every compressed page PNG in memory during the save.
+        for (id, from) in &file_copies {
+            let to = layer_path(dir, *id);
+            stage(
+                write_beside(&to, |p| fs::copy(from, p).map(|_| ()).map_err(|e| file_error("copying a layer file", e))),
                 to,
                 &mut staged,
             )?;
@@ -2530,10 +2542,6 @@ fn straight_piece(rgba: &[u8]) -> Vec<u8> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum PagesOutcome {
     Imported,
-    /// More pages than a canvas their size holds as layers (`most`).
-    TooManyPages {
-        most: u32,
-    },
     /// A page couldn't be read.
     Unreadable,
 }
@@ -2554,21 +2562,23 @@ pub fn import_pages(
     use procraft_engine::document::Layer;
     let most = procraft_engine::document::canvas_edge_most();
     let (w, h) = (width.clamp(1, most), height.clamp(1, most));
-    let most = Document::new(w, h).layer_cap();
-    if count as usize > most {
-        return PagesOutcome::TooManyPages { most: u32::try_from(most).unwrap_or(u32::MAX) };
-    }
     let mut layers = Vec::new();
-    let mut pixels = Vec::new();
+    let mut pending_pages = Vec::new();
+    let mut first = None;
     for n in 1..=count.max(1) {
         let id = LayerId(u64::from(n));
-        match read_png(&Path::new(&pages).join(format!("page-{n}.png")), w, h) {
-            Ok(rgba) => pixels.push((id, rgba)),
+        let page_path = Path::new(&pages).join(format!("page-{n}.png"));
+        // Validate and decode one page at a time; only the first page is retained long enough to
+        // make the gallery thumbnail. All page files remain file-backed for the subsequent save.
+        match read_png(&page_path, w, h) {
+            Ok(rgba) if n == 1 => first = Some(thumbnail(&rgba, w, h, THUMBNAIL_SIDE)),
+            Ok(_) => {}
             Err(e) => {
-                log::error!("a page: {e}");
+                log::error!("PDF page {n}: {e}");
                 return PagesOutcome::Unreadable;
             }
         }
+        pending_pages.push((id, Opened::File(page_path)));
         layers.push(Layer {
             id,
             name: format!("Page {n}"),
@@ -2597,11 +2607,11 @@ pub fn import_pages(
     doc.animation = Some(procraft_engine::animation::Animation { pages: true, ..Default::default() });
     let name =
         if name.trim().is_empty() { "Untitled Artwork".to_owned() } else { name.trim().chars().take(256).collect() };
-    // the first page is the gallery's thumbnail until the artwork is opened
-    let first = pixels.first().map(|(_, p)| thumbnail(p, w, h, THUMBNAIL_SIDE));
-    // the folder isn't an artwork until it is whole (taken away if the app stops meanwhile)
+    // The page PNGs stay file-backed. CanvasSession decodes them as it reads and saves each layer,
+    // rather than retaining every page's RGBA buffer at once. The first page alone makes the thumb.
     let importing = crate::gallery::Importing::begin(Path::new(&dir));
-    let session = CanvasSession::with_document(doc, name, pixels);
+    let session = CanvasSession::with_document(doc, name, Vec::new());
+    session.shared.lock().pending_pixels = pending_pages;
     if let Err(e) = session.save(dir.clone()) {
         log::error!("saving imported pages: {e}");
         return PagesOutcome::Unreadable;
@@ -2627,9 +2637,6 @@ pub enum ClipOutcome {
         preserved_vector_layers: u32,
         source_clip_preserved: bool,
     },
-    TooManyLayers {
-        most: u32,
-    },
     TooLarge,
     Unsupported,
     Unreadable,
@@ -2649,21 +2656,16 @@ pub fn import_clip(path: String, dir: String, name: String) -> ClipOutcome {
     if !artwork.approximated_blends().is_empty() {
         log::warn!("importing a CLIP document approximated {} blend modes", artwork.approximated_blends().len());
     }
-    let document = artwork.document().clone();
-    let pixel_layers = document.pixel_layer_ids().count();
-    if pixel_layers > document.layer_cap() {
-        return ClipOutcome::TooManyLayers { most: u32::try_from(document.layer_cap()).unwrap_or(u32::MAX) };
-    }
     let importing = crate::gallery::Importing::begin(Path::new(&dir));
     match write_clip_artwork(&mut artwork, Path::new(&dir), name) {
         Ok(()) => {
             let (imported_time_lapse_frames, time_lapse_failures) = write_clip_time_lapse(&artwork, Path::new(&dir));
-            let source_size = fs::metadata(&path).map_or(u64::MAX, |metadata| metadata.len());
-            let source_clip_preserved = source_size <= 512 * 1024 * 1024
-                && write_atomically(&Path::new(&dir).join("source.clip"), |target| {
-                    fs::copy(&path, target).map(|_| ()).map_err(|error| file_error("preserving the CLIP source", error))
-                })
-                .is_ok();
+            // Preserve the original file with a bounded file copy; this does not require the whole
+            // source archive in memory and keeps skipped oversized raster payloads recoverable.
+            let source_clip_preserved = write_atomically(&Path::new(&dir).join("source.clip"), |target| {
+                fs::copy(&path, target).map(|_| ()).map_err(|error| file_error("preserving the CLIP source", error))
+            })
+            .is_ok();
             importing.done();
             ClipOutcome::Imported {
                 approximated_blends: u32::try_from(artwork.approximated_blends().len()).unwrap_or(u32::MAX),
@@ -2757,11 +2759,7 @@ fn write_clip_artwork(
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum PsdOutcome {
     Imported,
-    /// More layers than a canvas its size holds (`most`): none of it comes in.
-    TooManyLayers {
-        most: u32,
-    },
-    /// A canvas larger than this device holds (its sides, or a layer's memory).
+    /// A canvas larger than this device supports (its edge dimensions).
     TooLarge,
     /// A kind of PSD not read here (bitmap, indexed, Lab, 32 bits a channel).
     Unsupported,
@@ -2840,9 +2838,6 @@ pub fn import_psd(path: String, dir: String, name: String) -> PsdOutcome {
     };
     let art = match psd::open(&file) {
         Ok(a) => a,
-        Err(PsdError::TooManyLayers(most)) => {
-            return PsdOutcome::TooManyLayers { most: u32::try_from(most).unwrap_or(u32::MAX) };
-        }
         Err(PsdError::TooLarge) => return PsdOutcome::TooLarge,
         Err(PsdError::Unsupported(_)) => return PsdOutcome::Unsupported,
         Err(e) => {

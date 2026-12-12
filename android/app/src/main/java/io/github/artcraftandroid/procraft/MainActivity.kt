@@ -178,8 +178,14 @@ class MainActivity : ComponentActivity() {
     @Suppress("DEPRECATION")
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
+        val memory = android.app.ActivityManager.MemoryInfo()
+        getSystemService(android.app.ActivityManager::class.java)?.getMemoryInfo(memory)
+        if (memory.totalMem > 0 && memory.availMem > 0) {
+            vm.updateMemoryPolicy(memory.totalMem.toULong(), memory.availMem.toULong())
+        }
         if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
             vm.session?.trimMemory()
+            vm.trimHanaMemory()
             // the library's sample strokes too: the rows showing draw theirs again from the core's copy
             vm.letGoOfPreviews()
         }

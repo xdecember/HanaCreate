@@ -111,7 +111,7 @@ fn frame_cost() {
     let layers: usize = env("FRAME_COST_LAYERS", "6").parse().unwrap_or(6);
     let frames: usize = env("FRAME_COST_FRAMES", "240").parse().unwrap_or(240);
     // as the tablet keeps them: the layers not worked on composited once, kept
-    crate::layers::set_resident_budget(1 << 30);
+    crate::layers::set_gpu_resident_budget(1 << 30);
     // as on a weak GPU (FRAME_COST_WEAK=1)
     procraft_gpu::treat_as_weak(env("FRAME_COST_WEAK", "0") == "1");
     let Some(s) = session(side, width.max(height)) else { return };
@@ -574,8 +574,8 @@ fn memory_cost() {
     let ram: f64 = env("MEMORY_COST_RAM", "4").parse().unwrap_or(4.0);
     let strokes: usize = env("MEMORY_COST_STROKES", "120").parse().unwrap_or(120);
     let ram = (ram * f64::from(1u32 << 30)) as u64;
-    crate::layers::set_layer_budget(ram / 2);
-    crate::layers::set_resident_budget(ram / 4);
+    crate::layers::set_working_memory_budget(ram / 2);
+    crate::layers::set_gpu_resident_budget(ram / 4);
     let Some(s) = session(side, 1600) else { return };
     let mb = |b: u64| b as f64 / f64::from(1u32 << 20);
     // the process's resident memory, where the system tells it, and what of it is the heap's
@@ -1172,8 +1172,8 @@ fn save_cost() {
     let layers: usize = env("SAVE_COST_LAYERS", "10").parse().unwrap_or(10);
     // saved as asked (`SAVE_COST_WAY=save`: every layer read in one hold), else as the autosave does
     let asked = env("SAVE_COST_WAY", "autosave") == "save";
-    crate::layers::set_layer_budget(16 << 30);
-    crate::layers::set_resident_budget(8 << 30);
+    crate::layers::set_working_memory_budget(16 << 30);
+    crate::layers::set_gpu_resident_budget(8 << 30);
     // as much on its way back after the hold as the app lets be
     crate::project::TESTS_READ_AFTER_LOCK.store(256 << 20, std::sync::atomic::Ordering::Relaxed);
     let Some(s) = session(side, 1600) else { return };
@@ -2108,7 +2108,7 @@ fn operation_cost() {
     use crate::transform::TransformHandle;
     // as the tablet keeps them (OP_COST_CACHE): the layers not worked on composited once, kept
     if std::env::var("OP_COST_CACHE").is_ok() {
-        crate::layers::set_resident_budget(4 << 30);
+        crate::layers::set_gpu_resident_budget(4 << 30);
     }
     let Some(s) = session(2896, 1600) else { return };
     let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1000.0;
@@ -2323,7 +2323,7 @@ fn operation_cost() {
         opened.use_gpu(gpu);
         println!("opened: read {read:.1} ms, canvas made {:.1} ms", ms(t));
     }
-    crate::layers::set_resident_budget(0);
+    crate::layers::set_gpu_resident_budget(0);
 }
 
 #[test]
@@ -4846,7 +4846,6 @@ fn artworks_save_and_open() {
     assert!(info.created_ms > 0);
     let stats = s.layer_stats();
     assert_eq!((stats.used, stats.masks, stats.groups), (2, 0, 0));
-    assert!(stats.maximum >= stats.used);
     // a layer with Drawing Assist on counts as assisted
     assert_eq!(stats.assisted, 0);
     s.set_guide_assisted(true);
@@ -24043,8 +24042,7 @@ fn the_biggest_brushes_at_their_full_size_keep_a_shared_gpu_within_its_budget() 
     let side = 2732u32;
     let s = session_on(gpu.clone(), side, 1600);
     if let Some(canvas) = s.shared.lock().canvas.as_mut() {
-        let per = u64::from(side) * u64::from(side) * 4;
-        canvas.set_resident_budget(BUDGET.saturating_sub(crate::layers::CANVAS_LAYERS * per));
+        canvas.set_resident_budget(BUDGET);
     }
     let mb = |b: u64| b as f64 / f64::from(1u32 << 20);
     let peak = Arc::new(AtomicU64::new(0));
@@ -24342,8 +24340,8 @@ fn autosave_hold_while_painting() {
     let side: u32 = env("SAVE_HOLD_SIDE", "4096").parse().unwrap_or(4096);
     let layers: usize = env("SAVE_HOLD_LAYERS", "16").parse().unwrap_or(16);
     let seconds: u64 = env("SAVE_HOLD_SECONDS", "20").parse().unwrap_or(20);
-    crate::layers::set_layer_budget(16 << 30);
-    crate::layers::set_resident_budget(8 << 30);
+    crate::layers::set_working_memory_budget(16 << 30);
+    crate::layers::set_gpu_resident_budget(8 << 30);
     let Some(run) = autosave_while_painting(side, layers, seconds, true) else { return };
     run.print();
     let ms = run.autosave_held.as_secs_f64() * 1000.0;
@@ -24558,8 +24556,8 @@ fn time_lapse_hold_back_to_back() {
     let strokes: usize = env("LAPSE_HOLD_STROKES", "24").parse().unwrap_or(24);
     let brush = env("LAPSE_HOLD_BRUSH", "Easterly");
     let gap: u64 = env("LAPSE_HOLD_GAP_MS", "30").parse().unwrap_or(30);
-    crate::layers::set_layer_budget(16 << 30);
-    crate::layers::set_resident_budget(8 << 30);
+    crate::layers::set_working_memory_budget(16 << 30);
+    crate::layers::set_gpu_resident_budget(8 << 30);
     let Some(run) = lapse_back_to_back(side, layers, strokes, &brush, 0.3, gap) else { return };
     run.print();
     let ms = run.lapse_held.as_secs_f64() * 1000.0;

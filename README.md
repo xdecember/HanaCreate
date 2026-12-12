@@ -163,7 +163,7 @@ Some GPU tests require a compatible graphics device. Device-specific Android and
 |---|---|
 | `crates/hanacreate-document` | HanaCreate-owned document graph, canvas extents, layer content and blend-mode IDs. |
 | `crates/hanacreate-engine` | HanaCreate-owned editing transactions and undo/redo. |
-| `crates/hanacreate-renderer` | CPU reference rasterizer, GPU stamp/composite kernels, nonzero memory budgets and tile-residency admission. The GPU kernels are not yet attached to an app canvas surface. |
+| `crates/hanacreate-renderer` | CPU reference rasterizer, GPU stamp/composite kernels, independent tile budgets, decoded-tile cache integration and managed wgpu buffer allocations. The production document compositor is still on the legacy canvas path; the desktop native-tile preview exercises the managed GPU path. |
 | `crates/hanacreate-storage` | HNCREAT1 package save/open, atomic publication, history pruning and the SQLite revision store. |
 | `crates/hanacreate-session` | Headless native session composing the document engine, renderer and storage. |
 | `crates/hanacreate-bridge` | Adapter between the legacy flat layer stack and the native document tile tree. |

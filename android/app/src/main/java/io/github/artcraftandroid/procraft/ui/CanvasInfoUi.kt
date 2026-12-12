@@ -248,15 +248,12 @@ fun CanvasInfo(vm: CanvasViewModel) {
                 }
                 2 -> {
                     val l = session.layerStats()
-                    Rows(listOf("Maximum layers" to "${l.maximum}"))
-                    Spacer(Modifier.height(21.dp))
-                    // a model's layers are held by its texture sets, each up to the maximum
                     val sets = session.textureSetStats()
                     Rows(
                         if (sets.isEmpty()) {
-                            listOf("Layers used" to "${l.used}", "Layers available" to "${(l.maximum.toInt() - l.used.toInt()).coerceAtLeast(0)}")
+                            listOf("Layers used" to "${l.used}")
                         } else {
-                            sets.map { it.name to "${it.used} of ${it.maximum}" }
+                            sets.map { it.name to "${it.used}" }
                         },
                     )
                     Spacer(Modifier.height(21.dp))

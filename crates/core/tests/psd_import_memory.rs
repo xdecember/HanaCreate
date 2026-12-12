@@ -1,15 +1,14 @@
 //! A PSD of many layers, as painting apps write them (every layer the canvas's size), comes in
 //! holding a few layers at a time whatever their number: 113 layers at 6103 x 1500, as a report's
-//! file, on a tablet that works two of them side by side; and where the canvas holds fewer, it is
-//! turned away at once, before any layer is read. (A test of its own, as it counts every
-//! allocation the program makes.)
+//! file, on a tablet that works two of them side by side. A test of its own, as it counts every
+//! allocation the program makes.
 
 // (the helpers too are the test's)
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
 use std::path::PathBuf;
 
-use procraft_core::{CanvasSession, PsdOutcome, import_psd, set_layer_budget};
+use procraft_core::{CanvasSession, PsdOutcome, import_psd, set_working_memory_budget};
 use procraft_engine::document::BlendMode;
 use procraft_engine::formats::{PsdKind, PsdLayer, PsdPixels, write_psd};
 
@@ -80,7 +79,7 @@ fn peak<T>(step: impl FnOnce() -> T) -> (T, u64) {
 }
 
 #[test]
-fn a_psd_of_113_layers_comes_in_a_few_layers_at_a_time_and_one_too_big_is_turned_away_at_once() {
+fn a_psd_of_113_layers_is_preserved_and_read_in_a_bounded_working_set() {
     let root = std::env::temp_dir().join(format!("procraft-psd-memory-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
@@ -90,22 +89,11 @@ fn a_psd_of_113_layers_comes_in_a_few_layers_at_a_time_and_one_too_big_is_turned
     // a tablet: two layers worked on side by side (what its memory for such work holds of these)
     procraft_engine::par::hold_threads_to(2);
 
-    // the report's device: about 2.8 GB, so layers take 1.4 GB, which holds 34 at this size
-    set_layer_budget(1_400_000_000);
-    let dir = root.join("refused");
-    std::fs::create_dir_all(&dir).unwrap();
-    let path_s = path.to_string_lossy().into_owned();
-    let (outcome, held) = peak(|| import_psd(path_s.clone(), dir.to_string_lossy().into_owned(), "Big".to_owned()));
-    eprintln!("refused: {outcome:?}, holding at most {:.1} MB", held as f64 / MB);
-    assert_eq!(outcome, PsdOutcome::TooManyLayers { most: 34 });
-    // turned away from its records alone: no layer read
-    assert!(held < LAYER_BYTES, "{held} bytes held to turn it away");
-    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
-
-    // a device that holds them all
-    set_layer_budget(16 << 30);
+    // The same constrained working-set budget must not reject a document with 113 layers.
+    set_working_memory_budget(1_400_000_000);
     let dir = root.join("artwork");
     std::fs::create_dir_all(&dir).unwrap();
+    let path_s = path.to_string_lossy().into_owned();
     let started = std::time::Instant::now();
     let (outcome, held) = peak(|| import_psd(path_s.clone(), dir.to_string_lossy().into_owned(), "Big".to_owned()));
     eprintln!(

@@ -1,5 +1,5 @@
 //! PSDs brought in as artworks: written a layer at a time into files the artwork opens, the file
-//! only read; turned away whole past the layer cap, leaving nothing; never half made in the
+//! only read; every layer retained beyond the old capacity estimate; never half made in the
 //! gallery; and an artwork whose opening ended the app told when picked again, still in the
 //! gallery, and opened again without a crash.
 
@@ -95,9 +95,8 @@ fn a_psd_comes_in_a_layer_at_a_time_as_the_files_the_artwork_opens_and_is_only_r
 }
 
 #[test]
-fn a_psd_of_more_layers_than_any_canvas_holds_is_turned_away_whole_leaving_nothing() {
-    // 1001 layers: past the most a canvas of any size holds (1000) on any device; such a file is
-    // turned away whole (neither the layers up to the cap nor the rest merged come in)
+fn a_psd_with_more_than_one_thousand_layers_is_imported_without_truncation() {
+    // Layer count is document structure, not a GPU-memory capacity limit.
     let root = folder("psd-too-many");
     let (w, h) = (4, 4);
     let mut dot = vec![0u8; (w * h * 4) as usize];
@@ -110,11 +109,11 @@ fn a_psd_of_more_layers_than_any_canvas_holds_is_turned_away_whole_leaving_nothi
     let store = ArtworkStore::open(root.join("gallery").to_string_lossy().into_owned());
     let dir = store.new_folder(None);
     let outcome = import_psd(path.to_string_lossy().into_owned(), dir.clone(), "Many".to_owned());
-    assert_eq!(outcome, PsdOutcome::TooManyLayers { most: 1000 });
-    // nothing written: no artwork, no layer, nothing in the gallery
-    let written: Vec<_> = fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
-    assert!(written.is_empty(), "{written:?}");
-    assert!(listed(&store).is_empty());
+    assert_eq!(outcome, PsdOutcome::Imported);
+    let imported = CanvasSession::open(dir.clone()).unwrap();
+    assert_eq!(imported.layers().len(), 1001);
+    drop(imported);
+    assert_eq!(listed(&store), ["Many"]);
     assert_eq!(fs::read(&path).unwrap(), bytes);
     let _ = fs::remove_dir_all(&root);
 }

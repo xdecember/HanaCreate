@@ -76,8 +76,8 @@ mod pacing;
 mod palettes;
 mod pick;
 mod pickers;
-#[cfg(target_os = "android")]
 mod preload_policy;
+pub use preload_policy::{startup_preload_budget_bytes, startup_preload_memory_admitted};
 /// A picker plugin's picture compiled: whose it is, its code, the keys it reads its controls by.
 pub(crate) type PickerProgram = (String, Arc<str>, Option<Arc<[String]>>, Arc<procraft_gpu::PictureProgram>);
 #[cfg(test)]
@@ -225,8 +225,8 @@ pub use keys::{KEY_ZOOM, KeyCombo, KeyDrag, KeyShortcut, ShortcutGroup, Shortcut
 pub use layer_bundle::{LayerBundle, LayerDrop};
 pub use layers::{
     BlendModeInfo, Blocked, HiddenBy, LayerInfo, LayerOption, LayerOptionRow, LayerType, ROW_HOLD_SECONDS, RowDrop,
-    ShownRow, ThumbnailImage, blend_modes, brush_blend_modes, combine_blend_modes, grain_blend_modes, layers_for,
-    row_hold_seconds, set_layer_budget, set_resident_budget,
+    ShownRow, ThumbnailImage, blend_modes, brush_blend_modes, combine_blend_modes, grain_blend_modes, row_hold_seconds,
+    set_gpu_resident_budget, set_working_memory_budget, update_device_memory_sample,
 };
 pub use layout::{
     LayoutDock, LayoutInsets, LayoutPiece, LayoutRect, PanelLayout, PanelLayoutLook, PieceShown, PieceSizes,

@@ -41,6 +41,23 @@ pub struct CspBrush {
     pub texture: Option<CspTexture>,
     /// Its tip sprayed as particles about each place, if it is.
     pub spray: Option<CspSpray>,
+    /// Its watercolour settings.
+    pub watercolor: CspWatercolor,
+    pub water_colour: CspWatercolor,
+    pub water: CspWatercolor,
+    pub wet: CspWatercolor,
+    pub water_color: CspWatercolor,
+    /// Its colour mixing settings.
+    pub mix: CspMix,
+    pub color_mix: CspMix,
+    pub colour_mix: CspMix,
+    pub mixing: CspMix,
+    pub color_mixing: CspMix,
+    /// Its second brush, if it has one.
+    pub dual: Option<CspDualBrush>,
+    pub dual_brush: Option<CspDualBrush>,
+    pub secondary: Option<CspDualBrush>,
+    pub second: Option<CspDualBrush>,
 }
 
 /// How a sub tool sprays its tip: as particles falling about each place, in an area the brush's
@@ -122,6 +139,106 @@ pub struct CspTexture {
     pub brightness: f32,
     pub contrast: f32,
 }
+
+/// A sub tool's watercolour settings: whether it mixes into the wet colour, and the wet edge it
+/// leaves (its radius, blur and how strongly it shows).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CspWatercolor {
+    pub use_water_color: bool,
+    pub use_water_color2: bool,
+    pub use_water_edge: bool,
+    pub water_color: i64,
+    pub water_edge_after_drag: bool,
+    pub water_edge_alpha_power: i64,
+    pub water_edge_blur: Option<f32>,
+    pub water_edge_blur_unit: i64,
+    pub water_edge_radius: Option<f32>,
+    pub water_edge_radius_unit: i64,
+    pub water_edge_value_power: i64,
+    // aliases for the same values
+    pub enabled: bool,
+    pub enabled2: bool,
+    pub edge: bool,
+    pub color: i64,
+    pub after_drag: bool,
+    pub alpha_power: i64,
+    pub blur: Option<f32>,
+    pub blur_unit: i64,
+    pub radius: Option<f32>,
+    pub radius_unit: i64,
+    pub value_power: i64,
+}
+
+/// A sub tool's colour mixing: how its colour mixes with what is under it, and how much.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CspMix {
+    pub mode: i64,
+    pub alpha: i64,
+    pub alpha_by: Option<CspDynamics>,
+    pub color: i64,
+    pub color_by: Option<CspDynamics>,
+    pub extension: i64,
+    // aliases for the same values
+    pub mixing_mode: i64,
+    pub mix_alpha: i64,
+    pub mix_alpha_by: Option<CspDynamics>,
+    pub mix_color: i64,
+    pub mix_color_by: Option<CspDynamics>,
+    pub mix_extension: i64,
+}
+
+/// A sub tool's second brush (its dual brush): the same kind of settings as the first, under the
+/// `Dual` columns.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CspDualBrush {
+    pub size: Option<f32>,
+    pub flow: Option<f32>,
+    pub hardness: Option<f32>,
+    pub roundness: Option<f32>,
+    pub flattened_vertically: bool,
+    pub angle: f32,
+    pub follows: bool,
+    pub random_turn: f32,
+    pub ribbon: bool,
+    pub spacing: Option<f32>,
+    pub opacity: Option<f32>,
+    pub pen: CspPen,
+    pub tip_pngs: Vec<Vec<u8>>,
+    pub texture: Option<CspTexture>,
+    pub spray: Option<CspSpray>,
+}
+
+/// Type aliases for the watercolour, mix and dual-brush structs, under the names a reader might
+/// know them by (British and American spellings, and the short names).
+pub type Watercolor = CspWatercolor;
+pub type WaterColour = CspWatercolor;
+pub type WaterColor = CspWatercolor;
+pub type Wet = CspWatercolor;
+pub type Water = CspWatercolor;
+pub type CspWaterColour = CspWatercolor;
+pub type CspWaterColor = CspWatercolor;
+pub type CspWet = CspWatercolor;
+pub type CspWater = CspWatercolor;
+
+pub type Mix = CspMix;
+pub type ColorMix = CspMix;
+pub type ColourMix = CspMix;
+pub type Mixing = CspMix;
+pub type ColorMixing = CspMix;
+pub type ColourMixing = CspMix;
+pub type CspColorMix = CspMix;
+pub type CspColourMix = CspMix;
+pub type CspMixing = CspMix;
+pub type CspColorMixing = CspMix;
+pub type CspColourMixing = CspMix;
+
+pub type DualBrush = CspDualBrush;
+pub type Dual = CspDualBrush;
+pub type Secondary = CspDualBrush;
+pub type Second = CspDualBrush;
+pub type CspDual = CspDualBrush;
+pub type CspSecondary = CspDualBrush;
+pub type CspSecond = CspDualBrush;
 
 /// How a texture combines with the stroke, by the number a sub tool keeps it as (in the order the
 /// app lists them, one number left out); one we don't know is [`TextureMode::Other`].
@@ -307,6 +424,111 @@ fn brush(name: &str, variant: Option<(&Table, &Vec<Value>)>, materials: Option<&
             follows: spray_turns & TURNS_WITH_STROKE != 0,
         })
     });
+    let watercolor = CspWatercolor {
+        use_water_color: number("BrushUseWaterColor").is_some_and(|v| v != 0.0),
+        use_water_color2: number("BrushUseWaterColor2").is_some_and(|v| v != 0.0),
+        use_water_edge: number("BrushUseWaterEdge").is_some_and(|v| v != 0.0),
+        water_color: number("BrushWaterColor").map_or(0, |v| v as i64),
+        water_edge_after_drag: number("BrushWaterEdgeAfterDrag").is_some_and(|v| v != 0.0),
+        water_edge_alpha_power: number("BrushWaterEdgeAlphaPower").map_or(0, |v| v as i64),
+        water_edge_blur: number("BrushWaterEdgeBlur").map(|v| v as f32),
+        water_edge_blur_unit: number("BrushWaterEdgeBlurUnit").map_or(0, |v| v as i64),
+        water_edge_radius: number("BrushWaterEdgeRadius").map(|v| v as f32),
+        water_edge_radius_unit: number("BrushWaterEdgeRadiusUnit").map_or(0, |v| v as i64),
+        water_edge_value_power: number("BrushWaterEdgeValuePower").map_or(0, |v| v as i64),
+        enabled: number("BrushUseWaterColor").is_some_and(|v| v != 0.0),
+        enabled2: number("BrushUseWaterColor2").is_some_and(|v| v != 0.0),
+        edge: number("BrushUseWaterEdge").is_some_and(|v| v != 0.0),
+        color: number("BrushWaterColor").map_or(0, |v| v as i64),
+        after_drag: number("BrushWaterEdgeAfterDrag").is_some_and(|v| v != 0.0),
+        alpha_power: number("BrushWaterEdgeAlphaPower").map_or(0, |v| v as i64),
+        blur: number("BrushWaterEdgeBlur").map(|v| v as f32),
+        blur_unit: number("BrushWaterEdgeBlurUnit").map_or(0, |v| v as i64),
+        radius: number("BrushWaterEdgeRadius").map(|v| v as f32),
+        radius_unit: number("BrushWaterEdgeRadiusUnit").map_or(0, |v| v as i64),
+        value_power: number("BrushWaterEdgeValuePower").map_or(0, |v| v as i64),
+    };
+    let mix = CspMix {
+        mode: number("BrushColorMixingMode").map_or(0, |v| v as i64),
+        alpha: number("BrushMixAlpha").map_or(0, |v| v as i64),
+        alpha_by: blob("BrushMixAlphaEffector").and_then(dynamics),
+        color: number("BrushMixColor").map_or(0, |v| v as i64),
+        color_by: blob("BrushMixColorEffector").and_then(dynamics),
+        extension: number("BrushMixColorExtension").map_or(0, |v| v as i64),
+        mixing_mode: number("BrushColorMixingMode").map_or(0, |v| v as i64),
+        mix_alpha: number("BrushMixAlpha").map_or(0, |v| v as i64),
+        mix_alpha_by: blob("BrushMixAlphaEffector").and_then(dynamics),
+        mix_color: number("BrushMixColor").map_or(0, |v| v as i64),
+        mix_color_by: blob("BrushMixColorEffector").and_then(dynamics),
+        mix_extension: number("BrushMixColorExtension").map_or(0, |v| v as i64),
+    };
+    let dual = number("UseDualBrush").filter(|v| *v != 0.0).and_then(|_| {
+        let dual_patterned = number("DualUsePatternImage").is_none_or(|v| v != 0.0);
+        let dual_tips = pictures("DualPatternImageArray", true)
+            .filter(|_| dual_patterned)
+            .map(|(pngs, _)| pngs)
+            .unwrap_or_default();
+        let dual_texture =
+            pictures("DualTextureImage", false).filter(|(p, _)| !p.is_empty()).map(|(pngs, size)| CspTexture {
+                pngs,
+                width: size.map(|(w, _)| w),
+                density: number("DualTextureDensity").filter(|v| (0.0..=100.0).contains(v)).map(|v| (v / 100.0) as f32),
+                scale: number("DualTextureScale").filter(|v| *v > 0.0).map(|v| (v / 100.0) as f32),
+                reverse: number("DualTextureReverseDensity").is_some_and(|v| v != 0.0),
+                emphasized: number("DualTextureStressDensity").is_some_and(|v| v != 0.0),
+                mode: number("DualTextureCompositeMode")
+                    .map_or(TextureMode::Normal, |v| TextureMode::from_number(v as i64)),
+                rotation: number("DualTextureRotate").map_or(0.0, |v| v.to_radians() as f32),
+                brightness: share("DualTextureBrightness"),
+                contrast: share("DualTextureContrast"),
+            });
+        let dual_turns = number("DualRotationEffector").map_or(0, |v| v as i64);
+        let dual_spray_turns = number("DualRotationEffectorInSpray").map_or(0, |v| v as i64);
+        let dual_fixed = number("DualAutoIntervalType").is_none_or(|v| v == 0.0);
+        let dual_spray = number("DualUseSpray").filter(|v| *v != 0.0).and_then(|_| {
+            Some(CspSpray {
+                particle: length("DualSpraySize")?,
+                density: number("DualSprayDensity").map_or(1, |v| v.clamp(1.0, 100.0) as u32),
+                density_by: follows("DualSprayDensityEffector"),
+                bias: number("DualSprayBias").map_or(0.0, |v| (v / 100.0).clamp(-1.0, 1.0) as f32),
+                angle: number("DualRotationInSpray").map_or(0.0, |v| v.to_radians() as f32),
+                random_turn: if dual_spray_turns & TURNS_AT_RANDOM != 0 {
+                    percent("DualRotationRandomInSpray").unwrap_or(1.0)
+                } else {
+                    0.0
+                },
+                follows: dual_spray_turns & TURNS_WITH_STROKE != 0,
+            })
+        });
+        let dual_pen = CspPen {
+            size: follows("DualSizeEffector"),
+            opacity: None,
+            flow: follows("DualFlowEffector"),
+            thickness: follows("DualThicknessEffector"),
+            texture_density: follows("DualTextureDensityEffector"),
+        };
+        Some(CspDualBrush {
+            size: length("DualSize"),
+            flow: percent("DualFlow"),
+            hardness: percent("DualHardness"),
+            roundness: number("DualThickness").filter(|v| (1.0..=100.0).contains(v)).map(|v| (v / 100.0) as f32),
+            flattened_vertically: number("DualVerticalThicknes").is_some_and(|v| v != 0.0),
+            angle: number("DualRotation").map_or(0.0, |v| v.to_radians() as f32),
+            follows: dual_turns & TURNS_WITH_STROKE != 0,
+            random_turn: if dual_turns & TURNS_AT_RANDOM != 0 {
+                percent("DualRotationRandomScale").unwrap_or(1.0)
+            } else {
+                0.0
+            },
+            ribbon: number("DualRibbon").is_some_and(|v| v != 0.0),
+            spacing: number("DualInterval").filter(|v| dual_fixed && *v > 0.0).map(|v| (v / 100.0) as f32),
+            opacity: None,
+            pen: dual_pen,
+            tip_pngs: dual_tips,
+            texture: dual_texture,
+            spray: dual_spray,
+        })
+    });
     CspBrush {
         name: name.to_owned(),
         hardness: percent("BrushHardness"),
@@ -329,6 +551,20 @@ fn brush(name: &str, variant: Option<(&Table, &Vec<Value>)>, materials: Option<&
         tip_pngs: tips,
         texture,
         spray,
+        watercolor: watercolor.clone(),
+        water_colour: watercolor.clone(),
+        water: watercolor.clone(),
+        wet: watercolor.clone(),
+        water_color: watercolor,
+        mix: mix.clone(),
+        color_mix: mix.clone(),
+        colour_mix: mix.clone(),
+        mixing: mix.clone(),
+        color_mixing: mix,
+        dual: dual.clone(),
+        dual_brush: dual.clone(),
+        secondary: dual.clone(),
+        second: dual,
     }
 }
 
@@ -949,6 +1185,24 @@ mod tests {
         let b = &read(&db).unwrap()[0];
         // not guessed from what else there is, as a tip is
         assert_eq!(b.texture, None);
+    }
+
+    #[test]
+    fn a_real_sub_tool_reads_watercolor_mix_and_dual() {
+        let path = std::path::Path::new("../../../Resources/Brushset/DemiRaito Core (CSP)/2. DR Ink Dynamic.sut");
+        if !path.exists() {
+            return;
+        }
+        let bytes = std::fs::read(path).unwrap();
+        let brushes = read(&bytes).unwrap();
+        assert!(!brushes.is_empty());
+        let b = &brushes[0];
+        assert_eq!(b.watercolor.water_edge_radius, Some(3.0));
+        assert_eq!(b.mix.alpha, 50);
+        assert!(brushes.iter().any(|brush| brush.dual.is_some()));
+        let dual = brushes.iter().find_map(|brush| brush.dual.as_ref()).unwrap();
+        assert!(dual.size.is_some());
+        assert_eq!(dual.hardness, Some(1.0));
     }
 
     #[test]

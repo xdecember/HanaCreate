@@ -6,7 +6,6 @@ use procraft_engine::crop::{crop, resample};
 use procraft_engine::view::View;
 use procraft_gpu::{Canvas, Gpu};
 
-use crate::layers::CANVAS_LAYERS;
 use crate::{CanvasSession, State};
 
 /// How long the canvas takes to shrink into place as crop begins.
@@ -137,14 +136,14 @@ impl CanvasSession {
         old.render(gpu, &mut st.doc, None);
         #[cfg(test)]
         tests::fault_drawing(gpu);
-        // the old canvas stays for undo, so this is all more: refused while there is still room,
-        // not left to the system to find out. The layers that fit go across on the GPU; where
-        // that fails, or the memory free can't hold them twice, each layer is worked out on the
-        // CPU and kept compressed until needed
+        // The old canvas stays for undo, and its allocations are already reflected in the
+        // system's current available-memory sample. Estimate only the additional layer textures
+        // this new canvas will allocate; do not reserve a fixed count of hypothetical full-canvas
+        // scratch images. If the GPU path still fails, retry with compressed CPU-side layers.
         let budget = old.resident_budget();
         let per = u64::from(c.width) * u64::from(c.height) * 4;
         let resident = ids.len().min(procraft_gpu::most_resident(budget, c.width, c.height)) as u64;
-        let short = |layers: u64| crate::device::short_of_memory((layers + CANVAS_LAYERS) * per);
+        let short = |layers: u64| crate::device::short_of_memory(layers.saturating_mul(per));
         let ways: Vec<Across> = [(Across::Gpu, !short(resident)), (Across::Compressed, !short(0))]
             .into_iter()
             .filter(|w| w.1)

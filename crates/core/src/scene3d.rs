@@ -1041,11 +1041,8 @@ impl CanvasSession {
         let st = self.shared.lock();
         let Some(scene) = st.scene.as_ref() else { return Vec::new() };
         let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
-        let row = |(name, doc): (String, &Document)| TextureSetStats {
-            name,
-            used: count(doc.pixel_layer_ids().count()),
-            maximum: count(doc.layer_cap()),
-        };
+        let row =
+            |(name, doc): (String, &Document)| TextureSetStats { name, used: count(doc.pixel_layer_ids().count()) };
         scene.set_names().into_iter().zip(st.colour_docs()).map(row).collect()
     }
 
@@ -3866,9 +3863,8 @@ pub struct ModelInfo {
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct TextureSetStats {
     pub name: String,
-    /// Its layers with pixels, and how many it can hold.
+    /// Its layers with pixels.
     pub used: u32,
-    pub maximum: u32,
 }
 
 /// An image a model's file brings for a texture set's channel (0 colour, 1 roughness, 2
@@ -4513,11 +4509,9 @@ mod tests {
             return;
         }
         frame(&s, 200);
-        let most = s.layer_stats().maximum;
         let used = |s: &CanvasSession| s.texture_set_stats().iter().map(|t| t.used).collect::<Vec<_>>();
         let names = s.texture_set_stats().into_iter().map(|t| t.name).collect::<Vec<_>>();
         assert_eq!(names, s.model_info().unwrap().texture_sets);
-        assert!(s.texture_set_stats().iter().all(|t| t.maximum == most));
         assert_eq!((used(&s), s.layer_stats().used), (vec![1, 1], 2));
         // a layer on the first, counted where it is whichever set or channel is painted on
         assert_ne!(s.add_layer(), 0);
@@ -4527,7 +4521,6 @@ mod tests {
         s.set_model_channel(0);
         s.choose_texture_set(1);
         assert_eq!((used(&s), s.layer_stats().used), (vec![2, 1], 3));
-        assert_eq!(s.layer_stats().maximum, most);
     }
 
     #[test]

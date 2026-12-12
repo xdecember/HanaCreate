@@ -318,21 +318,11 @@ impl CanvasInfo {
             }
             2 => {
                 let l = session.layer_stats();
-                rows(ui, width, &[("Maximum layers", l.maximum.to_string())], 50.0);
-                ui.add_space(21.0);
-                let available = l.maximum.saturating_sub(l.used);
                 let sets = session.texture_set_stats();
                 if sets.is_empty() {
-                    rows(
-                        ui,
-                        width,
-                        &[("Layers used", l.used.to_string()), ("Layers available", available.to_string())],
-                        50.0,
-                    );
+                    rows(ui, width, &[("Layers used", l.used.to_string())], 50.0);
                 } else {
-                    // a model's layers are held by its texture sets, each up to the maximum
-                    let each: Vec<_> =
-                        sets.iter().map(|s| (s.name.as_str(), format!("{} of {}", s.used, s.maximum))).collect();
+                    let each: Vec<_> = sets.iter().map(|s| (s.name.as_str(), s.used.to_string())).collect();
                     rows(ui, width, &each, 50.0);
                 }
                 ui.add_space(21.0);

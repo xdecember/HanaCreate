@@ -11,6 +11,8 @@ use std::fmt;
 
 const OPACITY_MAX: u16 = 10_000;
 const DEFAULT_TILE_SIZE: u16 = 256;
+/// Maximum nested group depth. Layer count itself is not a document capacity constraint.
+pub const MAX_LAYER_GROUP_DEPTH: usize = 128;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -1263,6 +1265,7 @@ pub enum DocumentError {
     MaskOnGroup(LayerId),
     ClippedGroup(LayerId),
     ClippedWithoutBase(LayerId),
+    LayerNestingTooDeep { maximum: usize },
 }
 
 impl fmt::Display for DocumentError {
@@ -1282,6 +1285,9 @@ impl fmt::Display for DocumentError {
             Self::ClippedWithoutBase(layer) => {
                 write!(formatter, "clipped layer {layer:?} has no valid clip base")
             }
+            Self::LayerNestingTooDeep { maximum } => {
+                write!(formatter, "layer group nesting exceeds the supported depth of {maximum}")
+            }
         }
     }
 }
@@ -1292,7 +1298,7 @@ impl Document {
     pub fn validate(&self) -> Result<(), DocumentError> {
         self.extent.pixel_size().map_err(DocumentError::InvalidExtent)?;
         let mut ids = BTreeSet::new();
-        validate_layers(&self.layers, &mut ids)?;
+        validate_layers(&self.layers, &mut ids, 0)?;
         Ok(())
     }
 
@@ -1389,7 +1395,10 @@ impl fmt::Display for BrushProgramError {
 
 impl std::error::Error for BrushProgramError {}
 
-fn validate_layers(layers: &[Layer], ids: &mut BTreeSet<LayerId>) -> Result<(), DocumentError> {
+fn validate_layers(layers: &[Layer], ids: &mut BTreeSet<LayerId>, depth: usize) -> Result<(), DocumentError> {
+    if depth > MAX_LAYER_GROUP_DEPTH {
+        return Err(DocumentError::LayerNestingTooDeep { maximum: MAX_LAYER_GROUP_DEPTH });
+    }
     for (index, layer) in layers.iter().enumerate() {
         if !ids.insert(layer.id) {
             return Err(DocumentError::DuplicateLayerId(layer.id));
@@ -1426,7 +1435,7 @@ fn validate_layers(layers: &[Layer], ids: &mut BTreeSet<LayerId>) -> Result<(), 
                     return Err(DocumentError::InvalidRasterTileSize { layer: layer.id, tile_size: size });
                 }
             }
-            LayerContent::Group(group) => validate_layers(&group.children, ids)?,
+            LayerContent::Group(group) => validate_layers(&group.children, ids, depth + 1)?,
             LayerContent::StandardPaint(content) => {
                 for operation in &content.operations {
                     match &operation.kind {
@@ -1804,6 +1813,58 @@ mod tests {
     fn duplicate_tile_coordinates_are_rejected() {
         let text = r#"{"tile_size":256,"pixel_format":"Rgba8Linear","tiles":[{"x":0,"y":0,"content":{"algorithm":"Sha256","digest":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]}},{"x":0,"y":0,"content":{"algorithm":"Sha256","digest":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]}}]}"#;
         assert!(serde_json::from_str::<RasterContent>(text).is_err());
+    }
+
+    #[test]
+    fn document_accepts_more_than_one_thousand_top_level_layers() {
+        let document = Document {
+            id: DocumentId::from_bytes([9; 16]),
+            title: "Large layer stack".to_owned(),
+            extent: CanvasExtent::new(rational(4096, 1), rational(4096, 1), CanvasUnit::Pixel, rational(300, 1))
+                .expect("valid extent"),
+            color_profile: ColorProfile::Srgb,
+            revision: 0,
+            layers: (0..1_500u32)
+                .map(|index| {
+                    let mut bytes = [0u8; 16];
+                    bytes[..4].copy_from_slice(&index.to_le_bytes());
+                    Layer::standard(LayerId::from_bytes(bytes), format!("Layer {index}"))
+                })
+                .collect(),
+        };
+
+        assert_eq!(document.validate(), Ok(()));
+        assert_eq!(document.layers.len(), 1_500);
+    }
+
+    #[test]
+    fn document_rejects_excessive_group_nesting_without_limiting_layer_count() {
+        let mut nested = Layer::standard(layer_id(99), "Leaf");
+        for index in 0..=MAX_LAYER_GROUP_DEPTH {
+            let mut id = [0u8; 16];
+            id[0] = 100;
+            id[1..9].copy_from_slice(&(index as u64).to_le_bytes());
+            nested = Layer {
+                id: LayerId::from_bytes(id),
+                name: format!("Group {index}"),
+                visible: true,
+                opacity: Opacity::OPAQUE,
+                blend_mode: BlendMode::Normal,
+                clipped: false,
+                mask: None,
+                content: LayerContent::Group(GroupContent { children: vec![nested] }),
+            };
+        }
+        let document = Document {
+            id: DocumentId::from_bytes([8; 16]),
+            title: "Deep groups".to_owned(),
+            extent: CanvasExtent::new(rational(100, 1), rational(100, 1), CanvasUnit::Pixel, rational(300, 1))
+                .expect("valid extent"),
+            color_profile: ColorProfile::Srgb,
+            revision: 0,
+            layers: vec![nested],
+        };
+        assert_eq!(document.validate(), Err(DocumentError::LayerNestingTooDeep { maximum: MAX_LAYER_GROUP_DEPTH }));
     }
 
     #[test]

@@ -338,7 +338,6 @@ struct CustomCanvas: View {
     @ViewBuilder private var page: some View {
         switch section {
         case 0:
-            let p = preset()
             VStack(spacing: 24) {
                 group {
                     sizeRow("Width", field == .width && !typed.isEmpty ? typed : presetNumber(v: width), unit: unit.mark, editing: field == .width) {
@@ -356,8 +355,6 @@ struct CustomCanvas: View {
                         commit()
                         field = .dpi
                     }
-                    line
-                    sizeRow("Maximum Layers", "\(layersFor(width: presetWidth(preset: p), height: presetHeight(preset: p)))", unit: "", editing: false) {}
                 }
             }
         case 1:

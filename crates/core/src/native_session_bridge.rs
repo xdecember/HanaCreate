@@ -9,6 +9,7 @@ use hanacreate_document::{
     CanvasUnit, ColorProfile, Document, DocumentId, Fixed, Layer, LayerId, LinearRgba16, Rational, StampShape,
     StrokeSample,
 };
+use hanacreate_renderer::{DeviceMemory, TilePriority};
 use hanacreate_session::{
     HanaCreateSession, InputQueueError, PendingInput, StrokeId, StrokeInputSender, StrokeTemplate,
 };
@@ -342,6 +343,25 @@ impl NativeStandardPaintSession {
         Ok(report.revision_id)
     }
 
+    /// Releases decoded tiles on an explicit low-memory callback while retaining the latest budget.
+    pub fn trim_memory(&self) -> Result<(), NativeSessionBridgeError> {
+        self.lock_session()?.trim_memory();
+        Ok(())
+    }
+
+    /// Updates this document session's decoded-tile cache from a platform memory sample.
+    pub fn update_memory(
+        &self,
+        total_system_bytes: u64,
+        available_system_bytes: u64,
+        gpu_memory_cap_bytes: Option<u64>,
+    ) -> Result<(), NativeSessionBridgeError> {
+        self.lock_session()?
+            .update_memory(DeviceMemory { total_system_bytes, available_system_bytes, gpu_memory_cap_bytes })
+            .map(|_| ())
+            .map_err(NativeSessionBridgeError::failure)
+    }
+
     /// Renders a bounded tile of the current Standard Paint layer as little-endian linear RGBA16.
     pub fn render_tile_rgba16(
         &self,
@@ -361,19 +381,20 @@ impl NativeStandardPaintSession {
         {
             return Err(NativeSessionBridgeError::failure("render tile dimensions, origin or scale are invalid"));
         }
-        // Capture only the immutable Arc-backed revision while holding the session mutex. The
-        // expensive tile render runs after the guard has been dropped, so input/document edits
-        // are never serialized behind CPU or GPU work.
-        let snapshot = self.lock_session()?.render_snapshot();
-        HanaCreateSession::render_snapshot_standard_paint_tile_rgba16(
-            &snapshot,
-            origin_x,
-            origin_y,
-            width,
-            height,
-            pixels_per_logical_unit,
-        )
-        .map_err(NativeSessionBridgeError::failure)
+        // The session owns this cache, so the manager and the decoded Arc must change atomically.
+        // Cache hits avoid rendering; misses render a bounded preview tile and cache it only when
+        // the platform's current CPU budget admits the actual byte buffer.
+        self.lock_session()?
+            .render_standard_paint_tile_cached(
+                origin_x,
+                origin_y,
+                width,
+                height,
+                pixels_per_logical_unit,
+                TilePriority::Visible,
+            )
+            .map(|bytes| bytes.to_vec())
+            .map_err(NativeSessionBridgeError::failure)
     }
 
     pub fn history(&self) -> Result<Vec<NativeHistoryEntry>, NativeSessionBridgeError> {

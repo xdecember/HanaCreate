@@ -343,10 +343,9 @@ pub fn pick_file(title: &str) -> Option<(Vec<u8>, String)> {
     }
 }
 
-/// Says the canvas holds no more layers, and how many it holds.
-pub fn no_room(session: &CanvasSession) {
-    let most = session.layer_stats().maximum;
-    tell("No room", &format!("This canvas holds at most {most} layers."));
+/// Reports that a layer insertion could not be completed for a non-capacity reason.
+pub fn no_room(_session: &CanvasSession) {
+    tell("Unable to add layer", "The layer could not be added.");
 }
 
 /// Where the brush library, the brushes' choices and their sliders are kept.
@@ -636,7 +635,8 @@ fn open_pdf(path: &Path, name: &str) -> Result<Arc<CanvasSession>, String> {
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(&pages).map_err(|e| e.to_string())?;
     let unreadable = || "This PDF can't be opened.".to_owned();
-    let opened = crate::pdf::draw_pages(path, &pages)
+    let target = crate::pdf::PdfRenderTarget::default();
+    let opened = crate::pdf::draw_pages(path, &pages, target)
         .map_err(|e| {
             log::error!("drawing a PDF's pages: {e}");
             if e.to_string() == crate::pdf::NO_POPPLER { crate::pdf::NO_POPPLER.to_owned() } else { unreadable() }
@@ -648,7 +648,7 @@ fn open_pdf(path: &Path, name: &str) -> Result<Arc<CanvasSession>, String> {
                 count,
                 w,
                 h,
-                crate::pdf::DPI,
+                target.dpi(),
                 dir.clone(),
                 name.to_owned(),
             ) {
@@ -656,9 +656,6 @@ fn open_pdf(path: &Path, name: &str) -> Result<Arc<CanvasSession>, String> {
                     // its layers' files read before their folder goes
                     s.hold_opened_files();
                 }),
-                PagesOutcome::TooManyPages { most } => {
-                    Err(format!("This PDF has more pages than a canvas its size can hold as layers ({most})."))
-                }
                 PagesOutcome::Unreadable => Err(unreadable()),
             }
         });
@@ -696,7 +693,6 @@ fn open_psd(path: &Path, name: &str) -> Result<Arc<CanvasSession>, String> {
                 s.hold_opened_files();
             })
         }
-        PsdOutcome::TooManyLayers { most } => Err(format!("It has more layers than a canvas its size holds ({most}).")),
         PsdOutcome::TooLarge => Err("Its canvas is larger than this computer can hold.".into()),
         PsdOutcome::Unsupported => {
             Err("This kind of PSD isn't read (bitmap, indexed, Lab or 32 bits a channel).".into())

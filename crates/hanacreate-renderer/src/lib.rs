@@ -80,6 +80,88 @@ impl MemoryBudgets {
     }
 }
 
+/// Runtime pressure state. Document structure is never capped by this value; it only changes
+/// how much derived CPU/GPU data the renderer keeps resident.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MemoryPressure {
+    Normal,
+    Moderate,
+    Critical,
+}
+
+impl MemoryPressure {
+    /// Background work competes with interactive input, so critical pressure pauses it.
+    pub const fn background_job_limit(self) -> usize {
+        match self {
+            Self::Normal => 2,
+            Self::Moderate => 1,
+            Self::Critical => 0,
+        }
+    }
+
+    fn scale(self, bytes: u64) -> u64 {
+        match self {
+            Self::Normal => bytes,
+            Self::Moderate => (bytes / 4 * 3).max(1),
+            Self::Critical => (bytes / 2).max(1),
+        }
+    }
+}
+
+/// Stateful pressure classifier with separate enter/recovery thresholds. This hysteresis avoids
+/// repeatedly starting and stopping tile work when available memory fluctuates near a boundary.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MemoryPressureManager {
+    pressure: MemoryPressure,
+}
+
+impl Default for MemoryPressureManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MemoryPressureManager {
+    pub const fn new() -> Self {
+        Self { pressure: MemoryPressure::Normal }
+    }
+
+    pub const fn pressure(self) -> MemoryPressure {
+        self.pressure
+    }
+
+    /// Updates pressure from an OS memory sample. Entry thresholds are 15% (moderate) and 6%
+    /// (critical); recovery requires 22% and 10%, respectively. `u128` arithmetic avoids
+    /// overflow when a platform reports large memory sizes.
+    pub fn update(&mut self, device: DeviceMemory) -> Result<MemoryBudgets, BudgetError> {
+        if device.total_system_bytes == 0 || device.available_system_bytes == 0 {
+            return Err(BudgetError::InvalidMemoryInput);
+        }
+
+        let available = u128::from(device.available_system_bytes);
+        let total = u128::from(device.total_system_bytes);
+        let base = MemoryBudgets::conservative(device)?;
+        let next = match self.pressure {
+            MemoryPressure::Normal if available * 100 <= total * 6 => MemoryPressure::Critical,
+            MemoryPressure::Normal if available * 100 <= total * 15 => MemoryPressure::Moderate,
+            MemoryPressure::Normal => MemoryPressure::Normal,
+            MemoryPressure::Moderate if available * 100 <= total * 6 => MemoryPressure::Critical,
+            MemoryPressure::Moderate if available * 100 >= total * 22 => MemoryPressure::Normal,
+            MemoryPressure::Moderate => MemoryPressure::Moderate,
+            MemoryPressure::Critical if available * 100 >= total * 22 => MemoryPressure::Normal,
+            MemoryPressure::Critical if available * 100 >= total * 10 => MemoryPressure::Moderate,
+            MemoryPressure::Critical => MemoryPressure::Critical,
+        };
+        self.pressure = next;
+
+        Ok(MemoryBudgets::new(
+            NonZeroU64::new(next.scale(base.cpu_decoded_tiles())).ok_or(BudgetError::InsufficientMemory)?,
+            NonZeroU64::new(next.scale(base.gpu_resident_tiles())).ok_or(BudgetError::InsufficientMemory)?,
+            NonZeroU64::new(next.scale(base.gpu_working_set())).ok_or(BudgetError::InsufficientMemory)?,
+        ))
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BudgetError {
     InvalidMemoryInput,
@@ -116,6 +198,7 @@ pub enum RenderAdmission<K> {
     RenderOnDemand { reason: BudgetError },
 }
 
+#[derive(Clone)]
 pub struct ResidencyPool<K> {
     capacity: NonZeroU64,
     used_bytes: u64,
@@ -133,6 +216,45 @@ where
 
     pub fn capacity(&self) -> u64 {
         self.capacity.get()
+    }
+
+    /// Shrinks or grows the cache to a newly observed pressure budget. The least valuable and
+    /// least recently used entries leave first. Active edits are never evicted; if they alone do
+    /// not fit, the resize fails without changing the pool so the caller can use render-on-demand.
+    pub fn set_capacity(&mut self, capacity: NonZeroU64) -> Result<Admission<K>, BudgetError> {
+        let protected_bytes = self
+            .entries
+            .values()
+            .filter(|entry| entry.priority == TilePriority::ActiveEdit)
+            .fold(0u64, |total, entry| total.saturating_add(entry.bytes));
+        if protected_bytes > capacity.get() {
+            return Err(BudgetError::WouldExceedBudget);
+        }
+
+        let mut candidates: Vec<(K, TilePriority, u64)> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.priority != TilePriority::ActiveEdit)
+            .map(|(key, entry)| (key.clone(), entry.priority, entry.last_used))
+            .collect();
+        candidates.sort_by_key(|(_, priority, last_used)| (*priority, *last_used));
+
+        let mut evicted = Vec::new();
+        for (key, _, _) in candidates {
+            if self.used_bytes <= capacity.get() {
+                break;
+            }
+            if let Some(entry) = self.entries.remove(&key) {
+                self.used_bytes = self.used_bytes.saturating_sub(entry.bytes);
+                evicted.push(key);
+            }
+        }
+
+        if self.used_bytes > capacity.get() {
+            return Err(BudgetError::WouldExceedBudget);
+        }
+        self.capacity = capacity;
+        Ok(Admission { evicted, used_bytes: self.used_bytes })
     }
 
     pub fn used_bytes(&self) -> u64 {
@@ -224,6 +346,266 @@ where
     }
 }
 
+/// Cache keys evicted while applying a new pressure sample. The owning renderer must drop the
+/// corresponding decoded data or GPU allocations before it reports the update as fully applied.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResourceEvictions<K> {
+    pub budgets: MemoryBudgets,
+    pub cpu_decoded: Vec<K>,
+    pub gpu_resident: Vec<K>,
+    pub gpu_working: Vec<K>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GpuBufferClass {
+    Resident,
+    WorkingSet,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum GpuBufferAdmission<K> {
+    Cached { evicted: Vec<K> },
+    RenderOnDemand { reason: BudgetError },
+}
+
+/// Owns real wgpu allocations and releases their handles whenever the corresponding residency
+/// pool evicts a key. The cache is intentionally generic over tile identity, not document limits.
+pub struct GpuTileBufferCache<K> {
+    resources: RendererResourceManager<K>,
+    resident: HashMap<K, wgpu::Buffer>,
+    working: HashMap<K, wgpu::Buffer>,
+}
+
+impl<K> GpuTileBufferCache<K>
+where
+    K: Clone + Eq + Hash,
+{
+    pub fn new(device: DeviceMemory) -> Result<Self, BudgetError> {
+        Ok(Self { resources: RendererResourceManager::new(device)?, resident: HashMap::new(), working: HashMap::new() })
+    }
+
+    pub fn update_memory(&mut self, device: DeviceMemory) -> Result<ResourceEvictions<K>, BudgetError> {
+        let evictions = self.resources.update_memory(device)?;
+        for key in &evictions.gpu_resident {
+            self.resident.remove(key);
+        }
+        for key in &evictions.gpu_working {
+            self.working.remove(key);
+        }
+        Ok(evictions)
+    }
+
+    pub fn create_buffer(
+        &mut self,
+        device: &wgpu::Device,
+        key: K,
+        size: u64,
+        usage: wgpu::BufferUsages,
+        priority: TilePriority,
+        class: GpuBufferClass,
+    ) -> GpuBufferAdmission<K> {
+        let limits = device.limits();
+        if size == 0
+            || size > limits.max_buffer_size
+            || (usage.contains(wgpu::BufferUsages::STORAGE) && size > u64::from(limits.max_storage_buffer_binding_size))
+        {
+            return GpuBufferAdmission::RenderOnDemand { reason: BudgetError::RequestExceedsCapacity };
+        }
+        let admission = match class {
+            GpuBufferClass::Resident => self.resources.reserve_gpu_resident(key.clone(), size, priority),
+            GpuBufferClass::WorkingSet => self.resources.reserve_gpu_working(key.clone(), size, priority),
+        };
+        let admission = match admission {
+            RenderAdmission::Cached(admission) => admission,
+            RenderAdmission::RenderOnDemand { reason } => return GpuBufferAdmission::RenderOnDemand { reason },
+        };
+        let target = match class {
+            GpuBufferClass::Resident => &mut self.resident,
+            GpuBufferClass::WorkingSet => &mut self.working,
+        };
+        for evicted in &admission.evicted {
+            target.remove(evicted);
+        }
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("HanaCreate managed tile buffer"),
+            size,
+            usage,
+            mapped_at_creation: false,
+        });
+        target.insert(key, buffer);
+        GpuBufferAdmission::Cached { evicted: admission.evicted }
+    }
+
+    pub fn buffer(&mut self, key: &K, priority: TilePriority, class: GpuBufferClass) -> Option<&wgpu::Buffer> {
+        match class {
+            GpuBufferClass::Resident => {
+                self.resources.touch_gpu_resident(key, priority);
+                self.resident.get(key)
+            }
+            GpuBufferClass::WorkingSet => {
+                self.resources.touch_gpu_working(key, priority);
+                self.working.get(key)
+            }
+        }
+    }
+
+    pub fn remove(&mut self, key: &K, class: GpuBufferClass) -> bool {
+        match class {
+            GpuBufferClass::Resident => {
+                self.resources.remove_gpu_resident(key);
+                self.resident.remove(key).is_some()
+            }
+            GpuBufferClass::WorkingSet => {
+                self.resources.remove_gpu_working(key);
+                self.working.remove(key).is_some()
+            }
+        }
+    }
+
+    pub fn allocation_stats(&self) -> (usize, u64, usize, u64) {
+        (
+            self.resident.len(),
+            self.resources.gpu_resident_used_bytes(),
+            self.working.len(),
+            self.resources.gpu_working_used_bytes(),
+        )
+    }
+}
+
+/// Owns independent CPU-decoded, GPU-resident, and GPU-working-set pools. Pressure updates are
+/// transactional: all three pools are resized on clones first, so a protected active edit that
+/// cannot fit leaves every pool and the pressure state unchanged. Successful updates return every
+/// evicted key so the renderer can release the corresponding real allocations.
+pub struct RendererResourceManager<K> {
+    pressure: MemoryPressureManager,
+    budgets: MemoryBudgets,
+    cpu_decoded: ResidencyPool<K>,
+    gpu_resident: ResidencyPool<K>,
+    gpu_working: ResidencyPool<K>,
+}
+
+impl<K> RendererResourceManager<K>
+where
+    K: Clone + Eq + Hash,
+{
+    pub fn new(device: DeviceMemory) -> Result<Self, BudgetError> {
+        let mut pressure = MemoryPressureManager::new();
+        let budgets = pressure.update(device)?;
+        Ok(Self {
+            pressure,
+            budgets,
+            cpu_decoded: ResidencyPool::new(
+                NonZeroU64::new(budgets.cpu_decoded_tiles()).ok_or(BudgetError::InsufficientMemory)?,
+            ),
+            gpu_resident: ResidencyPool::new(
+                NonZeroU64::new(budgets.gpu_resident_tiles()).ok_or(BudgetError::InsufficientMemory)?,
+            ),
+            gpu_working: ResidencyPool::new(
+                NonZeroU64::new(budgets.gpu_working_set()).ok_or(BudgetError::InsufficientMemory)?,
+            ),
+        })
+    }
+
+    pub const fn pressure(&self) -> MemoryPressure {
+        self.pressure.pressure()
+    }
+
+    pub const fn budgets(&self) -> MemoryBudgets {
+        self.budgets
+    }
+
+    pub const fn background_job_limit(&self) -> usize {
+        self.pressure.pressure().background_job_limit()
+    }
+
+    /// Dispatches the next queued tile using the current pressure policy. Background work is
+    /// deferred while its concurrency allowance is exhausted; interactive work is never blocked.
+    pub fn pop_next_tile_work(
+        &self,
+        scheduler: &mut TileScheduler,
+        active_background_jobs: usize,
+    ) -> Option<TileWorkItem> {
+        scheduler.pop_next_with_background_limit(active_background_jobs, self.background_job_limit())
+    }
+
+    /// Applies a fresh platform sample and resizes all pools as one transaction. Evicted keys
+    /// are returned so the renderer can release their real backing allocations.
+    pub fn update_memory(&mut self, device: DeviceMemory) -> Result<ResourceEvictions<K>, BudgetError> {
+        let mut next_pressure = self.pressure;
+        let next_budgets = next_pressure.update(device)?;
+        let mut cpu_decoded = self.cpu_decoded.clone();
+        let mut gpu_resident = self.gpu_resident.clone();
+        let mut gpu_working = self.gpu_working.clone();
+        let cpu_evicted = cpu_decoded
+            .set_capacity(NonZeroU64::new(next_budgets.cpu_decoded_tiles()).ok_or(BudgetError::InsufficientMemory)?)?
+            .evicted;
+        let gpu_evicted = gpu_resident
+            .set_capacity(NonZeroU64::new(next_budgets.gpu_resident_tiles()).ok_or(BudgetError::InsufficientMemory)?)?
+            .evicted;
+        let working_evicted = gpu_working
+            .set_capacity(NonZeroU64::new(next_budgets.gpu_working_set()).ok_or(BudgetError::InsufficientMemory)?)?
+            .evicted;
+
+        self.cpu_decoded = cpu_decoded;
+        self.gpu_resident = gpu_resident;
+        self.gpu_working = gpu_working;
+        self.pressure = next_pressure;
+        self.budgets = next_budgets;
+        Ok(ResourceEvictions {
+            budgets: next_budgets,
+            cpu_decoded: cpu_evicted,
+            gpu_resident: gpu_evicted,
+            gpu_working: working_evicted,
+        })
+    }
+
+    pub fn reserve_cpu_decoded(&mut self, key: K, bytes: u64, priority: TilePriority) -> RenderAdmission<K> {
+        self.cpu_decoded.reserve_render_cache(key, bytes, priority)
+    }
+
+    pub fn reserve_gpu_resident(&mut self, key: K, bytes: u64, priority: TilePriority) -> RenderAdmission<K> {
+        self.gpu_resident.reserve_render_cache(key, bytes, priority)
+    }
+
+    pub fn reserve_gpu_working(&mut self, key: K, bytes: u64, priority: TilePriority) -> RenderAdmission<K> {
+        self.gpu_working.reserve_render_cache(key, bytes, priority)
+    }
+
+    pub fn touch_cpu_decoded(&mut self, key: &K, priority: TilePriority) -> bool {
+        self.cpu_decoded.touch(key, priority)
+    }
+
+    pub fn touch_gpu_resident(&mut self, key: &K, priority: TilePriority) -> bool {
+        self.gpu_resident.touch(key, priority)
+    }
+
+    pub fn touch_gpu_working(&mut self, key: &K, priority: TilePriority) -> bool {
+        self.gpu_working.touch(key, priority)
+    }
+
+    pub fn remove_cpu_decoded(&mut self, key: &K) -> bool {
+        self.cpu_decoded.remove(key)
+    }
+
+    pub fn remove_gpu_resident(&mut self, key: &K) -> bool {
+        self.gpu_resident.remove(key)
+    }
+
+    pub fn remove_gpu_working(&mut self, key: &K) -> bool {
+        self.gpu_working.remove(key)
+    }
+
+    pub fn cpu_decoded_used_bytes(&self) -> u64 {
+        self.cpu_decoded.used_bytes()
+    }
+    pub fn gpu_resident_used_bytes(&self) -> u64 {
+        self.gpu_resident.used_bytes()
+    }
+    pub fn gpu_working_used_bytes(&self) -> u64 {
+        self.gpu_working.used_bytes()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -246,6 +628,51 @@ mod tests {
         assert!(budgets.cpu_decoded_tiles() > 0);
         assert!(budgets.gpu_resident_tiles() > 0);
         assert!(budgets.gpu_working_set() > 0);
+    }
+
+    #[test]
+    fn pressure_manager_uses_hysteresis_and_scales_only_renderer_budgets() {
+        let device = |available_system_bytes| DeviceMemory {
+            total_system_bytes: 8 * 1024 * 1024 * 1024,
+            available_system_bytes,
+            gpu_memory_cap_bytes: Some(1024 * 1024 * 1024),
+        };
+        let mut manager = MemoryPressureManager::new();
+
+        let normal = manager.update(device(4 * 1024 * 1024 * 1024)).expect("normal memory sample");
+        assert_eq!(manager.pressure(), MemoryPressure::Normal);
+        assert_eq!(MemoryPressure::Normal.background_job_limit(), 2);
+
+        let moderate = manager.update(device(1024 * 1024 * 1024)).expect("moderate memory sample");
+        assert_eq!(manager.pressure(), MemoryPressure::Moderate);
+        assert_eq!(MemoryPressure::Moderate.background_job_limit(), 1);
+        assert!(moderate.cpu_decoded_tiles() < normal.cpu_decoded_tiles());
+        assert!(moderate.gpu_resident_tiles() < normal.gpu_resident_tiles());
+
+        // 20% available is above the original entry threshold but below recovery: stay moderate.
+        manager.update(device(1600 * 1024 * 1024)).expect("hysteresis sample");
+        assert_eq!(manager.pressure(), MemoryPressure::Moderate);
+
+        let critical = manager.update(device(400 * 1024 * 1024)).expect("critical memory sample");
+        assert_eq!(manager.pressure(), MemoryPressure::Critical);
+        assert_eq!(MemoryPressure::Critical.background_job_limit(), 0);
+        assert!(critical.gpu_working_set() < moderate.gpu_working_set());
+
+        // Recovery from critical pressure is deliberately slower than entering it.
+        manager.update(device(700 * 1024 * 1024)).expect("critical recovery hysteresis");
+        assert_eq!(manager.pressure(), MemoryPressure::Critical);
+        manager.update(device(900 * 1024 * 1024)).expect("moderate recovery");
+        assert_eq!(manager.pressure(), MemoryPressure::Moderate);
+        manager.update(device(2 * 1024 * 1024 * 1024)).expect("normal recovery");
+        assert_eq!(manager.pressure(), MemoryPressure::Normal);
+    }
+
+    #[test]
+    fn invalid_pressure_sample_does_not_change_current_state() {
+        let mut manager = MemoryPressureManager::new();
+        let invalid = DeviceMemory { total_system_bytes: 0, available_system_bytes: 0, gpu_memory_cap_bytes: None };
+        assert_eq!(manager.update(invalid), Err(BudgetError::InvalidMemoryInput));
+        assert_eq!(manager.pressure(), MemoryPressure::Normal);
     }
 
     #[test]
@@ -317,6 +744,35 @@ mod tests {
     }
 
     #[test]
+    fn pressure_resize_evicts_background_before_prefetch_and_visible_tiles() {
+        let mut pool = ResidencyPool::new(nz(200));
+        pool.reserve("background", 60, TilePriority::Background).expect("background");
+        pool.reserve("prefetch", 50, TilePriority::Prefetch).expect("prefetch");
+        pool.reserve("visible", 50, TilePriority::Visible).expect("visible");
+        pool.reserve("active", 30, TilePriority::ActiveEdit).expect("active");
+
+        let resized = pool.set_capacity(nz(100)).expect("shrink cache under pressure");
+        assert_eq!(resized.evicted, vec!["background", "prefetch"]);
+        assert_eq!(resized.used_bytes, 80);
+        assert_eq!(pool.capacity(), 100);
+        assert!(pool.touch(&"active", TilePriority::ActiveEdit));
+        assert!(pool.touch(&"visible", TilePriority::Visible));
+    }
+
+    #[test]
+    fn pressure_resize_refuses_to_evict_active_edits_or_partially_mutate_pool() {
+        let mut pool = ResidencyPool::new(nz(100));
+        pool.reserve("active-a", 60, TilePriority::ActiveEdit).expect("active a");
+        pool.reserve("active-b", 30, TilePriority::ActiveEdit).expect("active b");
+        pool.reserve("background", 10, TilePriority::Background).expect("background");
+
+        assert_eq!(pool.set_capacity(nz(80)), Err(BudgetError::WouldExceedBudget));
+        assert_eq!(pool.capacity(), 100);
+        assert_eq!(pool.used_bytes(), 100);
+        assert_eq!(pool.len(), 3);
+    }
+
+    #[test]
     fn oversized_requests_are_rejected_without_changing_residency() {
         let mut pool = ResidencyPool::new(nz(100));
         pool.reserve("tile", 40, TilePriority::Visible).expect("admit tile");
@@ -334,6 +790,71 @@ mod tests {
         assert_eq!(pool.reserve("visible", 110, TilePriority::ActiveEdit), Err(BudgetError::RequestExceedsCapacity));
         assert_eq!(pool.used_bytes(), 70);
         assert_eq!(pool.len(), 1);
+    }
+
+    fn device(available_system_bytes: u64) -> DeviceMemory {
+        DeviceMemory {
+            total_system_bytes: 8 * 1024 * 1024 * 1024,
+            available_system_bytes,
+            gpu_memory_cap_bytes: Some(1024 * 1024 * 1024),
+        }
+    }
+
+    #[test]
+    fn resource_manager_resizes_three_pools_and_evicts_background_before_active_work() {
+        let mut manager = RendererResourceManager::new(device(4 * 1024 * 1024 * 1024)).expect("normal device");
+        for reserve in [
+            manager.reserve_cpu_decoded("cpu-background", 50 << 20, TilePriority::Background),
+            manager.reserve_gpu_resident("gpu-background", 50 << 20, TilePriority::Background),
+            manager.reserve_gpu_working("work-background", 50 << 20, TilePriority::Background),
+        ] {
+            assert!(matches!(reserve, RenderAdmission::Cached(_)));
+        }
+        assert!(matches!(
+            manager.reserve_cpu_decoded("cpu-active", 1 << 20, TilePriority::ActiveEdit),
+            RenderAdmission::Cached(_)
+        ));
+        assert!(matches!(
+            manager.reserve_gpu_resident("gpu-active", 1 << 20, TilePriority::ActiveEdit),
+            RenderAdmission::Cached(_)
+        ));
+        assert!(matches!(
+            manager.reserve_gpu_working("work-active", 1 << 20, TilePriority::ActiveEdit),
+            RenderAdmission::Cached(_)
+        ));
+
+        let update = manager.update_memory(device(400 * 1024 * 1024)).expect("critical pressure");
+        let budgets = update.budgets;
+        assert_eq!(manager.pressure(), MemoryPressure::Critical);
+        assert_eq!(update.cpu_decoded, vec!["cpu-background"]);
+        assert_eq!(update.gpu_resident, vec!["gpu-background"]);
+        assert_eq!(update.gpu_working, vec!["work-background"]);
+        assert!(manager.cpu_decoded_used_bytes() <= budgets.cpu_decoded_tiles());
+        assert!(manager.gpu_resident_used_bytes() <= budgets.gpu_resident_tiles());
+        assert!(manager.gpu_working_used_bytes() <= budgets.gpu_working_set());
+        assert_eq!(manager.cpu_decoded_used_bytes(), 1 << 20);
+        assert_eq!(manager.gpu_resident_used_bytes(), 1 << 20);
+        assert_eq!(manager.gpu_working_used_bytes(), 1 << 20);
+    }
+
+    #[test]
+    fn resource_manager_pressure_update_is_atomic_when_active_cpu_work_cannot_fit() {
+        let mut manager = RendererResourceManager::new(device(4 * 1024 * 1024 * 1024)).expect("normal device");
+        assert!(matches!(
+            manager.reserve_cpu_decoded("active", 64 << 20, TilePriority::ActiveEdit),
+            RenderAdmission::Cached(_)
+        ));
+        assert!(matches!(
+            manager.reserve_gpu_resident("visible", 1 << 20, TilePriority::Visible),
+            RenderAdmission::Cached(_)
+        ));
+        let before = manager.budgets();
+
+        assert_eq!(manager.update_memory(device(400 * 1024 * 1024)), Err(BudgetError::WouldExceedBudget));
+        assert_eq!(manager.pressure(), MemoryPressure::Normal);
+        assert_eq!(manager.budgets(), before);
+        assert_eq!(manager.cpu_decoded_used_bytes(), 64 << 20);
+        assert_eq!(manager.gpu_resident_used_bytes(), 1 << 20);
     }
 }
 
@@ -1353,7 +1874,25 @@ impl TileScheduler {
     }
 
     pub fn pop_next(&mut self) -> Option<TileWorkItem> {
-        let ((Reverse(priority), _sequence), key) = self.pending.pop_first()?;
+        self.pop_next_with_background_limit(0, usize::MAX)
+    }
+
+    /// Pops the highest-priority eligible item. The caller supplies the number of background
+    /// jobs already running and the memory policy's concurrent background-job allowance.
+    pub fn pop_next_with_background_limit(
+        &mut self,
+        active_background_jobs: usize,
+        background_job_limit: usize,
+    ) -> Option<TileWorkItem> {
+        let selected = self
+            .pending
+            .iter()
+            .find(|((Reverse(priority), _), _)| {
+                *priority != TileWorkPriority::Background || active_background_jobs < background_job_limit
+            })
+            .map(|(sequence, key)| (*sequence, *key))?;
+        let ((Reverse(priority), _sequence), key) = selected;
+        self.pending.remove(&(Reverse(priority), _sequence));
         self.by_key.remove(&key);
         Some(TileWorkItem { key, priority })
     }
@@ -1789,6 +2328,46 @@ mod procedural_tests {
     }
 
     #[test]
+    fn memory_pressure_defers_background_jobs_without_blocking_interactive_tiles() {
+        let device = |available_system_bytes| DeviceMemory {
+            total_system_bytes: 8 * 1024 * 1024 * 1024,
+            available_system_bytes,
+            gpu_memory_cap_bytes: Some(1024 * 1024 * 1024),
+        };
+        let mut manager = RendererResourceManager::<u64>::new(device(4 * 1024 * 1024 * 1024)).expect("normal device");
+        let mut scheduler = TileScheduler::new(NonZeroUsize::new(8).expect("queue capacity"));
+        let key = |x| TileRenderKey {
+            document_revision: 1,
+            layer: hanacreate_document::LayerId::from_bytes([3; 16]),
+            coordinate: TileCoord { x, y: 0 },
+            density: TileDensity::new(2).expect("density"),
+            pixel_format: hanacreate_document::PixelFormat::Rgba16FloatLinear,
+            color_transform_id: 0,
+        };
+        let background = key(0);
+        let prefetch = key(1);
+        let visible = key(2);
+        scheduler.enqueue(background, TileWorkPriority::Background).expect("background");
+        scheduler.enqueue(prefetch, TileWorkPriority::Prefetch).expect("prefetch");
+        scheduler.enqueue(visible, TileWorkPriority::Visible).expect("visible");
+
+        assert_eq!(manager.background_job_limit(), 2);
+        assert_eq!(manager.pop_next_tile_work(&mut scheduler, 2).expect("visible work").key, visible);
+        assert_eq!(manager.pop_next_tile_work(&mut scheduler, 2).expect("prefetch work").key, prefetch);
+        assert!(
+            manager.pop_next_tile_work(&mut scheduler, 2).is_none(),
+            "background work waits at its concurrency limit"
+        );
+        assert_eq!(scheduler.pending_len(), 1);
+        assert_eq!(manager.pop_next_tile_work(&mut scheduler, 1).expect("background slot").key, background);
+
+        manager.update_memory(device(400 * 1024 * 1024)).expect("critical pressure");
+        assert_eq!(manager.pressure(), MemoryPressure::Critical);
+        scheduler.enqueue(background, TileWorkPriority::Background).expect("requeue background");
+        assert!(manager.pop_next_tile_work(&mut scheduler, 0).is_none(), "critical pressure suspends background work");
+    }
+
+    #[test]
     fn tile_scheduler_deduplicates_upgrades_priority_and_evicts_only_lower_priority_work() {
         let key = |revision, x| TileRenderKey {
             document_revision: revision,
@@ -2178,6 +2757,35 @@ impl GpuTilePresenter {
             multiview_mask: None,
         });
         pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, bind_group, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
+    /// Draws the tile over what the target already holds, clipped to the tile's rectangle. The
+    /// caller passes the tile size so the rest of the frame is untouched.
+    pub fn encode_overlay(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        bind_group: &wgpu::BindGroup,
+        width: u32,
+        height: u32,
+    ) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("HanaCreate tile overlay pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+            })],
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            depth_stencil_attachment: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_scissor_rect(0, 0, width, height);
         pass.set_bind_group(0, bind_group, &[]);
         pass.draw(0..3, 0..1);
     }

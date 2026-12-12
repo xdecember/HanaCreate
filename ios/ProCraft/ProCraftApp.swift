@@ -1,5 +1,6 @@
 import AVFoundation
 import os
+import Metal
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -11,15 +12,14 @@ struct ProCraftApp: App {
     init() {
         // the log kept in a file too, for Help's Share log
         AppLog.start()
-        // the layers' textures may take a quarter of what the app may use (an iPad app is ended
-        // well short of the device's memory); none said (the simulator), all of them
+        // Feed the same pressure policy as Android and desktop. Metal supplies an optional
+        // device-specific working-set cap; the process API supplies the current app memory headroom.
         let available = os_proc_available_memory()
-        if available > 0 {
-            setResidentBudget(bytes: UInt64(available / 4))
+        let total = ProcessInfo.processInfo.physicalMemory
+        let gpuCap = MTLCreateSystemDefaultDevice()?.recommendedMaxWorkingSetSize
+        if total > 0 && available > 0 {
+            updateDeviceMemorySample(totalSystemBytes: total, availableSystemBytes: UInt64(available), gpuMemoryCapBytes: gpuCap)
         }
-        // the layers' pixels may take half the device's memory: it sets how many layers a canvas
-        // holds (set before Custom Canvas asks), more on a bigger iPad
-        setLayerBudget(bytes: ProcessInfo.processInfo.physicalMemory / 2)
         // colour profiles imported (Custom Canvas's Import) are kept, and read again at each start
         setProfileFolder(dir: Self.profiles.path)
         TextFonts.prepare()
@@ -165,6 +165,12 @@ struct RootView: View {
     /// The system short of memory, or the app put away: the canvas lets go of what it keeps only to
     /// be quicker (made again when next wanted).
     private func trimMemory() {
+        let total = ProcessInfo.processInfo.physicalMemory
+        let available = os_proc_available_memory()
+        let gpuCap = MTLCreateSystemDefaultDevice()?.recommendedMaxWorkingSetSize
+        if total > 0 && available > 0 {
+            updateDeviceMemorySample(totalSystemBytes: total, availableSystemBytes: UInt64(available), gpuMemoryCapBytes: gpuCap)
+        }
         guard let session = open?.session else { return }
         DispatchQueue.global(qos: .utility).async { session.trimMemory() }
     }

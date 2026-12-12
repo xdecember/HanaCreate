@@ -29,7 +29,7 @@ Working branch: main.
 
 The upstream renderer's Canvas initializes resident_budget to zero, and its documented zero semantics are unlimited GPU residency. However, the Android initialization path is present:
 
-- android/app/src/main/java/io/github/artcraftandroid/procraft/canvas/CanvasViewModel.kt sets the layer budget to memory.totalMem / 2.
+- Android now samples currently available memory and configures the legacy CPU raster working set independently of document layer count.
 - The same path sets the resident texture budget to memory.totalMem / 4.
 - crates/core/src/layers.rs turns the device budget into a per-canvas budget after reserving working textures.
 - crates/gpu/src/canvas.rs uses zero as the no-limit sentinel and otherwise parks layer textures and packs older undo history.

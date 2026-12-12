@@ -31,12 +31,12 @@ pub(crate) const REACH_LEAST: usize = 8;
 
 /// Whether working out the reach of `pixels` pixels, `bytes` each at most while it runs (its
 /// lists included), is worth its memory here: within [`REACH_MOST`], and within an eighth of the
-/// device's layer budget (half its memory), so a tablet with little doesn't run short for it.
+/// device's CPU raster working-set budget (a share of available memory), so a tablet with little doesn't run short for it.
 pub(crate) fn reach_fits(pixels: u64, bytes: u64) -> bool {
-    reach_fits_within(pixels, bytes, crate::document::layer_budget())
+    reach_fits_within(pixels, bytes, crate::document::working_memory_budget())
 }
 
-/// [`reach_fits`] with a layer budget of `budget` bytes.
+/// [`reach_fits`] with a working-memory budget of `budget` bytes.
 fn reach_fits_within(pixels: u64, bytes: u64, budget: u64) -> bool {
     pixels <= REACH_MOST && pixels.saturating_mul(bytes) <= budget / 8
 }
@@ -804,7 +804,7 @@ mod tests {
 
     #[test]
     fn the_reach_is_worked_out_only_where_its_memory_fits() {
-        // a 4 GB tablet (a 2 GiB layer budget): even 8K x 4K fits; a 2 GB one (1 GiB): a 4K
+        // a 4 GB available-memory sample (a 2 GiB working budget): even 8K x 4K fits; a 2 GB available-memory sample (1 GiB): a 4K
         // canvas's reach fits, an 8K x 4K one's doesn't; nothing past 8K x 4K anywhere
         let gib = 1u64 << 30;
         assert!(reach_fits_within(8192 * 4096, 8, 2 * gib));

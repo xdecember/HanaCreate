@@ -1,9 +1,13 @@
 //! Layers: the list the layers panel shows and every change to it, each one undoable. A slider
 //! drag (opacity, background colour) is one undo step from where it began to `done`.
 
+use hanacreate_renderer::{DeviceMemory, MemoryPressureManager};
 use procraft_engine::document::{BlendMode, Document, LayerId, LayerKind, Place, Unseen};
 
 use crate::CanvasSession;
+
+static MEMORY_PRESSURE_MANAGER: std::sync::OnceLock<parking_lot::Mutex<MemoryPressureManager>> =
+    std::sync::OnceLock::new();
 
 pub(crate) const BLEND_MODE_STEP: &str = "blend mode";
 
@@ -352,52 +356,60 @@ fn layer_options(l: &LayerInfo, masked: bool, guided: bool) -> Vec<LayerOptionRo
     rows
 }
 
-/// The memory layers may take on this device, bytes: it sets how many layers a canvas holds.
+/// CPU raster working-set budget, bytes. It does not limit document layer count.
 #[uniffi::export]
-pub fn set_layer_budget(bytes: u64) {
-    procraft_engine::document::set_layer_budget(bytes);
+pub fn set_working_memory_budget(bytes: u64) {
+    procraft_engine::document::set_working_memory_budget(bytes);
 }
 
-/// How many layers a canvas `width` × `height` holds on this device (Custom Canvas's Maximum
-/// Layers).
+/// Updates the shared platform memory policy and applies its budgets to the compatibility
+/// renderer. The new tiled renderer uses the same `MemoryPressureManager` policy but keeps its
+/// CPU-decoded, GPU-resident, and GPU-working pools independent.
 #[uniffi::export]
-pub fn layers_for(width: u32, height: u32) -> u32 {
-    u32::try_from(procraft_engine::document::layer_cap_for(width, height)).unwrap_or(u32::MAX)
+pub fn update_device_memory_sample(
+    total_system_bytes: u64,
+    available_system_bytes: u64,
+    gpu_memory_cap_bytes: Option<u64>,
+) -> bool {
+    let manager = MEMORY_PRESSURE_MANAGER.get_or_init(|| parking_lot::Mutex::new(MemoryPressureManager::new()));
+    let mut manager = manager.lock();
+    let Ok(budgets) = manager.update(DeviceMemory {
+        total_system_bytes,
+        available_system_bytes,
+        gpu_memory_cap_bytes: gpu_memory_cap_bytes.filter(|bytes| *bytes > 0),
+    }) else {
+        return false;
+    };
+
+    set_working_memory_budget(budgets.cpu_decoded_tiles());
+    // The compatibility canvas has one GPU budget; reserve both resident and working-set shares.
+    set_gpu_resident_budget(budgets.gpu_resident_tiles().saturating_add(budgets.gpu_working_set()));
+    true
 }
 
-/// What the layers' textures may take on this device, bytes: past it, layers not worked on are
-/// kept compressed off the GPU until needed. 0 keeps them all on it.
-static RESIDENT_BUDGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// GPU-resident texture budget, bytes. 0 keeps all layer textures resident.
+static GPU_RESIDENT_BUDGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Sets what the layers' textures may take, bytes (see [`RESIDENT_BUDGET`]).
+/// Sets the GPU-resident texture budget, bytes (see [`GPU_RESIDENT_BUDGET`]).
 #[uniffi::export]
-pub fn set_resident_budget(bytes: u64) {
-    RESIDENT_BUDGET.store(bytes, std::sync::atomic::Ordering::Relaxed);
+pub fn set_gpu_resident_budget(bytes: u64) {
+    GPU_RESIDENT_BUDGET.store(bytes, std::sync::atomic::Ordering::Relaxed);
 }
 
-pub(crate) fn resident_budget() -> u64 {
-    RESIDENT_BUDGET.load(std::sync::atomic::Ordering::Relaxed)
+pub(crate) fn gpu_resident_budget() -> u64 {
+    GPU_RESIDENT_BUDGET.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// What a canvas holds besides its layers, in layers' worth: its stroke (two), composite and
-/// caches (four).
-pub(crate) const CANVAS_LAYERS: u64 = 7;
-
-/// What the layers' textures of a canvas `width` × `height` may take, bytes: the device's budget
-/// less what the canvas holds besides them, so that the canvas as a whole keeps to the budget (a
-/// layer's worth at least; 0, no budget, keeps every layer on the GPU).
-pub(crate) fn canvas_budget(width: u32, height: u32) -> u64 {
-    let budget = resident_budget();
-    let per = u64::from(width) * u64::from(height) * 4;
-    if budget == 0 { 0 } else { budget.saturating_sub(CANVAS_LAYERS * per).max(per.max(1)) }
+/// The legacy full-layer texture budget for one canvas, bytes. The system's available-memory
+/// sample already accounts for allocations held by other canvases and scratch buffers; do not
+/// subtract a guessed number of full-canvas images here.
+pub(crate) fn canvas_budget(_width: u32, _height: u32) -> u64 {
+    gpu_resident_budget()
 }
 
 /// How many layers a canvas holds, has, and of which kinds.
 #[derive(uniffi::Record)]
 pub struct LayerStats {
-    /// Layers with pixels (paint layers and masks) the canvas can hold; each of a model's texture
-    /// sets holds this many. The counts below are of all of them.
-    pub maximum: u32,
     /// Layers with pixels it has.
     pub used: u32,
     /// Layers drawn with the drawing guide's help (Drawing Assist on).
@@ -494,7 +506,6 @@ impl CanvasSession {
         let all = |of: &dyn Fn(&Document) -> usize| count(docs.iter().map(|d| of(d)).sum());
         let kind = |k: LayerKind| all(&|d| d.layers().iter().filter(|l| l.kind == k).count());
         LayerStats {
-            maximum: count(st.doc.layer_cap()),
             used: all(&|d| d.pixel_layer_ids().count()),
             assisted: all(&|d| d.layers().iter().filter(|l| l.assisted).count()),
             clipping: all(&|d| d.layers().iter().filter(|l| l.clipped).count()),
@@ -577,9 +588,7 @@ impl CanvasSession {
         BackgroundInfo { r, g, b, visible: st.doc.background_visible }
     }
 
-    /// A new empty layer above the current one; it becomes current.
-    /// A new empty layer above the current one, made current; 0 when the canvas has no room for
-    /// another (see [`Document::layer_cap`]).
+    /// A new empty layer above the current one, made current; 0 if its ID cannot be allocated.
     pub fn add_layer(&self) -> u64 {
         let id = self.add_layer_quietly();
         // a layer added by hand: plugins told

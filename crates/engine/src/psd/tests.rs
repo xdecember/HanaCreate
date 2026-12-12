@@ -994,37 +994,13 @@ fn a_file_cut_short_or_with_a_damaged_channel_brings_what_reads() {
 }
 
 #[test]
-fn past_the_layer_cap_the_whole_file_is_turned_away() {
-    // no part of it comes in, neither the layers up to the cap nor the rest merged; masks count as
-    // layers, groups and a bottom layer that is the background don't
+fn every_psd_layer_is_preserved_without_a_canvas_memory_layer_cap() {
     let (w, h) = (4, 4);
-    let lsct = |kind: u32| (b"lsct", u32s(&[kind]));
     let dot = |name: &'static str| Raw { rect: [0, 0, 1, 1], name, ..Raw::default() }.filled([5, 5, 5, 255]);
-    let records = |bottom: Raw<'static>| {
-        let mut masked = dot("Masked");
-        masked.mask = mask_data([0, 0, 1, 1], 0, 0, 20);
-        masked.channels.push((-2, vec![255]));
-        [
-            bottom,
-            Raw { name: "</Layer group>", blocks: vec![lsct(3)], ..Raw::default() },
-            dot("One"),
-            dot("Two"),
-            masked,
-            Raw { name: "Group", blocks: vec![lsct(1)], ..Raw::default() },
-        ]
-    };
-    let mut two = Raw { rect: [0, 0, 4, 4], name: "Base", ..Raw::default() }.filled([1, 2, 3, 255]);
-    two.channels[1].1[0] = 9;
-    let plain = Raw { rect: [0, 0, 4, 4], name: "Base", ..Raw::default() }.filled([1, 2, 3, 255]);
-    // five with pixels: the base, three layers and a mask; four when the base is the background
-    for (bottom, count) in [(two, 5), (plain, 4)] {
-        let bytes = raw_psd(w, h, &records(bottom), [0; 4]);
-        let opened = |cap: usize| open_within(parse(bytes.as_slice()).unwrap(), cap).map(|a| a.document);
-        let doc = opened(count).unwrap();
-        assert_eq!(doc.pixel_layer_ids().count(), count);
-        assert_eq!(opened(count - 1).err(), Some(PsdError::TooManyLayers(count - 1)));
-        assert_eq!(opened(1).err(), Some(PsdError::TooManyLayers(1)));
-    }
+    let layers: Vec<_> = (0..1_105).map(|_| dot("Layer")).collect();
+    let bytes = raw_psd(w, h, &layers, [0; 4]);
+    let opened = open_within(parse(bytes.as_slice()).unwrap()).unwrap();
+    assert_eq!(opened.document.pixel_layer_ids().count(), 1_105);
 }
 
 #[test]
@@ -1229,7 +1205,6 @@ fn read_all(bytes: &[u8]) -> u64 {
             let _ = art.pixels(id);
         }
         let _ = art.flattened();
-        assert!(art.document.pixel_layer_ids().count() <= crate::document::MOST_LAYERS);
     }
     let _ = flattened(bytes);
     counted.most()

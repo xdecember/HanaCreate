@@ -6,8 +6,10 @@ import UIKit
 /// A picture brought in as an artwork: its longest side at most this.
 private let maxPicture = 4096
 /// A PDF's pages are drawn at this resolution, the long side kept within this.
+/// Explicit default PDF import render target, dots per inch.
 private let pdfDpi: Float = 300
-private let pdfMostSide: CGFloat = 4096
+/// PDF import uses the supported canvas edge rather than a separate 4096-pixel product cap.
+private let pdfCanvasEdge: CGFloat = 16384
 /// How long a progress card shows its check, seconds.
 private let doneShown = 0.45
 /// How often a card's pie is moved on, seconds; of its pie, how much copying a file in takes, how
@@ -761,9 +763,6 @@ final class GalleryModel {
         switch outcome {
         case .imported:
             return .made(dir)
-        case let .tooManyLayers(most):
-            Gallery.store.delete(dir: dir)
-            return .said("This file has more layers than a canvas its size can hold (\(most)).")
         case .tooLarge:
             Gallery.store.delete(dir: dir)
             return .said("This file's canvas is larger than this device can hold.")
@@ -798,7 +797,7 @@ final class GalleryModel {
     }
 
     /// A PDF made into a new artwork named after its file: each page a layer, drawn on white at
-    /// `pdfDpi` (the long side kept within `pdfMostSide`) and fitted to the first page's size.
+    /// `pdfDpi` (the long side kept within `pdfCanvasEdge`) and fitted to the first page's size.
     private func bringPdf(_ copy: URL, title: String, folder: String?) -> Imported {
         guard let document = PDFDocument(url: copy), document.pageCount > 0, let first = document.page(at: 0) else {
             return .said("This PDF can't be opened.")
@@ -808,14 +807,9 @@ final class GalleryModel {
             return page.rotation % 180 == 0 ? box : CGSize(width: box.height, height: box.width)
         }
         let start = size(first)
-        let scale = min(CGFloat(pdfDpi) / 72, pdfMostSide / max(start.width, start.height, 1))
+        let scale = min(CGFloat(pdfDpi) / 72, pdfCanvasEdge / max(start.width, start.height, 1))
         let w = max((start.width * scale).rounded(), 1)
         let h = max((start.height * scale).rounded(), 1)
-        // more pages than a canvas this size holds as layers: none drawn, as none will be taken
-        let most = layersFor(width: UInt32(w), height: UInt32(h))
-        guard UInt32(document.pageCount) <= most else {
-            return .said("This PDF has more pages than a canvas its size can hold as layers (\(most)).")
-        }
         let pages = FileManager.default.temporaryDirectory.appendingPathComponent("pdf-\(UUID().uuidString)")
         try? FileManager.default.createDirectory(at: pages, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: pages) }
@@ -846,9 +840,6 @@ final class GalleryModel {
         switch outcome {
         case .imported:
             return .made(dir)
-        case let .tooManyPages(most):
-            Gallery.store.delete(dir: dir)
-            return .said("This PDF has more pages than a canvas its size can hold as layers (\(most)).")
         case .unreadable:
             Gallery.store.delete(dir: dir)
             return .said("This PDF can't be opened.")

@@ -613,55 +613,23 @@ pub fn set_gpu_texture_most(side: u32) {
     EDGE_MOST.store(side.clamp(1, MAX_CANVAS_EDGE), std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Memory the layers' pixels may take unless the device says otherwise, bytes.
-pub const LAYER_BUDGET: u64 = 2 * 1024 * 1024 * 1024;
+/// Fallback working-set ceiling for legacy CPU raster operations when a platform has not supplied
+/// an available-memory sample. It never determines document layer capacity.
+pub const DEFAULT_WORKING_MEMORY_BUDGET: u64 = 512 * 1024 * 1024;
 
-/// Memory the layers' pixels may take on this device, bytes: it sets how many layers a canvas
-/// holds.
-static BUDGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(LAYER_BUDGET);
+/// Working memory available to legacy CPU raster operations, bytes. This is an operational
+/// allocation budget, not a document or layer-count limit.
+static BUDGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(DEFAULT_WORKING_MEMORY_BUDGET);
 
-/// The most layers with pixels any canvas holds, however much memory there is: past that the
-/// layers list and each save grow slow for little use.
-pub const MOST_LAYERS: usize = 1000;
-
-/// Layers' worth of the budget kept back for the canvas's own work (the composite, a stroke, a
-/// layer being changed), as the original keeps four.
-const LAYERS_KEPT_BACK: u64 = 4;
-
-/// How many layers with pixels a canvas `width` × `height` holds on this device: what the budget
-/// holds once four layers' worth are kept back, at most [`MOST_LAYERS`], one at least.
-pub fn layer_cap_for(width: u32, height: u32) -> usize {
-    layer_cap_within(BUDGET.load(std::sync::atomic::Ordering::Relaxed), width, height)
-}
-
-/// How many layers with pixels a canvas `width` × `height` holds when they may take `budget`
-/// bytes: [`layer_room_within`], at most [`MOST_LAYERS`], one at least.
-pub fn layer_cap_within(budget: u64, width: u32, height: u32) -> usize {
-    layer_room_within(budget, width, height).clamp(1, MOST_LAYERS)
-}
-
-/// The layers of a canvas `width` × `height` that `budget` bytes hold once four layers' worth are
-/// kept back for the canvas's own work: none when it can't hold even those, so that a canvas this
-/// size can't be worked on with the memory there is.
-pub fn layer_room_within(budget: u64, width: u32, height: u32) -> usize {
-    let bytes = (u64::from(width) * u64::from(height) * 4).max(1);
-    let room = budget.saturating_sub(bytes.saturating_mul(LAYERS_KEPT_BACK));
-    usize::try_from(room / bytes).unwrap_or(usize::MAX)
-}
-
-/// [`layer_room_within`] this device's budget.
-pub fn layer_room_for(width: u32, height: u32) -> usize {
-    layer_room_within(BUDGET.load(std::sync::atomic::Ordering::Relaxed), width, height)
-}
-
-/// The memory layers may take on this device, bytes.
-pub fn layer_budget() -> u64 {
+/// The CPU raster working-set budget, bytes. It does not define document capacity.
+pub fn working_memory_budget() -> u64 {
     BUDGET.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Sets the memory layers may take on this device (256 MiB to 64 GiB).
-pub fn set_layer_budget(bytes: u64) {
-    BUDGET.store(bytes.clamp(256 << 20, 64 << 30), std::sync::atomic::Ordering::Relaxed);
+/// Sets the CPU raster working-set budget (minimum one byte). This does not change the number of
+/// layers a document can contain.
+pub fn set_working_memory_budget(bytes: u64) {
+    BUDGET.store(bytes.max(1), std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Where layers brought into a document go ([`Document::insert_copies`]).
@@ -857,14 +825,10 @@ impl Document {
         self.width
     }
 
-    /// How many layers with pixels (paint layers and masks) a canvas this size holds.
-    pub fn layer_cap(&self) -> usize {
-        layer_cap_for(self.width, self.height)
-    }
-
-    /// Whether `more` more layers with pixels fit under [`Document::layer_cap`].
+    /// Whether the layer count can be represented after adding `more` layers. Memory admission
+    /// is handled by the renderer and never rejects document structure.
     pub fn has_room(&self, more: usize) -> bool {
-        self.pixel_layer_ids().count() + more <= self.layer_cap()
+        self.pixel_layer_ids().count().checked_add(more).is_some()
     }
 
     /// The same document on a canvas of `width` × `height` (each clamped to
@@ -2454,33 +2418,9 @@ mod tests {
     }
 
     #[test]
-    fn the_layer_cap_follows_the_canvas_size() {
-        // the default 2 GiB, four layers' worth kept back: (2048 - 4 x 16) MiB / 16 MiB
-        assert_eq!(Document::new(2048, 2048).layer_cap(), 124);
-        // more than the budget kept back: one layer still
-        assert_eq!(Document::new(16384, 16384).layer_cap(), 1);
-        let d = Document::new(16384, 16384);
-        assert!(!d.has_room(1), "its one layer is all it holds");
-        // a small canvas: at most a thousand
-        assert_eq!(Document::new(100, 100).layer_cap(), MOST_LAYERS);
-    }
-
-    #[test]
-    fn the_layer_cap_is_as_measured_on_a_device_of_8_gb() {
-        // Maximum Layers on a device of 8 GB, whose layers may take 4000 MiB, as measured: 306 at
-        // 1488 x 2266, 894 at 1080 x 1080, the most (1000) at 600 x 600
-        let eight_gb = 4000u64 << 20;
-        assert_eq!(layer_cap_within(eight_gb, 1488, 2266), 306);
-        assert_eq!(layer_cap_within(eight_gb, 1080, 1080), 894);
-        assert_eq!(layer_cap_within(eight_gb, 600, 600), 1000);
-        // 6103 x 1500: 110 there, and 34 on a device of about 2.8 GB, half of it for layers
-        assert_eq!(layer_cap_within(eight_gb, 6103, 1500), 110);
-        assert_eq!(layer_cap_within(1_400_000_000, 6103, 1500), 34);
-        // no room for a layer once four are kept back: none to bring a file into, though a new
-        // canvas still counts one
-        assert_eq!(layer_room_within(2 << 30, 16384, 16384), 0);
-        assert_eq!(layer_cap_within(2 << 30, 16384, 16384), 1);
-        assert_eq!(layer_room_within(2 << 30, 8192, 8192), 4);
+    fn document_layer_addition_is_not_limited_by_canvas_size() {
+        assert!(Document::new(16_384, 16_384).has_room(1));
+        assert!(Document::new(100, 100).has_room(1));
     }
 
     #[test]

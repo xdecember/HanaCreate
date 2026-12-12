@@ -4,6 +4,11 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use hanacreate_document::{LinearRgba16, StampShape};
+use hanacreate_renderer::{
+    DeviceMemory, EvaluatedStamp, GpuBufferAdmission, GpuBufferClass, GpuStampKernel, GpuStampParams,
+    GpuTileBufferCache, GpuTilePresenter, LogicalTileSpec, TilePriority,
+};
 use procraft_core::{CanvasSession, Plugins, configure, screen_profile};
 use procraft_gpu::{Gpu, wgpu};
 use winit::event_loop::OwnedDisplayHandle;
@@ -42,6 +47,72 @@ pub struct Screen {
     /// `interface_pass`).
     misses: crate::interface_pass::Misses,
     after_frame: crate::interface_pass::AfterFrame,
+    /// A native renderer tile shown over the frame when `HANACREATE_NATIVE_TILE_PREVIEW` is set.
+    native_tile: Option<NativeTile>,
+    /// Owns the backing GPU buffers; eviction drops the actual wgpu handles.
+    native_tile_cache: Option<GpuTileBufferCache<u64>>,
+}
+
+/// One native RGBA16 tile, presented into the window's surface as a visible check of the path.
+struct NativeTile {
+    presenter: GpuTilePresenter,
+    bind_group: wgpu::BindGroup,
+    side: u32,
+}
+
+/// A 192 px native tile with one red stamp, and the presenter that draws it into `format`.
+fn make_native_tile(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    format: wgpu::TextureFormat,
+    cache: &mut GpuTileBufferCache<u64>,
+) -> Option<NativeTile> {
+    let side = 192;
+    let kernel = GpuStampKernel::new(device);
+    let tile_bytes = u64::from(side) * u64::from(side) * 8;
+    if !matches!(
+        cache.create_buffer(
+            device,
+            1,
+            tile_bytes,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            TilePriority::Visible,
+            GpuBufferClass::WorkingSet,
+        ),
+        GpuBufferAdmission::Cached { .. }
+    ) {
+        return None;
+    }
+    let tile = cache.buffer(&1, TilePriority::Visible, GpuBufferClass::WorkingSet)?;
+    queue.write_buffer(tile, 0, &vec![0u8; tile_bytes as usize]);
+    let logical = LogicalTileSpec {
+        origin_x: 0.0,
+        origin_y: 0.0,
+        width: side,
+        height: side,
+        pixels_per_logical_unit_x: 1.0,
+        pixels_per_logical_unit_y: 1.0,
+    };
+    let stamp = EvaluatedStamp {
+        center_x: f64::from(u16::try_from(side / 2).ok()?),
+        center_y: f64::from(u16::try_from(side / 2).ok()?),
+        radius: f64::from(u16::try_from(side / 3).ok()?),
+        opacity: u16::MAX,
+        color: LinearRgba16 { red: u16::MAX, green: 0, blue: 0, alpha: u16::MAX },
+        shape: StampShape::Circle,
+    };
+    let params = GpuStampParams::from_evaluated_stamp(stamp, logical);
+    let params_buffer = kernel.create_params_buffer(device, params);
+    let compute = kernel.create_bind_group(device, tile, &params_buffer);
+    let mut encoder =
+        device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("native tile preview") });
+    kernel.encode_stamp(&mut encoder, &compute, side, side);
+    queue.submit([encoder.finish()]);
+    let presenter = GpuTilePresenter::new(device, format);
+    let size = presenter.create_size_buffer(device, side, side);
+    let tile = cache.buffer(&1, TilePriority::Visible, GpuBufferClass::WorkingSet)?;
+    let bind_group = presenter.create_bind_group(device, tile, &size);
+    Some(NativeTile { presenter, bind_group, side })
 }
 
 /// A canvas drawn into a picture of its own (the surface's format), its size, and the
@@ -120,6 +191,7 @@ impl Screen {
         tried: usize,
         mut trying: impl FnMut(usize),
         wake: winit::event_loop::EventLoopProxy<()>,
+        memory: Option<DeviceMemory>,
     ) -> Result<(Screen, usize), String> {
         let count = order.len().max(1);
         let left = count.saturating_sub(tried).max(1);
@@ -130,9 +202,10 @@ impl Screen {
             let last = tries + 1 >= left;
             trying(backend);
             let started = Instant::now();
-            let made =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Screen::on(&window, display, backend, last)))
-                    .unwrap_or_else(|panic| Err(format!("panicked: {}", procraft_gpu::panic_message(panic.as_ref()))));
+            let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                Screen::on(&window, display, backend, last, memory)
+            }))
+            .unwrap_or_else(|panic| Err(format!("panicked: {}", procraft_gpu::panic_message(panic.as_ref()))));
             let name = Gpu::backend_name(backend);
             match made {
                 Ok(mut screen) => {
@@ -157,7 +230,13 @@ impl Screen {
 
     /// [`Screen::new`] on backend `backend`; one that isn't the `last` to try fails on any GPU
     /// error, a lost device or a surface it can't show.
-    fn on(window: &Arc<Window>, display: &OwnedDisplayHandle, backend: usize, last: bool) -> Result<Screen, String> {
+    fn on(
+        window: &Arc<Window>,
+        display: &OwnedDisplayHandle,
+        backend: usize,
+        last: bool,
+        memory: Option<DeviceMemory>,
+    ) -> Result<Screen, String> {
         // each stage timed in the log: on a slow driver, where a start stopped shows
         let ms = |since: Instant| since.elapsed().as_millis();
         let window = Arc::clone(window);
@@ -167,6 +246,13 @@ impl Screen {
         let surface = instance.create_surface(Arc::clone(&window)).map_err(|e| format!("the window's surface: {e}"))?;
         log::info!("the backend's instance and the window's surface made in {} ms", ms(started));
         let gpu = Gpu::for_surface(instance, &surface).map_err(|e| e.to_string())?;
+        let native_tile_cache = memory.and_then(|sample| match GpuTileBufferCache::new(sample) {
+            Ok(cache) => Some(cache),
+            Err(error) => {
+                log::warn!("GPU tile cache unavailable: {error:?}");
+                None
+            }
+        });
         procraft_core::keep_device(&gpu);
         let size = window.inner_size();
         let configured = Instant::now();
@@ -211,7 +297,27 @@ impl Screen {
             pen_touch_screen: crate::input::PenTouchScreen::default(),
             misses: crate::interface_pass::Misses::default(),
             after_frame: crate::interface_pass::AfterFrame::Fine,
+            native_tile: None,
+            native_tile_cache,
         })
+    }
+
+    /// Applies a new memory sample to actual GPU tile buffers. If the active preview allocation
+    /// is evicted, its bind group is dropped too so the underlying allocation can be reclaimed.
+    pub fn update_memory(&mut self, sample: DeviceMemory) {
+        if self.native_tile_cache.is_none() {
+            self.native_tile_cache = GpuTileBufferCache::new(sample).ok();
+            return;
+        }
+        let Some(cache) = self.native_tile_cache.as_mut() else { return };
+        match cache.update_memory(sample) {
+            Ok(evictions) => {
+                if evictions.gpu_working.contains(&1) {
+                    self.native_tile = None;
+                }
+            }
+            Err(error) => log::warn!("GPU tile cache pressure update deferred: {error:?}"),
+        }
     }
 
     /// What the app is to do after the last frame drawn: whether its interface missed (told once).
@@ -422,6 +528,17 @@ impl Screen {
             self.after_frame = self.misses.frame(false);
             return Some(MISSED_RETRY);
         };
+        if std::env::var_os("HANACREATE_NATIVE_TILE_PREVIEW").is_some() {
+            if self.native_tile.is_none() {
+                self.native_tile = self
+                    .native_tile_cache
+                    .as_mut()
+                    .and_then(|cache| make_native_tile(&self.gpu.device, &self.gpu.queue, self.format, cache));
+            }
+            if let Some(tile) = self.native_tile.as_ref() {
+                tile.presenter.encode_overlay(&mut encoder, &view, &tile.bind_group, tile.side, tile.side);
+            }
+        }
         self.after_frame = self.misses.frame(true);
         self.gpu.queue.submit(uploads.into_iter().chain([encoder.finish()]));
         self.window.pre_present_notify();

@@ -18,6 +18,8 @@ workspace = true
 procraft-core = { path = "../crates/core" }
 procraft-engine = { workspace = true }
 procraft-gpu = { workspace = true }
+hanacreate-document = { path = "../crates/hanacreate-document" }
+hanacreate-renderer = { path = "../crates/hanacreate-renderer" }
 log = { workspace = true }
 env_logger = { version = "0.11", default-features = false, features = ["auto-color"] }
 egui = { version = "0.37", features = ["default_fonts"] }

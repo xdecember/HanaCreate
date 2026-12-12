@@ -25,10 +25,7 @@ use miniz_oxide::inflate::stream::{InflateState, inflate};
 use miniz_oxide::{DataFormat, MZError, MZFlush, MZStatus};
 
 use crate::cms::{CanvasIcc, IccProfile, Space};
-use crate::document::{
-    BlendMode, Document, Layer, LayerId, LayerKind, LayerText, MAX_CANVAS_EDGE, canvas_edge_most, layer_cap_for,
-    layer_room_for,
-};
+use crate::document::{BlendMode, Document, Layer, LayerId, LayerKind, LayerText, MAX_CANVAS_EDGE, canvas_edge_most};
 use crate::native::Imported;
 use crate::profile::Profile;
 
@@ -39,11 +36,8 @@ pub enum PsdError {
     /// A kind of picture not read here (bitmap, indexed, Lab, 32 bits a channel...).
     Unsupported(&'static str),
     Damaged(&'static str),
-    /// Larger than a canvas can be on this device: its sides, or a layer's memory beyond what the
-    /// layers may take.
+    /// Canvas dimensions exceed the device's supported edge.
     TooLarge,
-    /// More layers than a canvas this size holds (it holds this many).
-    TooManyLayers(usize),
 }
 
 /// Whether `bytes` start as a PSD or PSB does.
@@ -281,30 +275,20 @@ impl<S: Source + ?Sized> PsdArtwork<'_, S> {
 pub fn open<S: Source + ?Sized>(src: &S) -> Result<PsdArtwork<'_, S>, PsdError> {
     let psd = parse(src)?;
     let (w, h) = (psd.format.width, psd.format.height);
-    // a canvas this device can't hold (its sides, or not one layer's worth of memory for it) is
-    // turned away whole, as its layers would be on opening it
+    // Canvas dimensions remain bounded, but layer count is independent of renderer residency.
     let most = canvas_edge_most();
-    if w > most || h > most || layer_room_for(w, h) == 0 {
+    if w > most || h > most {
         return Err(PsdError::TooLarge);
     }
-    open_within(psd, layer_cap_for(w, h))
+    open_within(psd)
 }
 
-/// [`open`] past the device's checks: `cap` layers with pixels at most, or none of it comes in.
-fn open_within<S: Source + ?Sized>(psd: Parsed<'_, S>, cap: usize) -> Result<PsdArtwork<'_, S>, PsdError> {
+/// Opens every valid layer. Pixel payloads remain lazy and are decoded as the renderer requests them.
+fn open_within<S: Source + ?Sized>(psd: Parsed<'_, S>) -> Result<PsdArtwork<'_, S>, PsdError> {
     let f = psd.format;
     let (w, h) = (f.width, f.height);
-    // too many layers: the whole file turned away (a bottom layer that is the background doesn't
-    // count, so only that one is looked at before)
-    let counted = plan(&psd.records, &f, false).pixels.len();
-    if counted > cap.saturating_add(1) {
-        return Err(PsdError::TooManyLayers(cap));
-    }
     let background = psd.records.first().and_then(|r| psd.uniform(r));
     let mut made = plan(&psd.records, &f, background.is_some());
-    if made.pixels.len() > cap {
-        return Err(PsdError::TooManyLayers(cap));
-    }
     // nothing to bring, or the records unread: the flattened picture
     let mut flat = None;
     if made.layers.is_empty() {

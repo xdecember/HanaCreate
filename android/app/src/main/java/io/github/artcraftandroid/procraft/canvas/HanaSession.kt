@@ -42,6 +42,18 @@ class HanaSession private constructor(
 
     private var savedDocumentRevision: Long? = alreadySavedAt
 
+    /** Releases decoded preview tiles when Android sends an explicit trim callback. */
+    fun trimMemory() {
+        runCatching { session.trimMemory() }
+            .onFailure { AppLog.w("HanaCreate", "the native tile cache could not be trimmed", it) }
+    }
+
+    /** Supplies the same platform sample used by the legacy canvas's shared Rust pressure policy. */
+    fun updateMemory(totalSystemBytes: ULong, availableSystemBytes: ULong, gpuMemoryCapBytes: ULong? = null) {
+        runCatching { session.updateMemory(totalSystemBytes, availableSystemBytes, gpuMemoryCapBytes) }
+            .onFailure { AppLog.w("HanaCreate", "the native tile cache could not update its memory budget", it) }
+    }
+
     /**
      * Writes the session's latest revision to its file and returns the new revision id. Null when
      * nothing has changed since the last save, or when the write failed.

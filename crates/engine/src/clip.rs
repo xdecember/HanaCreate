@@ -2,7 +2,7 @@ use std::{fs::File, io};
 
 use clipfile::{ClipFile, Database, PixelFormat, RasterDataState, VectorStrokeKind};
 
-use crate::document::{BlendMode, Document, Layer, LayerId, LayerKind, layer_budget, layer_room_for};
+use crate::document::{BlendMode, Document, Layer, LayerId, LayerKind, working_memory_budget};
 
 #[derive(Debug)]
 pub enum ClipError {
@@ -86,10 +86,7 @@ impl ClipArtwork {
         }
         let width = u32::try_from(width as u64).map_err(|_| ClipError::Invalid("canvas width"))?;
         let height = u32::try_from(height as u64).map_err(|_| ClipError::Invalid("canvas height"))?;
-        if width > crate::document::MAX_CANVAS_EDGE
-            || height > crate::document::MAX_CANVAS_EDGE
-            || layer_room_for(width, height) == 0
-        {
+        if width > crate::document::MAX_CANVAS_EDGE || height > crate::document::MAX_CANVAS_EDGE {
             return Err(ClipError::TooLarge);
         }
         let tree = source_document.layer_tree(canvas_id).ok_or(ClipError::Invalid("layer tree"))?;
@@ -247,8 +244,9 @@ impl ClipArtwork {
                 unsupported_layers = unsupported_layers.saturating_add(1);
             }
         }
-        let canvas_bytes = u64::from(width) * u64::from(height) * 4;
-        let raster_budget = layer_budget().saturating_sub(canvas_bytes.saturating_mul(4));
+        // Rasterize at most one source layer at a time. This budget is a per-layer allocation
+        // boundary; it does not reserve four full-canvas buffers or reject the whole document.
+        let raster_budget = working_memory_budget().min(file.limits().max_raster_bytes());
         let mut skipped_raster_layers = std::collections::BTreeSet::new();
         for (target_id, source) in &pixel_sources {
             let raster_source = match source {
@@ -262,7 +260,9 @@ impl ClipArtwork {
                     .and_then(|pixels| pixels.checked_mul(4))
                     .ok_or(ClipError::TooLarge)?;
                 if bytes > raster_budget {
-                    return Err(ClipError::TooLarge);
+                    skipped_raster_layers.insert(*target_id);
+                    unsupported_layers = unsupported_layers.saturating_add(1);
+                    continue;
                 }
                 let width = canvas.width().round() as u32;
                 let height = canvas.height().round() as u32;

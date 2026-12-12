@@ -6,7 +6,7 @@
 
 use egui::{Align2, Color32, Id, Order, Pos2, Rect, Sense, Stroke, UiBuilder, pos2, vec2};
 use procraft_core::{
-    CanvasPreset, Palettes, SRGB, cmyk_profiles, color_profiles, is_cmyk_profile, layers_for, per_inch, preset_height,
+    CanvasPreset, Palettes, SRGB, cmyk_profiles, color_profiles, is_cmyk_profile, per_inch, preset_height,
     preset_number, preset_width,
 };
 
@@ -358,12 +358,7 @@ impl CustomCanvas {
             ("Height", shown(self, Field::Height, preset_number(self.height)), mark, Some(Field::Height)),
         ];
         let second_top = first.bottom() + 24.0;
-        let p = self.preset();
-        let layers = layers_for(preset_width(p.clone()), preset_height(p)).to_string();
-        let more = [
-            ("DPI", shown(self, Field::Dpi, format!("{}", self.dpi.round() as i64)), "", Some(Field::Dpi)),
-            ("Maximum Layers", layers, "", None),
-        ];
+        let more = [("DPI", shown(self, Field::Dpi, format!("{}", self.dpi.round() as i64)), "", Some(Field::Dpi))];
         group(ui, pos2(page.left(), second_top), page.width(), 2);
         for (k, (label, value, unit, f)) in rows.into_iter().chain(more).enumerate() {
             let top = if k < 2 { first.top() } else { second_top } + (ROW + 1.0) * (k % 2) as f32;

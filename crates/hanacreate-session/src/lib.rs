@@ -8,14 +8,16 @@ use hanacreate_engine::{
 };
 pub use hanacreate_engine::{InputQueueError, PendingInput, StrokeId, StrokeInputSender, StrokeTemplate};
 use hanacreate_renderer::{
-    CpuRenderError, LogicalTileSpec, render_document_scanlines, render_standard_paint_layer_tile,
+    BudgetError, CpuRenderError, DeviceMemory, LogicalTileSpec, MemoryBudgets, RenderAdmission,
+    RendererResourceManager, TilePriority, render_document_scanlines, render_standard_paint_layer_tile,
 };
 use hanacreate_storage::{
     SqliteDocumentStore, SqliteRevision, SqliteRevisionSummary, SqliteSaveReport, StorageError, StreamObjectSource,
 };
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -30,6 +32,25 @@ pub enum SessionError {
     NoSavedRevision,
     #[error("the document has no Standard Paint layer to render")]
     NoStandardPaintLayer,
+    #[error("renderer resource budget could not be applied: {0:?}")]
+    ResourceBudget(BudgetError),
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct DecodedTileKey {
+    revision: u64,
+    layer: hanacreate_document::LayerId,
+    origin_x: u64,
+    origin_y: u64,
+    width: u32,
+    height: u32,
+    scale: u64,
+}
+
+#[derive(Default)]
+struct TileResidency {
+    manager: Option<RendererResourceManager<DecodedTileKey>>,
+    decoded_tiles: HashMap<DecodedTileKey, Arc<[u8]>>,
 }
 
 /// The independently testable native editing session used before any Android bridge is switched.
@@ -37,6 +58,7 @@ pub struct HanaCreateSession {
     engine: DocumentSession,
     input_sender: StrokeInputSender,
     input_receiver: StrokeInputReceiver,
+    tile_residency: Mutex<TileResidency>,
 }
 
 impl HanaCreateSession {
@@ -53,7 +75,7 @@ impl HanaCreateSession {
 
     fn from_engine(engine: DocumentSession) -> Self {
         let (input_sender, input_receiver) = stroke_input_channel();
-        Self { engine, input_sender, input_receiver }
+        Self { engine, input_sender, input_receiver, tile_residency: Mutex::new(TileResidency::default()) }
     }
 
     pub fn document(&self) -> &Document {
@@ -110,6 +132,101 @@ impl HanaCreateSession {
     /// when a document operation references it.
     pub fn insert_object(&mut self, bytes: Vec<u8>) -> ContentId {
         self.engine.insert_object(bytes)
+    }
+
+    /// Supplies a platform memory sample. Successful pressure updates evict real decoded tile
+    /// buffers from this session before returning; document objects and history are untouched.
+    pub fn update_memory(&self, device: DeviceMemory) -> Result<MemoryBudgets, SessionError> {
+        let mut residency = self.tile_residency.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(manager) = residency.manager.as_mut() {
+            let evictions = manager.update_memory(device).map_err(SessionError::ResourceBudget)?;
+            for key in evictions.cpu_decoded {
+                residency.decoded_tiles.remove(&key);
+            }
+            Ok(evictions.budgets)
+        } else {
+            let manager = RendererResourceManager::new(device).map_err(SessionError::ResourceBudget)?;
+            let budgets = manager.budgets();
+            residency.manager = Some(manager);
+            Ok(budgets)
+        }
+    }
+
+    /// Renders a tile and keeps its decoded RGBA16 bytes only when the shared resource manager
+    /// admits them. Eviction drops the actual Arc-backed tile; a cache miss always renders on demand.
+    pub fn render_standard_paint_tile_cached(
+        &self,
+        origin_x: f64,
+        origin_y: f64,
+        width: u32,
+        height: u32,
+        pixels_per_logical_unit: f64,
+        priority: TilePriority,
+    ) -> Result<Arc<[u8]>, SessionError> {
+        let snapshot = self.engine.render_snapshot();
+        let layer = snapshot.document.layers.first().ok_or(SessionError::NoStandardPaintLayer)?;
+        let key = DecodedTileKey {
+            revision: snapshot.document.revision,
+            layer: layer.id,
+            origin_x: origin_x.to_bits(),
+            origin_y: origin_y.to_bits(),
+            width,
+            height,
+            scale: pixels_per_logical_unit.to_bits(),
+        };
+        {
+            let mut residency = self.tile_residency.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if residency.manager.as_mut().is_some_and(|manager| manager.touch_cpu_decoded(&key, priority)) {
+                if let Some(tile) = residency.decoded_tiles.get(&key) {
+                    return Ok(Arc::clone(tile));
+                }
+            }
+        }
+
+        let bytes = Self::render_snapshot_standard_paint_tile_rgba16(
+            &snapshot,
+            origin_x,
+            origin_y,
+            width,
+            height,
+            pixels_per_logical_unit,
+        )?;
+        let tile: Arc<[u8]> = Arc::from(bytes);
+        let byte_count = u64::try_from(tile.len()).unwrap_or(u64::MAX);
+        let mut residency = self.tile_residency.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(manager) = residency.manager.as_mut() else {
+            return Ok(tile);
+        };
+        match manager.reserve_cpu_decoded(key, byte_count, priority) {
+            RenderAdmission::Cached(admission) => {
+                for evicted in admission.evicted {
+                    residency.decoded_tiles.remove(&evicted);
+                }
+                residency.decoded_tiles.insert(key, Arc::clone(&tile));
+            }
+            RenderAdmission::RenderOnDemand { .. } => {}
+        }
+        Ok(tile)
+    }
+
+    /// Releases decoded tile buffers on an explicit platform trim callback without changing the
+    /// document or forgetting the current resource budget.
+    pub fn trim_memory(&self) {
+        let mut residency = self.tile_residency.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let keys = residency.decoded_tiles.keys().copied().collect::<Vec<_>>();
+        if let Some(manager) = residency.manager.as_mut() {
+            for key in keys {
+                manager.remove_cpu_decoded(&key);
+            }
+        }
+        residency.decoded_tiles.clear();
+    }
+
+    /// Number and byte size of currently retained decoded tiles, for diagnostics and benchmarks.
+    pub fn decoded_tile_cache_stats(&self) -> (usize, u64) {
+        let residency = self.tile_residency.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let bytes = residency.decoded_tiles.values().fold(0u64, |sum, tile| sum.saturating_add(tile.len() as u64));
+        (residency.decoded_tiles.len(), bytes)
     }
 
     /// Renders one bounded Standard Paint tile as little-endian linear RGBA16 bytes.
@@ -439,6 +556,53 @@ mod tests {
             HanaCreateSession::render_snapshot_standard_paint_tile_rgba16(&published, 0.0, 0.0, 64, 64, 1.0)
                 .expect("render retained published revision");
         assert_eq!(rendered_again, published_pixels);
+    }
+
+    #[test]
+    fn decoded_tile_cache_owns_real_bytes_and_releases_them_on_pressure_eviction() {
+        let mut session = HanaCreateSession::new(document()).expect("new native session");
+        append_stroke(&mut session);
+        session
+            .update_memory(DeviceMemory {
+                total_system_bytes: 2 << 30,
+                available_system_bytes: 1 << 30,
+                gpu_memory_cap_bytes: Some(256 << 20),
+            })
+            .expect("initial memory sample");
+
+        let first = session
+            .render_standard_paint_tile_cached(0.0, 0.0, 64, 64, 1.0, TilePriority::Visible)
+            .expect("render and cache tile");
+        let second = session
+            .render_standard_paint_tile_cached(0.0, 0.0, 64, 64, 1.0, TilePriority::Visible)
+            .expect("reuse decoded tile");
+        assert!(Arc::ptr_eq(&first, &second));
+        for index in 1..500 {
+            session
+                .render_standard_paint_tile_cached(index as f64 * 64.0, 0.0, 64, 64, 1.0, TilePriority::Visible)
+                .expect("fill decoded tile cache");
+        }
+        let before_pressure = session.decoded_tile_cache_stats();
+        assert_eq!(before_pressure, (500, 500 * 64 * 64 * 8));
+
+        session
+            .update_memory(DeviceMemory {
+                total_system_bytes: 2 << 30,
+                available_system_bytes: 100 << 20,
+                gpu_memory_cap_bytes: Some(128 << 20),
+            })
+            .expect("pressure sample");
+        let after_pressure = session.decoded_tile_cache_stats();
+        assert!(after_pressure.0 < before_pressure.0);
+        assert!(after_pressure.1 < before_pressure.1);
+
+        session.trim_memory();
+        assert_eq!(session.decoded_tile_cache_stats(), (0, 0));
+
+        let rendered_after_eviction = session
+            .render_standard_paint_tile_cached(0.0, 0.0, 64, 64, 1.0, TilePriority::Visible)
+            .expect("render after eviction");
+        assert_eq!(&*rendered_after_eviction, &*first);
     }
 
     #[test]

@@ -305,9 +305,7 @@ fun CustomCanvasScreen(vm: CanvasViewModel, onMade: () -> Unit) {
                     Spacer(Modifier.height(24.dp))
                     Group {
                         SizeRow("DPI", if (field == Field.DPI && typed.isNotEmpty()) typed else "${dpi.roundToInt()}", "", field == Field.DPI) { commit(); field = Field.DPI }
-                        Line()
-                        val p = preset()
-                        SizeRow("Maximum Layers", "${vm.layersFor(p.width, p.height)}", "", false) {}
+
                     }
                 }
                 1 -> {

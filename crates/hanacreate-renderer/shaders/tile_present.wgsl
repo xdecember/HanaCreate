@@ -21,8 +21,11 @@ fn present_vs(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32>
 
 @fragment
 fn present_fs(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let x = min(u32(position.x), tile.size.x - 1u);
-    let y = min(u32(position.y), tile.size.y - 1u);
+    let x = u32(position.x);
+    let y = u32(position.y);
+    if (x >= tile.size.x || y >= tile.size.y) {
+        return vec4<f32>(0.0);
+    }
     let block = pixels[y * tile.size.x + x];
     let red = f32(block.x & 0xffffu) / 65535.0;
     let green = f32(block.x >> 16u) / 65535.0;

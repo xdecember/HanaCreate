@@ -194,6 +194,33 @@ fn memory_total() -> Option<u64> {
     Some(kb * 1024).filter(|&b| b > 0)
 }
 
+/// Currently available physical memory, bytes; none if the system doesn't say.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn memory_available() -> Option<u64> {
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut status = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    // SAFETY: `status` is a MEMORYSTATUSEX with its length set, as the call asks.
+    unsafe { GlobalMemoryStatusEx(&mut status) }.ok()?;
+    Some(status.ullAvailPhys).filter(|&bytes| bytes > 0)
+}
+
+/// macOS's public process-memory API is not available through this target's Rust dependencies;
+/// use a conservative fraction of physical memory as a startup fallback.
+#[cfg(target_os = "macos")]
+fn memory_available() -> Option<u64> {
+    memory_total().map(|bytes| bytes / 4).filter(|&bytes| bytes > 0)
+}
+
+/// Linux reports MemAvailable, which includes reclaimable page cache and is more useful than free.
+#[cfg(not(any(windows, target_os = "macos")))]
+fn memory_available() -> Option<u64> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let line = meminfo.lines().find_map(|line| line.strip_prefix("MemAvailable:"))?;
+    let kb: u64 = line.trim().strip_suffix("kB")?.trim().parse().ok()?;
+    Some(kb.checked_mul(1024)?).filter(|&bytes| bytes > 0)
+}
+
 /// How long an artwork opens before it says so, as the tablet's.
 const SLOW_OPENING: Duration = Duration::from_millis(500);
 
@@ -266,13 +293,10 @@ fn main() {
     // artworks being opened, noted until they show: one the app ended while opening is asked about
     // when next picked, not opened at once into the same end
     procraft_core::set_open_marks_file(files::app_dir().join("opening.txt").to_string_lossy().into_owned());
-    // the layers may take half the computer's memory, as on the tablet (so how many a canvas holds
-    // grows with it), their textures up to 2 GiB of it; the composite is made around the layers
-    // not being worked on, so a frame composites only those
-    if let Some(total) = memory_total() {
-        procraft_core::set_layer_budget(total / 2);
+    // Use the same pressure policy as Android and iOS; no memory sample defines layer capacity.
+    if let (Some(total), Some(available)) = (memory_total(), memory_available()) {
+        procraft_core::update_device_memory_sample(total, available, None);
     }
-    procraft_core::set_resident_budget(LAYERS_ON_GPU);
     let event_loop = match EventLoop::new() {
         Ok(l) => l,
         Err(e) => {
@@ -294,6 +318,7 @@ fn main() {
         wake: event_loop.create_proxy(),
         started: Instant::now(),
         last_frame: Instant::now(),
+        last_memory_sample: Instant::now(),
         input_frame: false,
         gap: Duration::from_millis(15),
         again: None,
@@ -352,6 +377,8 @@ struct App {
     /// When the last frame was drawn, and when another is wanted (the canvas or the interface still
     /// moving, or a hold to be timed).
     last_frame: Instant,
+    /// Re-sample system memory periodically; mobile platforms additionally deliver pressure callbacks.
+    last_memory_sample: Instant,
     again: Option<Instant>,
     /// Input came that wants a frame sooner than the screen shows another after the last (see
     /// [`frame_gap`]): drawn once it does. And that gap, as the last frame found it.
@@ -498,25 +525,42 @@ impl ApplicationHandler for App {
         startup::watch_start(self.wake.clone());
         let tried = startup::gpu_tried();
         let display = event_loop.owned_display_handle();
-        let screen = match Screen::new(window, &display, order, from, tried, startup::gpu_trying, self.wake.clone()) {
-            Ok((s, backend)) => {
-                startup::gpu_made(backend);
-                // on OpenGL, whether the drivers gave it the GPU Direct3D 12 would draw with
-                startup::gpu_drawing(&s.gpu.adapter.get_info());
-                // the layers' room on the GPU, by whether its memory is the computer's (before any
-                // canvas is made)
-                let layers = layers_on_gpu(s.gpu.shares_memory(), memory_total());
-                log::info!("the layers' textures may take {} MB on the GPU", layers >> 20);
-                procraft_core::set_resident_budget(layers);
-                s
-            }
-            Err(e) => {
-                log::error!("no GPU for the window:\n{e}");
-                files::tell("HanaCreate can't draw", &startup::no_gpu_text(&e));
-                event_loop.exit();
-                return;
-            }
+        let memory = match (memory_total(), memory_available()) {
+            (Some(total_system_bytes), Some(available_system_bytes)) => Some(hanacreate_renderer::DeviceMemory {
+                total_system_bytes,
+                available_system_bytes,
+                gpu_memory_cap_bytes: None,
+            }),
+            _ => None,
         };
+        let screen =
+            match Screen::new(window, &display, order, from, tried, startup::gpu_trying, self.wake.clone(), memory) {
+                Ok((mut s, backend)) => {
+                    startup::gpu_made(backend);
+                    // on OpenGL, whether the drivers gave it the GPU Direct3D 12 would draw with
+                    startup::gpu_drawing(&s.gpu.adapter.get_info());
+                    // the layers' room on the GPU, by whether its memory is the computer's (before any
+                    // canvas is made)
+                    let gpu_cap = layers_on_gpu(s.gpu.shares_memory(), memory_total());
+                    log::info!("the GPU memory cap for renderer work is {} MB", gpu_cap >> 20);
+                    if let (Some(total), Some(available)) = (memory_total(), memory_available()) {
+                        let sample = hanacreate_renderer::DeviceMemory {
+                            total_system_bytes: total,
+                            available_system_bytes: available,
+                            gpu_memory_cap_bytes: Some(gpu_cap),
+                        };
+                        procraft_core::update_device_memory_sample(total, available, Some(gpu_cap));
+                        s.update_memory(sample);
+                    }
+                    s
+                }
+                Err(e) => {
+                    log::error!("no GPU for the window:\n{e}");
+                    files::tell("HanaCreate can't draw", &startup::no_gpu_text(&e));
+                    event_loop.exit();
+                    return;
+                }
+            };
         // Screen Size's artwork is the screen's size
         self.gallery.screen_px = screen
             .window
@@ -674,6 +718,21 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.last_memory_sample.elapsed() >= Duration::from_secs(5) {
+            if let (Some(total), Some(available)) = (memory_total(), memory_available()) {
+                let gpu_cap = self.screen.as_ref().map(|screen| layers_on_gpu(screen.gpu.shares_memory(), Some(total)));
+                let sample = hanacreate_renderer::DeviceMemory {
+                    total_system_bytes: total,
+                    available_system_bytes: available,
+                    gpu_memory_cap_bytes: gpu_cap,
+                };
+                if let Some(screen) = self.screen.as_mut() {
+                    screen.update_memory(sample);
+                }
+                procraft_core::update_device_memory_sample(total, available, gpu_cap);
+            }
+            self.last_memory_sample = Instant::now();
+        }
         // files opened from the Finder meanwhile come in as files dropped on the window do
         #[cfg(target_os = "macos")]
         {
@@ -721,7 +780,9 @@ impl ApplicationHandler for App {
         let Some(session) = self.session.as_ref() else {
             // the gallery: only the interface's own wants, and input's once a refresh
             let input = self.input_frame.then(|| self.last_frame + self.gap);
-            match [self.again, input].into_iter().flatten().min() {
+            let memory_due = self.last_memory_sample + Duration::from_secs(5);
+            let due = [self.again, input, Some(memory_due)].into_iter().flatten().min();
+            match due {
                 Some(due) if Instant::now() >= due => screen.window.request_redraw(),
                 Some(due) => {
                     event_loop.set_control_flow(ControlFlow::WaitUntil(due));
@@ -752,6 +813,8 @@ impl ApplicationHandler for App {
                 deadline = Some(deadline.map_or(due, |d| d.min(due)));
             }
         }
+        let memory_due = self.last_memory_sample + Duration::from_secs(5);
+        deadline = Some(deadline.map_or(memory_due, |due| due.min(memory_due)));
         event_loop.set_control_flow(deadline.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 }
