@@ -39,10 +39,12 @@ owns document lifetime.
 
 ## Known limits / next steps
 
-1. The dependency fingerprint currently decodes each stroke payload to compute bounds on lookup.
-   Persisted per-operation bounds or a session-owned spatial index should remove this repeated work.
-2. The CPU renderer still evaluates every stroke when it renders a cache miss. The same spatial
-   index should feed both dependency lookup and candidate selection so off-tile strokes are skipped.
+1. Dependency lookup and a cache-miss render currently decode the operation payloads separately.
+   A session-owned index should decode each immutable stroke once per document revision and retain
+   only its content ID and conservative bounds.
+2. The CPU renderer now rasterizes only strokes whose bounds intersect the requested tile, but it
+   still scans and decodes the operation stream to find those candidates. The same spatial index
+   should feed dependency lookup and rendering so off-tile payloads are not decoded per tile.
 3. The current native session renders the first Standard Paint layer in isolation. A production
    compositor must add group/layer/mask/blend dependencies, color transforms, and child tile
    dependencies before its output can replace the application canvas.

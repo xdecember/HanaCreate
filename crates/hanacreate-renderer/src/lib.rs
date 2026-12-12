@@ -1073,12 +1073,7 @@ pub fn standard_paint_tile_dependency(
     hash.update(tile.pixels_per_logical_unit_x.to_bits().to_le_bytes());
     hash.update(tile.pixels_per_logical_unit_y.to_bits().to_le_bytes());
 
-    let min_x = tile.origin_x - 1.0 / tile.pixels_per_logical_unit_x;
-    let min_y = tile.origin_y - 1.0 / tile.pixels_per_logical_unit_y;
-    let max_x =
-        tile.origin_x + f64::from(tile.width) / tile.pixels_per_logical_unit_x + 1.0 / tile.pixels_per_logical_unit_x;
-    let max_y =
-        tile.origin_y + f64::from(tile.height) / tile.pixels_per_logical_unit_y + 1.0 / tile.pixels_per_logical_unit_y;
+    let (min_x, min_y, max_x, max_y) = tile_logical_bounds(tile)?;
 
     for operation in &content.operations {
         match &operation.kind {
@@ -1106,6 +1101,53 @@ pub fn standard_paint_tile_dependency(
         }
     }
     Ok(hash.finalize().into())
+}
+
+fn tile_logical_bounds(tile: LogicalTileSpec) -> Result<(f64, f64, f64, f64), CpuRenderError> {
+    if tile.width == 0
+        || tile.height == 0
+        || !tile.origin_x.is_finite()
+        || !tile.origin_y.is_finite()
+        || !tile.pixels_per_logical_unit_x.is_finite()
+        || !tile.pixels_per_logical_unit_y.is_finite()
+        || tile.pixels_per_logical_unit_x <= 0.0
+        || tile.pixels_per_logical_unit_y <= 0.0
+    {
+        return Err(CpuRenderError::InvalidTile);
+    }
+    let margin_x = 1.0 / tile.pixels_per_logical_unit_x;
+    let margin_y = 1.0 / tile.pixels_per_logical_unit_y;
+    Ok((
+        tile.origin_x - margin_x,
+        tile.origin_y - margin_y,
+        tile.origin_x + f64::from(tile.width) / tile.pixels_per_logical_unit_x + margin_x,
+        tile.origin_y + f64::from(tile.height) / tile.pixels_per_logical_unit_y + margin_y,
+    ))
+}
+
+fn resolve_standard_paint_strokes_for_tile(
+    content: &StandardPaintContent,
+    objects: &std::collections::BTreeMap<[u8; 32], std::sync::Arc<[u8]>>,
+    tile: LogicalTileSpec,
+) -> Result<Vec<ProceduralStroke>, CpuRenderError> {
+    let (min_x, min_y, max_x, max_y) = tile_logical_bounds(tile)?;
+    let mut strokes = Vec::new();
+    for operation in &content.operations {
+        match &operation.kind {
+            StandardPaintOperationKind::ProceduralStroke { payload } => {
+                let bytes = objects.get(payload.digest()).ok_or(CpuRenderError::MissingStrokePayload(*payload))?;
+                let stroke = ProceduralStroke::decode_payload(bytes)
+                    .map_err(|_| CpuRenderError::InvalidStrokePayload(*payload))?;
+                if stroke_intersects_bounds(&stroke, min_x, min_y, max_x, max_y) {
+                    strokes.push(stroke);
+                }
+            }
+            StandardPaintOperationKind::PixelEffect(effect) => {
+                return Err(CpuRenderError::PixelEffectRequiresRasterBackend(effect.output_checkpoint));
+            }
+        }
+    }
+    Ok(strokes)
 }
 
 fn stroke_intersects_bounds(stroke: &ProceduralStroke, min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> bool {
@@ -1150,7 +1192,7 @@ pub fn render_standard_paint_layer_tile(
     let LayerContent::StandardPaint(content) = &layer.content else {
         return Err(CpuRenderError::WrongLayerContent);
     };
-    let strokes = resolve_standard_paint_strokes(content, objects)?;
+    let strokes = resolve_standard_paint_strokes_for_tile(content, objects, tile)?;
     let mut layer_pixels = render_evaluated_stamps(&[], tile)?;
     for stroke in &strokes {
         let stroke_tile = render_procedural_stroke(stroke, tile)?;
@@ -2095,6 +2137,46 @@ mod procedural_tests {
 
         assert!(!stroke_intersects_bounds(&circle, 21.0, 15.0, 22.0, 17.0));
         assert!(stroke_intersects_bounds(&square, 21.0, 15.0, 22.0, 17.0));
+    }
+
+    #[test]
+    fn tile_renderer_does_not_evaluate_strokes_outside_the_requested_tile() {
+        use hanacreate_document::{
+            ContentId, DigestAlgorithm, Layer, StandardPaintOperation, StandardPaintOperationKind,
+        };
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        let mut distant = stroke();
+        distant.samples[0].x = Fixed::from_integer(128).expect("distant x");
+        distant.samples[0].y = Fixed::from_integer(128).expect("distant y");
+        let bytes = distant.encode_payload().expect("stroke payload");
+        let id = ContentId::new(DigestAlgorithm::Sha256, [31; 32]);
+        let mut objects = BTreeMap::new();
+        objects.insert(*id.digest(), Arc::<[u8]>::from(bytes));
+        let mut layer = Layer::standard(hanacreate_document::LayerId::from_bytes([31; 16]), "Ink");
+        let LayerContent::StandardPaint(content) = &mut layer.content else {
+            panic!("expected Standard Paint");
+        };
+        content
+            .operations
+            .push(StandardPaintOperation { kind: StandardPaintOperationKind::ProceduralStroke { payload: id } });
+        let tile = LogicalTileSpec {
+            origin_x: 0.0,
+            origin_y: 0.0,
+            width: 32,
+            height: 32,
+            pixels_per_logical_unit_x: 1.0,
+            pixels_per_logical_unit_y: 1.0,
+        };
+
+        assert!(
+            resolve_standard_paint_strokes_for_tile(content, &objects, tile)
+                .expect("resolve tile-local strokes")
+                .is_empty()
+        );
+        let rendered = render_standard_paint_layer_tile(&layer, &objects, tile).expect("render empty tile");
+        assert!(rendered.pixels.iter().all(|pixel| pixel.alpha == 0));
     }
 
     #[test]
