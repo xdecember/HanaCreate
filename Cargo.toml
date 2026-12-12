@@ -12,6 +12,7 @@ members = [
     "crates/hanacreate-storage",
     "android/bindgen",
     "desktop",
+    "tools/verify",
 ]
 # HanaVeronica stays its own workspace and is consumed as a pinned snapshot, never as a member.
 exclude = ["vendor/hanaveronica"]

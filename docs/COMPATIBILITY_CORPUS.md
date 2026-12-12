@@ -28,7 +28,9 @@ Samples still needed before these claims can be made:
 
 The Clip Studio Paint Android package (`Databases/base.apk`, Galaxy Store build) is evidence of app
 behaviour and shipped strings. It is not format evidence. `.clip` layout questions are answered
-from documents, not from the 195 MB native library.
+from documents, not from the 195 MB native library. The package identity, member hashes and
+findings are recorded by `tools/clipstudio/` and verified against `tools/clipstudio/fixtures.json`;
+see [`CLIPSTUDIO_ANDROID_EVIDENCE.md`](CLIPSTUDIO_ANDROID_EVIDENCE.md).
 
 ## Procreate
 
@@ -38,7 +40,10 @@ The Procreate 5.4.8 IPA supplies a brush and texture corpus. See
 | Asset | Count | Use |
 |---|---|---|
 | `.brush` presets | 394 | Import fixtures for brush parameters and archived brush curves. |
-| Brush texture files | 1097 | Grain, shape and roll parameter coverage. |
+| Brush texture files | 1097 | Grain, shape and roll parameter coverage. Each file has a recorded SHA-256 that the streaming verifier checks. |
+
+The manifest also covers the executable, the four Mach-O binaries, the plists, the compiled asset
+catalogs and the localizations, so one verify run checks 1.1 GB of app bytes.
 
 No `.procreate` document sample exists yet. The container, tile and time-lapse layout is therefore
 unverified, even though the executable is readable and contains the expected markers.

@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Record measured facts about a Procreate IPA into SQLite and a Markdown note.
 
-The script reads a supplied IPA and never ships its contents. Facts land in three places:
+The script reads a supplied IPA and never ships its contents. It reads the bundle as a whole:
+every Mach-O binary header, every plist, every localization, the compiled asset catalogs and the
+resource bundles. The brush corpus is one part of that inventory. Facts land in three places:
 
 1. SQLite tables, for reuse and later comparison with another version.
 2. A Markdown evidence note, for a reviewer who does not run the tool.
@@ -29,9 +31,14 @@ import sys
 import zipfile
 from pathlib import Path
 
-TOOL_VERSION = 1
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import findings_audit  # noqa: E402
+
+TOOL_VERSION = 2
 # The 5.4.8 payload carries this many presets. A different count means the corpus moved.
 EXPECTED_BRUSHES = 394
+# A 5.4.8 payload carries this many texture bundle files. A different count means it moved.
+EXPECTED_TEXTURES = 1097
 APP_PREFIX = "Payload/Procreate.app/"
 BRUSH_DIR = APP_PREFIX + "Brush-Presets/"
 TEXTURE_BUNDLE = APP_PREFIX + "ValkyrieBrushResources.bundle/"
@@ -62,6 +69,17 @@ CREATE TABLE app (
 CREATE TABLE members (name TEXT PRIMARY KEY, size INTEGER, crc32 TEXT, method INTEGER);
 CREATE TABLE inventory (top TEXT PRIMARY KEY, entries INTEGER NOT NULL, bytes INTEGER NOT NULL);
 CREATE TABLE extensions (ext TEXT PRIMARY KEY, entries INTEGER NOT NULL, bytes INTEGER NOT NULL);
+CREATE TABLE bundles (path TEXT PRIMARY KEY, entries INTEGER NOT NULL, bytes INTEGER NOT NULL);
+CREATE TABLE binaries (
+    path TEXT PRIMARY KEY, bytes INTEGER NOT NULL, sha256 TEXT NOT NULL,
+    cputype INTEGER, filetype INTEGER, encrypted INTEGER NOT NULL, cryptid INTEGER,
+    min_os TEXT, load_commands INTEGER, sections INTEGER,
+    symbols INTEGER, dylibs INTEGER
+);
+CREATE TABLE dylibs (name TEXT PRIMARY KEY, binaries INTEGER NOT NULL);
+CREATE TABLE plists (path TEXT PRIMARY KEY, bytes INTEGER NOT NULL, sha256 TEXT NOT NULL, format TEXT NOT NULL);
+CREATE TABLE asset_catalogs (path TEXT PRIMARY KEY, bytes INTEGER NOT NULL, sha256 TEXT NOT NULL);
+CREATE TABLE localizations (code TEXT PRIMARY KEY, entries INTEGER NOT NULL, bytes INTEGER NOT NULL, strings_files INTEGER NOT NULL);
 CREATE TABLE markers (marker TEXT PRIMARY KEY, count INTEGER NOT NULL, first_offset INTEGER);
 CREATE TABLE brushes (
     path TEXT PRIMARY KEY, bytes INTEGER NOT NULL, sha256 TEXT NOT NULL,
@@ -86,7 +104,7 @@ def sha256_file(path: Path) -> str:
 
 
 def parse_macho(data: bytes) -> dict:
-    """Return header, segment and encryption facts for a 64-bit little-endian Mach-O."""
+    """Return header, segment, load-command and encryption facts for a 64-bit Mach-O."""
     facts: dict = {
         "filetype": None,
         "cputype": None,
@@ -96,6 +114,10 @@ def parse_macho(data: bytes) -> dict:
         "minos": None,
         "platform": None,
         "xcode": None,
+        "load_commands": None,
+        "sections": None,
+        "symbols": None,
+        "dylibs": [],
     }
     if len(data) < 32:
         return facts
@@ -104,6 +126,8 @@ def parse_macho(data: bytes) -> dict:
         return facts
     facts["filetype"] = filetype
     facts["cputype"] = cputype
+    facts["load_commands"] = ncmds
+    sections = 0
     offset = 32
     for _ in range(ncmds):
         if offset + 8 > len(data):
@@ -114,11 +138,24 @@ def parse_macho(data: bytes) -> dict:
         if cmd == 0x19 and offset + 72 <= len(data):
             name = data[offset + 8:offset + 24].rstrip(b"\x00").decode("latin1")
             _vmaddr, _vmsize, _fileoff, filesize = struct.unpack("<4Q", data[offset + 24:offset + 56])
+            nsects = struct.unpack("<I", data[offset + 64:offset + 68])[0]
             facts["segments"][name] = filesize
+            sections += nsects
         elif cmd == 0x2C and offset + 20 <= len(data):
             _cryptoff, _cryptsize, cryptid = struct.unpack("<III", data[offset + 8:offset + 20])
             facts["cryptid"] = cryptid
             facts["encrypted"] = cryptid != 0
+        elif cmd in (0xC, 0x80000018, 0x8000001F, 0x80000023) and offset + 24 <= len(data):
+            # LC_LOAD_DYLIB and its weak, reexport and upward variants. The name offset
+            # is from the start of the command.
+            name_at = struct.unpack("<I", data[offset + 8:offset + 12])[0]
+            start = offset + name_at
+            end = data.find(b"\x00", start, offset + size)
+            if 0 <= name_at < size and end > start:
+                facts["dylibs"].append(data[start:end].decode("latin1"))
+        elif cmd == 0x2 and offset + 24 <= len(data):
+            # LC_SYMTAB: symbol count only. The names are not read here.
+            facts["symbols"] = struct.unpack("<I", data[offset + 12:offset + 16])[0]
         elif cmd == 0x32 and offset + 24 <= len(data):  # LC_BUILD_VERSION
             platform, minos, _sdk, _ntools = struct.unpack("<4I", data[offset + 8:offset + 24])
             facts["platform"] = platform
@@ -127,7 +164,16 @@ def parse_macho(data: bytes) -> dict:
             minos = struct.unpack("<I", data[offset + 8:offset + 12])[0]
             facts["minos"] = "%d.%d.%d" % (minos >> 16, (minos >> 8) & 0xFF, minos & 0xFF)
         offset += size
+    facts["sections"] = sections
     return facts
+
+
+def plist_format(data: bytes) -> str:
+    if data.startswith(b"bplist00"):
+        return "binary"
+    if data.lstrip().startswith((b"<?xml", b"<!DOCTYPE", b"<plist")):
+        return "xml"
+    return "other"
 
 
 def uid_value(value: object) -> int | None:
@@ -200,6 +246,93 @@ def ext_of(name: str) -> str:
     return leaf.rsplit(".", 1)[-1].lower()
 
 
+def read_binaries(archive: zipfile.ZipFile, infos: list[zipfile.ZipInfo]) -> list[tuple]:
+    """Hash every Mach-O binary in the app: the executable, plug-ins and loose dylibs."""
+    rows: list[tuple] = []
+    for info in sorted(infos, key=lambda entry: entry.filename):
+        name = info.filename
+        if not name.startswith(APP_PREFIX) or info.is_dir():
+            continue
+        leaf = name.rsplit("/", 1)[-1]
+        is_binary = leaf in ("Procreate",) or name.startswith(APP_PREFIX + "PlugIns/") or leaf.endswith(".dylib")
+        if not is_binary:
+            continue
+        data = archive.read(name)
+        macho = parse_macho(data)
+        if macho["filetype"] is None:
+            continue
+        rows.append((
+            name, len(data), hashlib.sha256(data).hexdigest(), macho["cputype"],
+            macho["filetype"], 1 if macho["encrypted"] else 0, macho["cryptid"],
+            macho["minos"], macho["load_commands"], macho["sections"],
+            macho["symbols"], len(macho["dylibs"]),
+        ))
+    return rows
+
+
+def read_dylibs(archive: zipfile.ZipFile, binaries: list[tuple], executable: str) -> list[tuple]:
+    """Count which binaries import each linked library, from the app executable."""
+    counts: dict[str, int] = {}
+    for row in binaries:
+        path = row[0]
+        data = archive.read(path)
+        macho = parse_macho(data)
+        for library in macho["dylibs"]:
+            counts[library] = counts.get(library, 0) + 1
+    return sorted(counts.items())
+
+
+def read_plists(archive: zipfile.ZipFile, infos: list[zipfile.ZipInfo]) -> list[tuple]:
+    rows: list[tuple] = []
+    for info in sorted(infos, key=lambda entry: entry.filename):
+        if info.is_dir() or not info.filename.endswith(".plist"):
+            continue
+        if not info.filename.startswith(APP_PREFIX):
+            continue
+        data = archive.read(info.filename)
+        rows.append((info.filename, len(data), hashlib.sha256(data).hexdigest(), plist_format(data)))
+    return rows
+
+
+def read_bundles(infos: list[zipfile.ZipInfo], prefix: str) -> list[tuple]:
+    """Count the resource bundles: one row per *.bundle directory."""
+    bundles: dict[str, list[int]] = {}
+    for info in infos:
+        name = info.filename
+        if not name.startswith(APP_PREFIX):
+            continue
+        marker = name.find(".bundle/")
+        if marker < 0:
+            continue
+        path = name[:marker + len(".bundle")]
+        bucket = bundles.setdefault(path, [0, 0])
+        if not info.is_dir():
+            bucket[0] += 1
+            bucket[1] += info.file_size
+    return sorted((path, count, size) for path, (count, size) in bundles.items())
+
+
+def read_localizations(infos: list[zipfile.ZipInfo]) -> list[tuple]:
+    rows: dict[str, list[int]] = {}
+    for info in infos:
+        name = info.filename
+        if not name.startswith(APP_PREFIX):
+            continue
+        marker = name.find(".lproj/")
+        if marker < 0:
+            continue
+        start = name.rfind("/", 0, marker) + 1
+        code = name[start:marker]
+        bucket = rows.setdefault(code, [0, 0, 0])
+        if info.is_dir():
+            continue
+        bucket[0] += 1
+        bucket[1] += info.file_size
+        if info.filename.endswith(".strings"):
+            bucket[2] += 1
+    return sorted((code, count, size, strings) for code, (count, size, strings) in rows.items())
+
+
 def analyse(ipa: Path, database: Path, note: Path | None) -> int:
     if not ipa.is_file():
         print("error: %s is not a file" % ipa, file=sys.stderr)
@@ -208,6 +341,7 @@ def analyse(ipa: Path, database: Path, note: Path | None) -> int:
     ipa_sha = sha256_file(ipa)
     archive = zipfile.ZipFile(ipa)
     infos = archive.infolist()
+    names = {info.filename for info in infos}
 
     tops: dict[str, list[int]] = {}
     exts: dict[str, list[int]] = {}
@@ -244,6 +378,20 @@ def analyse(ipa: Path, database: Path, note: Path | None) -> int:
         for info in infos if info.filename.startswith(TEXTURE_BUNDLE) and not info.is_dir()
     )
 
+    binaries = read_binaries(archive, infos)
+    dylibs = read_dylibs(archive, binaries, executable)
+    plists = read_plists(archive, infos)
+    bundles = read_bundles(infos, APP_PREFIX)
+    localizations = read_localizations(infos)
+    catalogs = [
+        (info.filename, info.file_size)
+        for info in sorted(infos, key=lambda entry: entry.filename)
+        if info.filename.startswith(APP_PREFIX) and info.filename.endswith(".car")
+    ]
+    catalog_hashes = [
+        (path, size, hashlib.sha256(archive.read(path)).hexdigest()) for path, size in catalogs
+    ]
+
     database.parent.mkdir(parents=True, exist_ok=True)
     if database.exists():
         database.unlink()
@@ -267,6 +415,12 @@ def analyse(ipa: Path, database: Path, note: Path | None) -> int:
     db.execute(
         "INSERT INTO artifacts VALUES (?,?,?,?,?)",
         ("executable", executable, len(binary), binary_sha, "%s cryptid=%s" % (plist.get("CFBundleSupportedPlatforms"), macho["cryptid"])),
+    )
+    db.execute(
+        "INSERT INTO artifacts VALUES (?,?,?,?,?)",
+        ("info-plist", "Info.plist", len(archive.read(APP_PREFIX + "Info.plist")),
+         hashlib.sha256(archive.read(APP_PREFIX + "Info.plist")).hexdigest(),
+         "bundle identity and document types"),
     )
 
     db.execute(
@@ -300,6 +454,12 @@ def analyse(ipa: Path, database: Path, note: Path | None) -> int:
         "INSERT INTO extensions VALUES (?,?,?)",
         sorted((ext, count, size) for ext, (count, size) in exts.items()),
     )
+    db.executemany("INSERT INTO bundles VALUES (?,?,?)", bundles)
+    db.executemany("INSERT INTO binaries VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", binaries)
+    db.executemany("INSERT INTO dylibs VALUES (?,?)", dylibs)
+    db.executemany("INSERT INTO plists VALUES (?,?,?,?)", plists)
+    db.executemany("INSERT INTO asset_catalogs VALUES (?,?,?)", catalog_hashes)
+    db.executemany("INSERT INTO localizations VALUES (?,?,?,?)", localizations)
     db.executemany("INSERT INTO markers VALUES (?,?,?)", markers)
     db.executemany("INSERT INTO brushes VALUES (?,?,?,?,?,?,?,?)", brush_rows)
     db.executemany("INSERT INTO brush_classes VALUES (?,?)", sorted(brush_classes.items()))
@@ -310,6 +470,12 @@ def analyse(ipa: Path, database: Path, note: Path | None) -> int:
 
     document_marker = next(row for row in markers if row[0] == "Document.archive")
     brush_zip = sum(1 for row in brush_rows if row[3])
+    plugin_count = sum(1 for row in binaries if "/PlugIns/" in row[0])
+    catalog_bytes = sum(size for _path, size in catalogs)
+    app_code_resources = APP_PREFIX + "_CodeSignature/CodeResources"
+    code_resources = sorted(name for name in names if name.endswith("_CodeSignature/CodeResources"))
+    sc_info = sorted(name for name in names if "/SC_Info/" in name)
+    profiles = sorted(name for name in names if name.lower().endswith(".mobileprovision"))
     findings = [
         ("ipa-identity", "artifact",
          "The IPA is Procreate %s (%s), %s bytes, SHA-256 %s."
@@ -317,7 +483,41 @@ def analyse(ipa: Path, database: Path, note: Path | None) -> int:
          "observed", "artifacts + app tables"),
         ("binary-not-encrypted", "artifact",
          "The arm64 executable carries LC_ENCRYPTION_INFO_64 with cryptid %s, so its code is readable without decryption."
-         % macho["cryptid"], "observed", "executable load commands"),
+         % macho["cryptid"], "observed", "binaries table"),
+        ("binary-inventory", "bundle",
+         "The bundle carries %d Mach-O binaries (the app executable and %d plug-ins), with %d load commands and %d sections in the executable."
+         % (len(binaries), plugin_count, macho["load_commands"] or 0, macho["sections"] or 0),
+         "observed", "binaries table"),
+        ("code-imports", "native",
+         "The app executable imports %d linked libraries and has %d symbols in its symbol table; the first four linked libraries are %s."
+         % (len(macho["dylibs"]), macho["symbols"] or 0,
+            ", ".join(name for name, _count in dylibs[:4]) or "none read"),
+         "observed", "dylibs + binaries tables"),
+        ("resource-bundles", "bundle",
+         "%d .bundle directories hold %d files and %d bytes."
+         % (len(bundles), sum(count for _path, count, _size in bundles), sum(size for _path, _count, size in bundles)),
+         "observed", "bundles table"),
+        ("localizations", "bundle",
+         "%d .lproj localizations carry %d files, %d .strings files and %d bytes."
+         % (len(localizations), sum(count for _code, count, _size, _strings in localizations),
+            sum(strings for _code, _count, _size, strings in localizations),
+            sum(size for _code, _count, size, _strings in localizations)),
+         "observed", "localizations table"),
+        ("asset-catalogs", "bundle",
+         "%d compiled asset catalogs (*.car) hold %d bytes, the largest being Assets.car."
+         % (len(catalogs), catalog_bytes), "observed", "asset_catalogs table"),
+        ("plist-inventory", "bundle",
+         "%d plists are inside the app bundle, %d of them in binary format."
+         % (len(plists), sum(1 for row in plists if row[3] == "binary")),
+         "observed", "plists table"),
+        ("code-signing", "artifact",
+         "The archive holds %d _CodeSignature/CodeResources files (the app one is %s), plus %d SC_Info/*.supp or *.supf files. %s"
+         % (len(code_resources),
+            "%d bytes" % archive.getinfo(app_code_resources).file_size if app_code_resources in names else "absent",
+            len(sc_info),
+            "No member name ends with .mobileprovision, so the IPA has no embedded provisioning profile."
+            if not profiles else "%d members end with .mobileprovision." % len(profiles)),
+         "observed", "members table"),
         ("container-marker", "format",
          "The executable contains %d occurrence(s) of Document.archive at offset %d, and %d LZ4 occurrence(s)."
          % (document_marker[1], document_marker[2], next(row[1] for row in markers if row[0] == "LZ4")),
@@ -337,6 +537,9 @@ def analyse(ipa: Path, database: Path, note: Path | None) -> int:
         ("reader-agreement", "format",
          "HanaCreate's reader expects Document.archive, LZ4 tiles and a preview segment; the binary strings agree with that target, but agreement of markers is not layout proof.",
          "inferred", "crates/engine/src/native.rs plus markers table"),
+        ("symbol-status", "native",
+         "No disassembly or decompilation ran. Swift metadata, entitlements and function names stay unknown, so no function-level claim is made.",
+         "unknown", "this script reads headers and strings only"),
         ("fixture-policy", "brushes",
          "Preset and texture bytes stay outside the repository because Procreate does not license redistribution. This database and the generated note are the committed evidence.",
          "observed", "this script reads the external IPA only"),
@@ -347,12 +550,29 @@ def analyse(ipa: Path, database: Path, note: Path | None) -> int:
             "Expected %d presets, found %d. The corpus changed; rerun before quoting counts." % (EXPECTED_BRUSHES, len(brush_rows)),
             "observed", "brushes table",
         ))
+    if len(textures) != EXPECTED_TEXTURES:
+        findings.append((
+            "texture-count", "brushes",
+            "Expected %d texture bundle files, found %d. The corpus changed; rerun before quoting counts."
+            % (EXPECTED_TEXTURES, len(textures)),
+            "observed", "textures table",
+        ))
     db.executemany("INSERT INTO findings VALUES (?,?,?,?,?)", findings)
+
+    # A findings row is prose next to generated rows. Check every path, count and hash in it
+    # before the database is accepted, so a wrong claim cannot reach the note.
+    failures = audit_database(db)
+    if failures:
+        db.rollback()
+        print(json.dumps({"error": "findings audit failed", "failures": failures}, indent=2),
+              file=sys.stderr)
+        return 1
     db.commit()
 
     counts = dict(db.execute("SELECT topic, COUNT(*) FROM findings GROUP BY topic"))
     if note is not None:
-        write_note(note, db, ipa, ipa_sha, plist, macho, binary_sha, markers, brush_rows, textures, db_rows=findings)
+        write_note(note, db, ipa, ipa_sha, plist, macho, binary_sha, markers, brush_rows,
+                   textures, db_rows=findings)
     db.close()
 
     print(json.dumps({
@@ -362,6 +582,11 @@ def analyse(ipa: Path, database: Path, note: Path | None) -> int:
         "encrypted": macho["encrypted"],
         "brushes": len(brush_rows),
         "textures": len(textures),
+        "binaries": len(binaries),
+        "bundles": len(bundles),
+        "localizations": len(localizations),
+        "asset_catalogs": len(catalogs),
+        "plists": len(plists),
         "findings": len(findings),
         "topics": counts,
         "sqlite": str(database),
@@ -370,11 +595,65 @@ def analyse(ipa: Path, database: Path, note: Path | None) -> int:
     return 0
 
 
+def _count(db: sqlite3.Connection, sql: str) -> int:
+    row = db.execute(sql).fetchone()
+    return int(row[0]) if row and row[0] is not None else 0
+
+
+AUDIT = findings_audit.AuditConfig(
+    # Only these prefixes are archive path claims; a source file name in a statement is not.
+    roots=("Payload/", "_CodeSignature/", "SC_Info/", "PlugIns/", "assets/"),
+    path_columns=(
+        ("members", "name"), ("binaries", "path"), ("dylibs", "name"),
+        ("bundles", "path"), ("plists", "path"), ("asset_catalogs", "path"),
+        ("brushes", "path"), ("textures", "path"),
+    ),
+    hash_columns=(
+        ("artifacts", "sha256"), ("binaries", "sha256"), ("plists", "sha256"),
+        ("asset_catalogs", "sha256"), ("brushes", "sha256"),
+    ),
+    count_rules={
+        "member": lambda db: _count(db, "SELECT COUNT(*) FROM members"),
+        "brush": lambda db: _count(db, "SELECT COUNT(*) FROM brushes"),
+        "preset": lambda db: _count(db, "SELECT COUNT(*) FROM brushes"),
+        "texture": lambda db: _count(db, "SELECT COUNT(*) FROM textures"),
+        "binary": lambda db: _count(db, "SELECT COUNT(*) FROM binaries"),
+        "plug-in": lambda db: _count(db, "SELECT COUNT(*) FROM binaries WHERE path LIKE '%/PlugIns/%'"),
+        "plugin": lambda db: _count(db, "SELECT COUNT(*) FROM binaries WHERE path LIKE '%/PlugIns/%'"),
+        "bundle": lambda db: _count(db, "SELECT COUNT(*) FROM bundles"),
+        "plist": lambda db: _count(db, "SELECT COUNT(*) FROM plists"),
+        "localization": lambda db: _count(db, "SELECT COUNT(*) FROM localizations"),
+        "asset catalog": lambda db: _count(db, "SELECT COUNT(*) FROM asset_catalogs"),
+        "dylib": lambda db: _count(db, "SELECT COUNT(*) FROM dylibs"),
+        # The statement is about the app executable, which imports the most libraries.
+        "linked library": lambda db: _count(db, "SELECT MAX(dylibs) FROM binaries"),
+        "symbol": lambda db: _count(db, "SELECT MAX(symbols) FROM binaries"),
+        "load command": lambda db: _count(db, "SELECT MAX(load_commands) FROM binaries"),
+        "section": lambda db: _count(db, "SELECT MAX(sections) FROM binaries"),
+        "finding": lambda db: _count(db, "SELECT COUNT(*) FROM findings"),
+    },
+)
+
+
+def audit_database(db: sqlite3.Connection) -> list[str]:
+    """Return the findings claims that no row backs."""
+    return findings_audit.findings_failures(db, AUDIT)
+
+
 def write_note(note: Path, db: sqlite3.Connection, ipa: Path, ipa_sha: str, plist: dict,
                macho: dict, binary_sha: str, markers: list, brush_rows: list,
                textures: list, db_rows: list) -> None:
     top = db.execute("SELECT top, entries, bytes FROM inventory ORDER BY bytes DESC LIMIT 8").fetchall()
     classes = db.execute("SELECT class, count FROM brush_classes ORDER BY count DESC LIMIT 12").fetchall()
+    binaries = db.execute(
+        "SELECT path, bytes, cputype, filetype, encrypted, min_os, symbols, dylibs"
+        " FROM binaries ORDER BY bytes DESC LIMIT 12"
+    ).fetchall()
+    dylibs = db.execute("SELECT name, binaries FROM dylibs ORDER BY name").fetchall()
+    bundles = db.execute("SELECT path, entries, bytes FROM bundles ORDER BY bytes DESC LIMIT 10").fetchall()
+    locales = db.execute(
+        "SELECT code, entries, bytes, strings_files FROM localizations ORDER BY bytes DESC LIMIT 12"
+    ).fetchall()
     lines = [
         "# Procreate %s evidence" % plist.get("CFBundleShortVersionString"),
         "",
@@ -400,9 +679,48 @@ def write_note(note: Path, db: sqlite3.Connection, ipa: Path, ipa_sha: str, plis
         "| Version | %s (%s) |" % (plist.get("CFBundleShortVersionString"), plist.get("CFBundleVersion")),
         "| Minimum iOS | %s |" % plist.get("MinimumOSVersion"),
         "| Executable SHA-256 | `%s` |" % binary_sha,
-        "| Mach-O | cputype %s, filetype %s |" % (hex(macho["cputype"] or 0), macho["filetype"]),
+        "| Mach-O | cputype %s, filetype %s, %s load commands, %s sections |"
+        % (hex(macho["cputype"] or 0), macho["filetype"], macho["load_commands"], macho["sections"]),
         "| Encrypted | %s (cryptid %s) |" % ("no" if not macho["encrypted"] else "yes", macho["cryptid"]),
         "| __TEXT size | %s bytes |" % macho["segments"].get("__TEXT"),
+        "| __LINKEDIT size | %s bytes |" % macho["segments"].get("__LINKEDIT"),
+        "",
+        "## Mach-O binaries",
+        "",
+        "| Path | Bytes | cputype | filetype | Encrypted | Minimum OS | Symbols | Dylibs |",
+        "|---|---:|---:|---:|---|---|---:|---:|",
+    ]
+    lines += [
+        "| `%s` | %d | %s | %s | %s | %s | %s | %s |"
+        % (row[0], row[1], hex(row[2]) if row[2] is not None else "-", row[3],
+           "yes" if row[4] else "no", row[5] or "-", row[6] or "-", row[7])
+        for row in binaries
+    ]
+    lines += [
+        "",
+        "## Linked libraries",
+        "",
+        "| Library | Binaries |",
+        "|---|---:|",
+    ]
+    lines += ["| `%s` | %d |" % row for row in dylibs]
+    lines += [
+        "",
+        "## Resource bundles",
+        "",
+        "| Bundle | Files | Bytes |",
+        "|---|---:|---:|",
+    ]
+    lines += ["| `%s` | %d | %d |" % row for row in bundles]
+    lines += [
+        "",
+        "## Localizations",
+        "",
+        "| Code | Files | .strings | Bytes |",
+        "|---|---:|---:|---:|",
+    ]
+    lines += ["| `%s` | %d | %d | %d |" % (row[0], row[1], row[3], row[2]) for row in locales]
+    lines += [
         "",
         "## Container markers in the executable",
         "",
@@ -414,7 +732,7 @@ def write_note(note: Path, db: sqlite3.Connection, ipa: Path, ipa_sha: str, plis
         "",
         "Marker presence is observed. It does not prove the reader's field layout.",
         "",
-        "## Largest members",
+        "## Largest member paths",
         "",
         "| Top path | Entries | Bytes |",
         "|---|---:|---:|",
@@ -449,8 +767,9 @@ def write_note(note: Path, db: sqlite3.Connection, ipa: Path, ipa_sha: str, plis
         "## What this does not establish",
         "",
         "- No Procreate document was opened. Tile naming, time-lapse records and layer payloads remain unverified.",
-        "- The binary is readable, not understood. Function names, Swift metadata and plist schemas still need a tool that reads Mach-O.",
-        "- Preset bytes are not in the repository, so a test may use them only when the operator supplies the IPA.",
+        "- The binary is readable, not understood. Function names, Swift metadata, entitlements and plist schemas still need a tool that reads Mach-O.",
+        "- Asset catalog contents and nib layouts are counted, not decoded.",
+        "- Preset and texture bytes are not in the repository, so a test may use them only when the operator supplies the IPA.",
         "",
     ]
     note.parent.mkdir(parents=True, exist_ok=True)

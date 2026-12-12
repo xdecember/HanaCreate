@@ -22,9 +22,130 @@ python3 tools/procreate/analyze.py \
 | Version | 5.4.8 (57066) |
 | Minimum iOS | 16.3 |
 | Executable SHA-256 | `74a4e8aae310e6f479f52688b09a7be260677ef54648499f2acac66a3f6d5ff1` |
-| Mach-O | cputype 0x100000c, filetype 2 |
+| Mach-O | cputype 0x100000c, filetype 2, 90 load commands, 54 sections |
 | Encrypted | no (cryptid 0) |
 | __TEXT size | 15433728 bytes |
+| __LINKEDIT size | 1418400 bytes |
+
+## Mach-O binaries
+
+| Path | Bytes | cputype | filetype | Encrypted | Minimum OS | Symbols | Dylibs |
+|---|---:|---:|---:|---|---|---:|---:|
+| `Payload/Procreate.app/Procreate` | 19145888 | 0x100000c | 2 | no | 16.3.0 | 2778 | 71 |
+| `Payload/Procreate.app/PlugIns/OpenRecentArtworkWidget.appex/OpenRecentArtworkWidget` | 134144 | 0x100000c | 2 | no | 16.3.0 | 131 | 27 |
+| `Payload/Procreate.app/PlugIns/Add-to-Procreate.appex/Add-to-Procreate` | 75040 | 0x100000c | 2 | no | 16.3.0 | 87 | 19 |
+| `Payload/Procreate.app/PlugIns/Thumbnails.appex/Thumbnails` | 70784 | 0x100000c | 2 | no | 16.3.0 | 70 | 9 |
+
+## Linked libraries
+
+| Library | Binaries |
+|---|---:|
+| `/System/Library/Frameworks/ARKit.framework/ARKit` | 1 |
+| `/System/Library/Frameworks/AVFAudio.framework/AVFAudio` | 1 |
+| `/System/Library/Frameworks/AVFoundation.framework/AVFoundation` | 1 |
+| `/System/Library/Frameworks/AVKit.framework/AVKit` | 1 |
+| `/System/Library/Frameworks/Accelerate.framework/Accelerate` | 1 |
+| `/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox` | 1 |
+| `/System/Library/Frameworks/Combine.framework/Combine` | 1 |
+| `/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation` | 3 |
+| `/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics` | 3 |
+| `/System/Library/Frameworks/CoreImage.framework/CoreImage` | 1 |
+| `/System/Library/Frameworks/CoreMedia.framework/CoreMedia` | 1 |
+| `/System/Library/Frameworks/CoreServices.framework/CoreServices` | 1 |
+| `/System/Library/Frameworks/CoreText.framework/CoreText` | 1 |
+| `/System/Library/Frameworks/CoreVideo.framework/CoreVideo` | 1 |
+| `/System/Library/Frameworks/CryptoKit.framework/CryptoKit` | 1 |
+| `/System/Library/Frameworks/Foundation.framework/Foundation` | 4 |
+| `/System/Library/Frameworks/ImageIO.framework/ImageIO` | 1 |
+| `/System/Library/Frameworks/MessageUI.framework/MessageUI` | 1 |
+| `/System/Library/Frameworks/Metal.framework/Metal` | 1 |
+| `/System/Library/Frameworks/MetalKit.framework/MetalKit` | 1 |
+| `/System/Library/Frameworks/MetalPerformanceShaders.framework/MetalPerformanceShaders` | 1 |
+| `/System/Library/Frameworks/ModelIO.framework/ModelIO` | 1 |
+| `/System/Library/Frameworks/OSLog.framework/OSLog` | 1 |
+| `/System/Library/Frameworks/Photos.framework/Photos` | 1 |
+| `/System/Library/Frameworks/PhotosUI.framework/PhotosUI` | 1 |
+| `/System/Library/Frameworks/QuartzCore.framework/QuartzCore` | 1 |
+| `/System/Library/Frameworks/QuickLook.framework/QuickLook` | 1 |
+| `/System/Library/Frameworks/QuickLookThumbnailing.framework/QuickLookThumbnailing` | 1 |
+| `/System/Library/Frameworks/RealityFoundation.framework/RealityFoundation` | 1 |
+| `/System/Library/Frameworks/RealityKit.framework/RealityKit` | 1 |
+| `/System/Library/Frameworks/SceneKit.framework/SceneKit` | 1 |
+| `/System/Library/Frameworks/Security.framework/Security` | 1 |
+| `/System/Library/Frameworks/SwiftUI.framework/SwiftUI` | 2 |
+| `/System/Library/Frameworks/UIKit.framework/UIKit` | 4 |
+| `/System/Library/Frameworks/UniformTypeIdentifiers.framework/UniformTypeIdentifiers` | 1 |
+| `/System/Library/Frameworks/VideoToolbox.framework/VideoToolbox` | 1 |
+| `/System/Library/Frameworks/WidgetKit.framework/WidgetKit` | 2 |
+| `/usr/lib/libSystem.B.dylib` | 4 |
+| `/usr/lib/libcompression.dylib` | 1 |
+| `/usr/lib/libobjc.A.dylib` | 4 |
+| `/usr/lib/libz.1.dylib` | 2 |
+| `/usr/lib/swift/libswiftARKit.dylib` | 1 |
+| `/usr/lib/swift/libswiftAVFoundation.dylib` | 1 |
+| `/usr/lib/swift/libswiftAccelerate.dylib` | 1 |
+| `/usr/lib/swift/libswiftCore.dylib` | 3 |
+| `/usr/lib/swift/libswiftCoreAudio.dylib` | 1 |
+| `/usr/lib/swift/libswiftCoreFoundation.dylib` | 3 |
+| `/usr/lib/swift/libswiftCoreGraphics.dylib` | 1 |
+| `/usr/lib/swift/libswiftCoreImage.dylib` | 3 |
+| `/usr/lib/swift/libswiftCoreLocation.dylib` | 2 |
+| `/usr/lib/swift/libswiftCoreMIDI.dylib` | 1 |
+| `/usr/lib/swift/libswiftCoreMedia.dylib` | 1 |
+| `/usr/lib/swift/libswiftDarwin.dylib` | 3 |
+| `/usr/lib/swift/libswiftDispatch.dylib` | 3 |
+| `/usr/lib/swift/libswiftGLKit.dylib` | 1 |
+| `/usr/lib/swift/libswiftIntents.dylib` | 2 |
+| `/usr/lib/swift/libswiftMetal.dylib` | 3 |
+| `/usr/lib/swift/libswiftMetalKit.dylib` | 1 |
+| `/usr/lib/swift/libswiftModelIO.dylib` | 1 |
+| `/usr/lib/swift/libswiftOSLog.dylib` | 3 |
+| `/usr/lib/swift/libswiftObjectiveC.dylib` | 3 |
+| `/usr/lib/swift/libswiftPhotosUI.dylib` | 1 |
+| `/usr/lib/swift/libswiftQuartzCore.dylib` | 3 |
+| `/usr/lib/swift/libswiftSceneKit.dylib` | 1 |
+| `/usr/lib/swift/libswiftSpatial.dylib` | 3 |
+| `/usr/lib/swift/libswiftSpriteKit.dylib` | 1 |
+| `/usr/lib/swift/libswiftUIKit.dylib` | 3 |
+| `/usr/lib/swift/libswiftUniformTypeIdentifiers.dylib` | 3 |
+| `/usr/lib/swift/libswiftVideoToolbox.dylib` | 1 |
+| `/usr/lib/swift/libswiftXPC.dylib` | 3 |
+| `/usr/lib/swift/libswift_Concurrency.dylib` | 2 |
+| `/usr/lib/swift/libswift_StringProcessing.dylib` | 1 |
+| `/usr/lib/swift/libswiftos.dylib` | 3 |
+| `/usr/lib/swift/libswiftsimd.dylib` | 3 |
+
+## Resource bundles
+
+| Bundle | Files | Bytes |
+|---|---:|---:|
+| `Payload/Procreate.app/ValkyrieBrushResources.bundle` | 1097 | 825795803 |
+| `Payload/Procreate.app/Valkyrie3DResources.bundle` | 30 | 95170128 |
+| `Payload/Procreate.app/ApplicationImageAssets.bundle` | 6 | 13232199 |
+| `Payload/Procreate.app/BrushesResources.bundle` | 6 | 925891 |
+| `Payload/Procreate.app/ProButtonOldResources.bundle` | 6 | 828720 |
+| `Payload/Procreate.app/ColorPanelResources.bundle` | 52 | 659324 |
+| `Payload/Procreate.app/ProControlsEssentialsResources.bundle` | 6 | 271767 |
+| `Payload/Procreate.app/ProcreateModelResources.bundle` | 45 | 226819 |
+| `Payload/Procreate.app/LayersResources.bundle` | 17 | 146258 |
+| `Payload/Procreate.app/ValkyrieResources.bundle` | 10 | 103813 |
+
+## Localizations
+
+| Code | Files | .strings | Bytes |
+|---|---:|---:|---:|
+| `th` | 18 | 15 | 479586 |
+| `hi` | 18 | 15 | 478280 |
+| `ru` | 19 | 16 | 452223 |
+| `ar` | 19 | 16 | 444949 |
+| `ja` | 19 | 16 | 443777 |
+| `fr` | 19 | 16 | 431594 |
+| `pt` | 19 | 16 | 430432 |
+| `es-419` | 18 | 15 | 426932 |
+| `es` | 19 | 16 | 426907 |
+| `de` | 19 | 16 | 425912 |
+| `it` | 19 | 16 | 425876 |
+| `pl` | 18 | 15 | 425762 |
 
 ## Container markers in the executable
 
@@ -41,7 +162,7 @@ python3 tools/procreate/analyze.py \
 
 Marker presence is observed. It does not prove the reader's field layout.
 
-## Largest members
+## Largest member paths
 
 | Top path | Entries | Bytes |
 |---|---:|---:|
@@ -77,17 +198,26 @@ Archived class names, most common first:
 | Id | Topic | Statement | Confidence | Evidence |
 |---|---|---|---|---|
 | `ipa-identity` | artifact | The IPA is Procreate 5.4.8 (au.com.savageinteractive.procreate), 1015126720 bytes, SHA-256 fb7dfa185a7e743c84cc2eb7d146b8779741854a9d35d96705a4453cda9dd080. | observed | artifacts + app tables |
-| `binary-not-encrypted` | artifact | The arm64 executable carries LC_ENCRYPTION_INFO_64 with cryptid 0, so its code is readable without decryption. | observed | executable load commands |
+| `binary-not-encrypted` | artifact | The arm64 executable carries LC_ENCRYPTION_INFO_64 with cryptid 0, so its code is readable without decryption. | observed | binaries table |
+| `binary-inventory` | bundle | The bundle carries 4 Mach-O binaries (the app executable and 3 plug-ins), with 90 load commands and 54 sections in the executable. | observed | binaries table |
+| `code-imports` | native | The app executable imports 71 linked libraries and has 2778 symbols in its symbol table; the first four linked libraries are /System/Library/Frameworks/ARKit.framework/ARKit, /System/Library/Frameworks/AVFAudio.framework/AVFAudio, /System/Library/Frameworks/AVFoundation.framework/AVFoundation, /System/Library/Frameworks/AVKit.framework/AVKit. | observed | dylibs + binaries tables |
+| `resource-bundles` | bundle | 19 .bundle directories hold 1368 files and 937831012 bytes. | observed | bundles table |
+| `localizations` | bundle | 24 .lproj localizations carry 384 files, 317 .strings files and 8347603 bytes. | observed | localizations table |
+| `asset-catalogs` | bundle | 17 compiled asset catalogs (*.car) hold 16718520 bytes, the largest being Assets.car. | observed | asset_catalogs table |
+| `plist-inventory` | bundle | 54 plists are inside the app bundle, 43 of them in binary format. | observed | plists table |
+| `code-signing` | artifact | The archive holds 22 _CodeSignature/CodeResources files (the app one is 909332 bytes), plus 21 SC_Info/*.supp or *.supf files. No member name ends with .mobileprovision, so the IPA has no embedded provisioning profile. | observed | members table |
 | `container-marker` | format | The executable contains 1 occurrence(s) of Document.archive at offset 13379874, and 5 LZ4 occurrence(s). | observed | markers table |
 | `brush-container` | brushes | 394 .brush presets are present; 394 are ZIP archives whose Brush.archive is an NSKeyedArchiver binary plist. | observed | brushes table |
 | `brush-corpus` | brushes | The presets name 6 distinct archived classes, so the corpus covers more than plain dabs. | observed | brush_classes table |
 | `texture-corpus` | brushes | 1097 texture bundle files are present (825795803 bytes). | observed | textures table |
 | `document-layout` | format | The Document.archive payload layout, tile naming and time-lapse record layout are not confirmed by a real Procreate document. No .procreate sample is in the corpus. | unknown | no sample document in Databases/ or Resources/ |
 | `reader-agreement` | format | HanaCreate's reader expects Document.archive, LZ4 tiles and a preview segment; the binary strings agree with that target, but agreement of markers is not layout proof. | inferred | crates/engine/src/native.rs plus markers table |
+| `symbol-status` | native | No disassembly or decompilation ran. Swift metadata, entitlements and function names stay unknown, so no function-level claim is made. | unknown | this script reads headers and strings only |
 | `fixture-policy` | brushes | Preset and texture bytes stay outside the repository because Procreate does not license redistribution. This database and the generated note are the committed evidence. | observed | this script reads the external IPA only |
 
 ## What this does not establish
 
 - No Procreate document was opened. Tile naming, time-lapse records and layer payloads remain unverified.
-- The binary is readable, not understood. Function names, Swift metadata and plist schemas still need a tool that reads Mach-O.
-- Preset bytes are not in the repository, so a test may use them only when the operator supplies the IPA.
+- The binary is readable, not understood. Function names, Swift metadata, entitlements and plist schemas still need a tool that reads Mach-O.
+- Asset catalog contents and nib layouts are counted, not decoded.
+- Preset and texture bytes are not in the repository, so a test may use them only when the operator supplies the IPA.

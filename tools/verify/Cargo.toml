@@ -1,0 +1,18 @@
+[package]
+name = "archive-verify"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+description = "Streaming byte check of one archive (APK, IPA or ZIP) against a member manifest"
+
+[dependencies]
+miniz_oxide = "0.8"
+# The host supplies libsqlite3; the toolkits add /host/alpine/lib to the loader path.
+rusqlite = { version = "0.39", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10.9"
+
+[lints]
+workspace = true
