@@ -188,7 +188,6 @@ internal fun pendingBrushFileName(stamp: Long, name: String): String {
 private fun isPicture(kinds: android.content.ClipDescription) = (0 until kinds.mimeTypeCount).any { kinds.getMimeType(it).startsWith("image/") }
 
 /** The gallery, the open artwork and the state of the controls around it; outlives configuration changes. */
-private const val STARTUP_BRUSH_LIBRARY_BUDGET_BYTES = 33554432uL
 
 class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     // (read on the fill's thread too)
@@ -2101,7 +2100,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             getApplication(),
             canContinue = { inFront && screen == Screen.GALLERY && !opening && session == null && closingSaves.get() == 0 },
             prepareGpu = { io.github.artcraftandroid.procraft.core.warmGpu() },
-            prepareBrushes = { io.github.artcraftandroid.procraft.core.prepareBrushesBounded(brushesDir.path, STARTUP_BRUSH_LIBRARY_BUDGET_BYTES) },
+            prepareBrushes = { budget -> io.github.artcraftandroid.procraft.core.prepareBrushesBounded(brushesDir.path, budget) },
         )
     }
 

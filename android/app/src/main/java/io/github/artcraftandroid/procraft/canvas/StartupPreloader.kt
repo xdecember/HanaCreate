@@ -7,14 +7,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 internal object StartupPreloader {
-    private const val IDLE_DELAY_MS = 5_000L
     private val scheduled = AtomicBoolean(false)
     private val dispatcher = Executors.newSingleThreadExecutor { task ->
         Thread({
@@ -31,13 +29,12 @@ internal object StartupPreloader {
         application: Application,
         canContinue: () -> Boolean,
         prepareGpu: () -> Unit,
-        prepareBrushes: () -> Unit,
+        prepareBrushes: (ULong) -> Unit,
     ) {
         if (!scheduled.compareAndSet(false, true)) return
         scope.launch {
             var completed = false
             try {
-                delay(IDLE_DELAY_MS)
                 if (!canContinue()) return@launch
                 withContext(Dispatchers.IO) io@ {
                     val memory = ActivityManager.MemoryInfo()
@@ -51,8 +48,13 @@ internal object StartupPreloader {
                         if (!canContinue()) return@preload
                         val current = ActivityManager.MemoryInfo()
                         application.getSystemService(ActivityManager::class.java).getMemoryInfo(current)
-                        if (!io.github.artcraftandroid.procraft.core.startupPreloadMemoryAdmitted(current.availMem.toULong(), current.threshold.toULong())) return@preload
-                        prepareBrushes()
+                        val brushBudget = io.github.artcraftandroid.procraft.core.startupPreloadBudgetBytes(
+                            current.availMem.toULong(),
+                            current.threshold.toULong(),
+                            32uL * 1024uL * 1024uL,
+                        )
+                        if (brushBudget == 0uL || !canContinue()) return@preload
+                        prepareBrushes(brushBudget)
                         completed = true
                     }
                 }
