@@ -63,6 +63,11 @@ verify flow is the same in both toolkits. See `tools/README.md` for the shared b
 
     python3 tools/clipstudio/toolkit.py zipcheck --apk <path to base.apk>
 
+    python3 tools/clipstudio/toolkit.py schema \\
+      --sut 'Resources/Brushset/**/*.sut' \\
+      --sqlite ../Databases/clipstudio-sut-brush-schema.sqlite \\
+      --markdown docs/CLIPSTUDIO_SUT_BRUSH_SCHEMA.md
+
 `fixtures` reads the whole 357 MB APK. `verify` reads it twice, once for the container hash and
 once for the members. Memory stays bounded by the largest member, the 195 MB engine library.
 

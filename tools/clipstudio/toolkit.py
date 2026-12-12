@@ -13,6 +13,7 @@ Commands:
     extract   copy members out of the APK into a chosen directory
     verify    run the Rust byte check, the Zig ZIP check and the APK structure checks
     zipcheck  check the APK ZIP structure with the Zig tool
+    schema    build a brush schema map from .sut files
 
 The APK and its content stay outside the repository. Only the manifest, the database
 and the generated note are committed. The Python path uses no third-party package.
@@ -51,6 +52,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import analyze  # noqa: E402
+import sut_schema  # noqa: E402
 
 MANIFEST_VERSION = 1
 TOOL_DIR = Path(__file__).resolve().parent
@@ -515,6 +517,12 @@ def main(argv: list[str] | None = None) -> int:
     verify_parser.add_argument("--sqlite", type=Path, help="write the Rust byte rows to this database")
     verify_parser.add_argument("--no-zig", action="store_true", help="skip the Zig ZIP structure check")
 
+    schema_parser = sub.add_parser("schema", help="build a brush schema map from .sut files")
+    schema_parser.add_argument("--sut", required=True, help="a .sut file, directory or glob")
+    schema_parser.add_argument("--sqlite", required=True, type=Path)
+    schema_parser.add_argument("--markdown", type=Path)
+    schema_parser.add_argument("--limit", type=int, default=40)
+
     zipcheck_parser = sub.add_parser("zipcheck", help="check the APK ZIP structure with Zig")
     zipcheck_parser.add_argument("--apk", required=True, type=Path)
 
@@ -537,6 +545,19 @@ def main(argv: list[str] | None = None) -> int:
         return command_extract(args.apk, args.output, args.manifest, args.only)
     if args.command == "verify":
         return command_verify(args.apk, args.manifest, args.sqlite, not args.no_zig)
+    if args.command == "schema":
+        files = sut_schema.find_sut_files(args.sut)
+        if not files:
+            raise SystemExit("error: no .sut files found for %s" % args.sut)
+        rows = sut_schema.read_sut_schema(files)
+        args.sqlite.parent.mkdir(parents=True, exist_ok=True)
+        sut_schema.write_database(args.sqlite, rows, files)
+        if args.markdown:
+            sut_schema.write_note(args.markdown, rows, files)
+        print("sut files: %d" % len(files))
+        print("schema columns: %d" % len(rows))
+        print("database: %s" % args.sqlite)
+        return sut_schema.command_schema(args.sqlite, args.limit)
     if args.command == "zipcheck":
         return command_zipcheck(args.apk)
     return 2
