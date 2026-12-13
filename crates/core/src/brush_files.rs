@@ -1107,6 +1107,100 @@ fn csp_brush(c: &procraft_engine::csp::CspBrush) -> Brush {
         b.pressure_curves.set(PressureCurve::GrainDepth, curve);
         b.set_setting("grain_depth_jitter", d.random.map_or(0.0, |least| 1.0 - least));
     }
+    if c.watercolor.use_water_color || c.watercolor.use_water_color2 {
+        b.set_setting("wet_dilution", 1.0);
+    }
+    if c.mix.alpha > 0 {
+        let dilution = (c.mix.alpha as f32 / 100.0).clamp(0.0, 1.0);
+        if dilution > b.setting("wet_dilution") {
+            b.set_setting("wet_dilution", dilution);
+        }
+    }
+    if let Some(d) = &c.dual {
+        let dual_csp = procraft_engine::csp::CspBrush {
+            name: format!("{} (dual)", c.name),
+            tip_pngs: d.tip_pngs.clone(),
+            size: d.size,
+            flow: d.flow,
+            hardness: d.hardness,
+            roundness: d.roundness,
+            flattened_vertically: d.flattened_vertically,
+            angle: d.angle,
+            follows: d.follows,
+            random_turn: d.random_turn,
+            ribbon: d.ribbon,
+            spacing: d.spacing,
+            opacity: d.opacity,
+            pen: d.pen.clone(),
+            texture: d.texture.clone(),
+            spray: d.spray.clone(),
+            taper: None,
+            watercolor: procraft_engine::csp::CspWatercolor {
+                use_water_color: false,
+                use_water_color2: false,
+                use_water_edge: false,
+                water_color: 0,
+                water_edge_after_drag: false,
+                water_edge_alpha_power: 0,
+                water_edge_blur: None,
+                water_edge_blur_unit: 0,
+                water_edge_radius: None,
+                water_edge_radius_unit: 0,
+                water_edge_value_power: 0,
+                enabled: false,
+                color: 0,
+                edge: false,
+                radius: None,
+                blur: None,
+            },
+            water: procraft_engine::csp::CspWatercolor {
+                use_water_color: false,
+                use_water_color2: false,
+                use_water_edge: false,
+                water_color: 0,
+                water_edge_after_drag: false,
+                water_edge_alpha_power: 0,
+                water_edge_blur: None,
+                water_edge_blur_unit: 0,
+                water_edge_radius: None,
+                water_edge_radius_unit: 0,
+                water_edge_value_power: 0,
+                enabled: false,
+                color: 0,
+                edge: false,
+                radius: None,
+                blur: None,
+            },
+            wet: procraft_engine::csp::CspWatercolor {
+                use_water_color: false,
+                use_water_color2: false,
+                use_water_edge: false,
+                water_color: 0,
+                water_edge_after_drag: false,
+                water_edge_alpha_power: 0,
+                water_edge_blur: None,
+                water_edge_blur_unit: 0,
+                water_edge_radius: None,
+                water_edge_radius_unit: 0,
+                water_edge_value_power: 0,
+                enabled: false,
+                color: 0,
+                edge: false,
+                radius: None,
+                blur: None,
+            },
+            mix: procraft_engine::csp::CspMix {
+                mode: 0,
+                alpha: 0,
+                alpha_by: None,
+                color: 0,
+                color_by: None,
+                extension: 0,
+            },
+            dual: None,
+        };
+        b.secondary = Some(Box::new(csp_brush(&dual_csp)));
+    }
     b
 }
 
@@ -2890,6 +2984,27 @@ pub(crate) fn sized_gray_png(width: u32, height: u32, pixels: &[u8]) -> Vec<u8> 
 mod tests {
     use super::*;
     use procraft_engine::brush::GrainMode;
+
+    #[test]
+    fn csp_water_and_dual_brush_settings_survive_conversion() {
+        let source = procraft_engine::csp::CspBrush {
+            name: "Water and dual".to_owned(),
+            watercolor: procraft_engine::csp::CspWatercolor { use_water_color: true, ..Default::default() },
+            mix: procraft_engine::csp::CspMix { alpha: 50, ..Default::default() },
+            dual: Some(procraft_engine::csp::CspDualBrush {
+                size: Some(12.0),
+                hardness: Some(0.75),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let converted = csp_brush(&source);
+        assert_eq!(converted.setting("wet_dilution"), 1.0);
+        let secondary = converted.secondary.expect("dual brush must survive conversion");
+        assert_eq!(secondary.max_size, 12.0);
+        assert_eq!(secondary.hardness, 0.75);
+    }
 
     #[test]
     fn a_stock_tip_of_one_curved_stroke_stands_in_as_our_hook() {

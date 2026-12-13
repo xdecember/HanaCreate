@@ -130,6 +130,27 @@ verifier and the Clip Studio manifest.
 
 The Markdown note is generated from those tables. Edit the tables, not the note.
 
+## Conformance test
+
+`crates/engine/src/brushfile.rs` reads brush files. A test there reads every preset in the app
+image through that reader, then checks the key paths against `brush_schema`. It prints the
+top-level paths that no control carries. It fails on a path the database does not hold, a path no
+preset holds, or a preset the reader refuses. It skips when the image is absent.
+
+    cargo test -p procraft-engine presets_agree -- --nocapture
+
+The expected paths are in `crates/engine/tests/data/procreate_brush_paths.txt`. Run this from the
+repository root to write that file again:
+
+    python3 - <<'PY' > crates/engine/tests/data/procreate_brush_paths.txt
+    import sqlite3
+    db = sqlite3.connect("file:../Databases/procreate-5.4.8-evidence.sqlite?mode=ro", uri=True)
+    print("# Procreate 5.4.8 brush key paths, one per line, from brush_schema.")
+    print("# Image SHA-256 fb7dfa185a7e743c84cc2eb7d146b8779741854a9d35d96705a4453cda9dd080.")
+    for (path,) in db.execute("select path from brush_schema order by path"):
+        print(path)
+    PY
+
 ## Fixture policy
 
 The presets and textures are Procreate content and are not redistributable. They stay outside the

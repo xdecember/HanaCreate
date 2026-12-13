@@ -7,8 +7,8 @@ Each field in a Clip Studio Paint `.sut` file, with the HanaCreate engine field 
 | Variant fields | 187 |
 | Node fields | 24 |
 | Total fields | 211 |
-| Mapped to HanaCreate | 51 |
-| Unmapped | 160 |
+| Mapped to HanaCreate | 105 |
+| Unmapped | 106 |
 
 ## Variant table (brush settings)
 
@@ -27,7 +27,7 @@ Each field in a Clip Studio Paint `.sut` file, with the HanaCreate engine field 
 | `BrushChangeColorTarget` | int | — | unmapped (not read by csp.rs) |
 | `BrushChangePatternColor` | int | — | unmapped (not read by csp.rs) |
 | `BrushChangeStrokeColor` | int | — | unmapped (not read by csp.rs) |
-| `BrushColorMixingMode` | int | — | unmapped (not read by csp.rs) |
+| `BrushColorMixingMode` | int | mix.mode | mapped (CspMix) |
 | `BrushContinuousPlot` | int | — | unmapped (not read by csp.rs) |
 | `BrushEnableSnap` | int | — | unmapped (not read by csp.rs) |
 | `BrushEraseAllLayer` | int | — | unmapped (not read by csp.rs) |
@@ -45,11 +45,11 @@ Each field in a Clip Studio Paint `.sut` file, with the HanaCreate engine field 
 | `BrushInterval` | float | spacing | mapped (CspBrush.spacing) |
 | `BrushIntervalEffector` | blob | — | unmapped (not read by csp.rs) |
 | `BrushLMSLinearity` | int | — | unmapped (not read by csp.rs) |
-| `BrushMixAlpha` | int | — | unmapped (not read by csp.rs) |
-| `BrushMixAlphaEffector` | blob | — | unmapped (not read by csp.rs) |
-| `BrushMixColor` | int | — | unmapped (not read by csp.rs) |
-| `BrushMixColorEffector` | blob | — | unmapped (not read by csp.rs) |
-| `BrushMixColorExtension` | int | — | unmapped (not read by csp.rs) |
+| `BrushMixAlpha` | int | mix.alpha | mapped (CspMix) |
+| `BrushMixAlphaEffector` | blob | mix.alpha_by | mapped (CspMix) |
+| `BrushMixColor` | int | mix.color | mapped (CspMix) |
+| `BrushMixColorEffector` | blob | mix.color_by | mapped (CspMix) |
+| `BrushMixColorExtension` | int | mix.extension | mapped (CspMix) |
 | `BrushOpacityEffector` | blob | pen.opacity | mapped (CspPen.opacity dynamics) |
 | `BrushOutLength` | float | taper.end | mapped (length in px or mm) |
 | `BrushOutLengthUnit` | int | taper.end unit | mapped (0 px, 2 mm) |
@@ -103,76 +103,76 @@ Each field in a Clip Studio Paint `.sut` file, with the HanaCreate engine field 
 | `BrushUseSpray` | int | spray | mapped (on/off) |
 | `BrushUseVectorEraser` | int | — | unmapped (not read by csp.rs) |
 | `BrushUseVectorMagnet` | int | — | unmapped (not read by csp.rs) |
-| `BrushUseWaterColor` | int | — | unmapped (not read by csp.rs) |
-| `BrushUseWaterColor2` | int | — | unmapped (not read by csp.rs) |
-| `BrushUseWaterEdge` | int | — | unmapped (not read by csp.rs) |
+| `BrushUseWaterColor` | int | watercolor.use_water_color | mapped (CspWatercolor) |
+| `BrushUseWaterColor2` | int | watercolor.use_water_color2 | mapped (CspWatercolor) |
+| `BrushUseWaterEdge` | int | watercolor.use_water_edge | mapped (CspWatercolor) |
 | `BrushValueChange` | int | — | unmapped (not read by csp.rs) |
 | `BrushValueChangeEffector` | blob | — | unmapped (not read by csp.rs) |
 | `BrushVectorEraserReferAllLayer` | int | — | unmapped (not read by csp.rs) |
 | `BrushVectorEraserType` | int | — | unmapped (not read by csp.rs) |
 | `BrushVectorMagnetPower` | int | — | unmapped (not read by csp.rs) |
 | `BrushVerticalThicknes` | int | flattened_vertically | mapped (CspBrush.flattened_vertically) |
-| `BrushWaterColor` | int | — | unmapped (not read by csp.rs) |
-| `BrushWaterEdgeAfterDrag` | int | — | unmapped (not read by csp.rs) |
-| `BrushWaterEdgeAlphaPower` | int | — | unmapped (not read by csp.rs) |
-| `BrushWaterEdgeBlur` | float | — | unmapped (not read by csp.rs) |
-| `BrushWaterEdgeBlurUnit` | int | — | unmapped (not read by csp.rs) |
-| `BrushWaterEdgeRadius` | float | — | unmapped (not read by csp.rs) |
-| `BrushWaterEdgeRadiusUnit` | int | — | unmapped (not read by csp.rs) |
-| `BrushWaterEdgeValuePower` | int | — | unmapped (not read by csp.rs) |
+| `BrushWaterColor` | int | watercolor.water_color | mapped (CspWatercolor) |
+| `BrushWaterEdgeAfterDrag` | int | watercolor.water_edge_after_drag | mapped (CspWatercolor) |
+| `BrushWaterEdgeAlphaPower` | int | watercolor.water_edge_alpha_power | mapped (CspWatercolor) |
+| `BrushWaterEdgeBlur` | float | watercolor.water_edge_blur | mapped (CspWatercolor) |
+| `BrushWaterEdgeBlurUnit` | int | watercolor.water_edge_blur_unit | mapped (CspWatercolor) |
+| `BrushWaterEdgeRadius` | float | watercolor.water_edge_radius | mapped (CspWatercolor) |
+| `BrushWaterEdgeRadiusUnit` | int | watercolor.water_edge_radius_unit | mapped (CspWatercolor) |
+| `BrushWaterEdgeValuePower` | int | watercolor.water_edge_value_power | mapped (CspWatercolor) |
 | `ChangeRGBByDual` | int | — | unmapped (not read by csp.rs) |
 | `CompositeMode` | int | — | unmapped (not read by csp.rs) |
 | `DualAdjustFlowByInterval` | int | — | unmapped (not read by csp.rs) |
 | `DualAntiAlias` | int | — | unmapped (not read by csp.rs) |
-| `DualAutoIntervalType` | int | — | unmapped (not read by csp.rs) |
+| `DualAutoIntervalType` | int | dual (spacing mode) | mapped (CspDualBrush) |
 | `DualBlendPatternByDarken` | int | — | unmapped (not read by csp.rs) |
 | `DualBlendPatternByDarken2` | int | — | unmapped (not read by csp.rs) |
 | `DualBrushCompositeMode` | int | — | unmapped (not read by csp.rs) |
 | `DualContinuousPlot` | int | — | unmapped (not read by csp.rs) |
-| `DualFlow` | int | — | unmapped (not read by csp.rs) |
-| `DualFlowEffector` | blob | — | unmapped (not read by csp.rs) |
-| `DualHardness` | int | — | unmapped (not read by csp.rs) |
-| `DualInterval` | float | — | unmapped (not read by csp.rs) |
+| `DualFlow` | int | dual.flow | mapped (CspDualBrush) |
+| `DualFlowEffector` | blob | dual.pen.flow | mapped (CspDualBrush) |
+| `DualHardness` | int | dual.hardness | mapped (CspDualBrush) |
+| `DualInterval` | float | dual.spacing | mapped (CspDualBrush) |
 | `DualIntervalEffector` | blob | — | unmapped (not read by csp.rs) |
-| `DualPatternImageArray` | blob | — | unmapped (not read by csp.rs) |
+| `DualPatternImageArray` | blob | dual.tip_pngs | mapped (CspDualBrush) |
 | `DualPatternOrderType` | int | — | unmapped (not read by csp.rs) |
 | `DualPatternReverseHorizontal` | int | — | unmapped (not read by csp.rs) |
 | `DualPatternReverseVertical` | int | — | unmapped (not read by csp.rs) |
-| `DualRibbon` | int | — | unmapped (not read by csp.rs) |
-| `DualRotation` | float | — | unmapped (not read by csp.rs) |
-| `DualRotationEffector` | int | — | unmapped (not read by csp.rs) |
-| `DualRotationEffectorInSpray` | int | — | unmapped (not read by csp.rs) |
-| `DualRotationInSpray` | float | — | unmapped (not read by csp.rs) |
-| `DualRotationRandomInSpray` | int | — | unmapped (not read by csp.rs) |
-| `DualRotationRandomScale` | int | — | unmapped (not read by csp.rs) |
-| `DualSize` | float | — | unmapped (not read by csp.rs) |
-| `DualSizeEffector` | blob | — | unmapped (not read by csp.rs) |
-| `DualSizeUnit` | int | — | unmapped (not read by csp.rs) |
-| `DualSprayBias` | int | — | unmapped (not read by csp.rs) |
-| `DualSprayDensity` | int | — | unmapped (not read by csp.rs) |
-| `DualSprayDensityEffector` | blob | — | unmapped (not read by csp.rs) |
+| `DualRibbon` | int | dual.ribbon | mapped (CspDualBrush) |
+| `DualRotation` | float | dual.angle | mapped (CspDualBrush) |
+| `DualRotationEffector` | int | dual.follows, dual.random_turn | mapped (CspDualBrush) |
+| `DualRotationEffectorInSpray` | int | dual.spray.follows, dual.spray.random_turn | mapped (CspDualBrush) |
+| `DualRotationInSpray` | float | dual.spray.angle | mapped (CspDualBrush) |
+| `DualRotationRandomInSpray` | int | dual.spray.random_turn | mapped (CspDualBrush) |
+| `DualRotationRandomScale` | int | dual.random_turn | mapped (CspDualBrush) |
+| `DualSize` | float | dual.size | mapped (CspDualBrush) |
+| `DualSizeEffector` | blob | dual.pen.size | mapped (CspDualBrush) |
+| `DualSizeUnit` | int | dual.size unit | mapped (CspDualBrush) |
+| `DualSprayBias` | int | dual.spray.bias | mapped (CspDualBrush) |
+| `DualSprayDensity` | int | dual.spray.density | mapped (CspDualBrush) |
+| `DualSprayDensityEffector` | blob | dual.spray.density_by | mapped (CspDualBrush) |
 | `DualSprayFixedPointArray` | null | — | unmapped (not read by csp.rs) |
-| `DualSpraySize` | float | — | unmapped (not read by csp.rs) |
+| `DualSpraySize` | float | dual.spray.particle | mapped (CspDualBrush) |
 | `DualSpraySizeEffector` | blob | — | unmapped (not read by csp.rs) |
 | `DualSpraySizeSyncBrushSize` | int | — | unmapped (not read by csp.rs) |
-| `DualSpraySizeUnit` | int | — | unmapped (not read by csp.rs) |
+| `DualSpraySizeUnit` | int | dual.spray.particle unit | mapped (CspDualBrush) |
 | `DualSprayUseFixedPoint` | int | — | unmapped (not read by csp.rs) |
-| `DualTextureBrightness` | int | — | unmapped (not read by csp.rs) |
-| `DualTextureCompositeMode` | int | — | unmapped (not read by csp.rs) |
-| `DualTextureContrast` | int | — | unmapped (not read by csp.rs) |
-| `DualTextureDensity` | int | — | unmapped (not read by csp.rs) |
-| `DualTextureDensityEffector` | blob | — | unmapped (not read by csp.rs) |
+| `DualTextureBrightness` | int | dual.texture.brightness | mapped (CspDualBrush) |
+| `DualTextureCompositeMode` | int | dual.texture.mode | mapped (CspDualBrush) |
+| `DualTextureContrast` | int | dual.texture.contrast | mapped (CspDualBrush) |
+| `DualTextureDensity` | int | dual.texture.density | mapped (CspDualBrush) |
+| `DualTextureDensityEffector` | blob | dual.pen.texture_density | mapped (CspDualBrush) |
 | `DualTextureForPlot` | int | — | unmapped (not read by csp.rs) |
-| `DualTextureImage` | null | — | unmapped (not read by csp.rs) |
-| `DualTextureReverseDensity` | int | — | unmapped (not read by csp.rs) |
-| `DualTextureRotate` | float | — | unmapped (not read by csp.rs) |
-| `DualTextureScale` | float | — | unmapped (not read by csp.rs) |
-| `DualTextureStressDensity` | int | — | unmapped (not read by csp.rs) |
-| `DualThickness` | int | — | unmapped (not read by csp.rs) |
-| `DualThicknessEffector` | blob | — | unmapped (not read by csp.rs) |
-| `DualUsePatternImage` | int | — | unmapped (not read by csp.rs) |
-| `DualUseSpray` | int | — | unmapped (not read by csp.rs) |
-| `DualVerticalThicknes` | int | — | unmapped (not read by csp.rs) |
+| `DualTextureImage` | null | dual.texture.pngs | mapped (CspDualBrush) |
+| `DualTextureReverseDensity` | int | dual.texture.reverse | mapped (CspDualBrush) |
+| `DualTextureRotate` | float | dual.texture.rotation | mapped (CspDualBrush) |
+| `DualTextureScale` | float | dual.texture.scale | mapped (CspDualBrush) |
+| `DualTextureStressDensity` | int | dual.texture.emphasized | mapped (CspDualBrush) |
+| `DualThickness` | int | dual.roundness | mapped (CspDualBrush) |
+| `DualThicknessEffector` | blob | dual.pen.thickness | mapped (CspDualBrush) |
+| `DualUsePatternImage` | int | dual (use pattern image flag) | mapped (CspDualBrush) |
+| `DualUseSpray` | int | dual.spray | mapped (CspDualBrush) |
+| `DualVerticalThicknes` | int | dual.flattened_vertically | mapped (CspDualBrush) |
 | `FillColorMargin` | float | — | unmapped (not read by csp.rs) |
 | `FillExpandLength` | float | — | unmapped (not read by csp.rs) |
 | `FillExpandLengthUnit` | int | — | unmapped (not read by csp.rs) |
@@ -196,7 +196,7 @@ Each field in a Clip Studio Paint `.sut` file, with the HanaCreate engine field 
 | `TextureRotate` | float | texture.rotation | mapped (CspTexture.rotation) |
 | `TextureScale2` | float | texture.scale | mapped (CspTexture.scale) |
 | `TextureStressDensity` | int | texture.emphasized | mapped (CspTexture.emphasized) |
-| `UseDualBrush` | int | — | unmapped (not read by csp.rs) |
+| `UseDualBrush` | int | dual (CspDualBrush, gated) | mapped (CspDualBrush) |
 | `VariantID` | int | — | unmapped (not read by csp.rs) |
 | `VariantShowParam` | blob | — | unmapped (not read by csp.rs) |
 | `VariantShowSeparator` | int | — | unmapped (not read by csp.rs) |

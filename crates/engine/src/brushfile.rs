@@ -1846,6 +1846,134 @@ mod tests {
             println!("  {k} = {v:.4}");
         }
     }
+    /// The evidence database's brush key paths, one per line.
+    /// `tools/procreate/README.md` says how to write it again.
+    const EVIDENCE_PATHS: &str = include_str!("../tests/data/procreate_brush_paths.txt");
+
+    /// The keys [`read_in`] names itself, past those [`PLAIN`], [`PRESSURE_CURVES`], [`ABSENT`] and
+    /// [`SLIDERS`] list. A key it reads but this misses shows up as in no control.
+    const READ_IN: &[&str] = &[
+        "name",
+        "authorName",
+        "maxSize",
+        "minSize",
+        "shapeAngle",
+        "shapeOrientation",
+        "textureOrientation",
+        "grainOrientation",
+        "bundledShapePath",
+        "bundledGrainPath",
+        "bundledMetallicPath",
+        "bundledRoughnessPath",
+        "shapeInverted",
+        "textureInverted",
+        "metallicGrainInverted",
+        "roughnessGrainInverted",
+        "savedPaintSizes",
+        "savedPaintOpacities",
+        "savedSmudgeSizes",
+        "savedSmudgeOpacities",
+        "savedEraseSizes",
+        "savedEraseOpacities",
+        "shapeRoll",
+        "shapeAzimuth",
+        "plotSpacingVersion",
+        "dualBlendMode",
+        "renderingRecursiveMixing",
+        "renderingMaxTransfer",
+        "renderingModulatedTransfer",
+        "dynamicsRenderType",
+        "dynamicsGlazeType",
+        "dynamicsGlaze",
+        "taperVersion",
+        "taperStartLength",
+        "taperEndLength",
+        "shapeFilter",
+        "shapeFilterMode",
+        "textureFilter",
+        "textureFilterMode",
+        "extendedBlend2",
+        "extendedBlend",
+        "blendMode",
+        "grainBlendMode",
+        "grainBlendModeExtended",
+        "burntEdgesBlendMode",
+        "burntEdgesBlendModeExtended",
+        "dualBlendModeExtended",
+        "dynamicsPressureOverall",
+        "dynamicsPressureSizeCurve",
+        "dynamicsPressureOpacityCurve",
+        "plotJitter",
+        "plotJitterLongitudinal",
+        "dynamicsPressureSpeed",
+        "shapeCount",
+        "dynamicsSmudgeAccumulation",
+        "dynamicsWetAccumulation",
+    ];
+
+    /// Reads every preset in the app image through [`read_zip`] and sets its key paths against the
+    /// evidence database. Prints the top-level paths in every preset that no control carries. It
+    /// fails on a path the database does not hold, a path no preset holds, or a preset the reader
+    /// refuses, and skips when the image is absent (`PROCREATE_IPA`, else
+    /// `../../../Databases/Procreate_5.4.8_16.3_LeTi.ipa`).
+    /// `cargo test -p procraft-engine presets_agree -- --nocapture`
+    #[test]
+    fn presets_agree_with_the_evidence_paths() {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let evidence: BTreeSet<&str> = EVIDENCE_PATHS.lines().filter(|line| !line.starts_with('#')).collect();
+        let ipa = std::env::var("PROCREATE_IPA").unwrap_or_else(|_| {
+            format!("{}/../../../Databases/Procreate_5.4.8_16.3_LeTi.ipa", env!("CARGO_MANIFEST_DIR"))
+        });
+        let Some(zip) = ZipReader::open(std::path::Path::new(&ipa)) else {
+            eprintln!("skipped: no app image at {ipa}");
+            return;
+        };
+        let presets: Vec<String> = zip.names().filter(|name| name.ends_with(".brush")).map(str::to_owned).collect();
+        // the presets that hold each path
+        let mut held: BTreeMap<String, usize> = BTreeMap::new();
+        let mut refused: BTreeSet<&str> = BTreeSet::new();
+        for name in &presets {
+            // the reader takes it for a brush, and its archive walks
+            let paths = (|| {
+                let bytes = zip.read(name)?;
+                let inner = ZipReader::new(&bytes)?;
+                read_zip(&inner)?;
+                Some(Archive::read(&inner.read("Brush.archive")?)?.paths())
+            })();
+            let Some(paths) = paths else {
+                refused.insert(name);
+                continue;
+            };
+            for path in paths {
+                *held.entry(path).or_insert(0) += 1;
+            }
+        }
+        let unknown: Vec<&String> = held.keys().filter(|path| !evidence.contains(path.as_str())).collect();
+        // the top-level keys the reader carries into a control or another field
+        let mut taken: BTreeSet<&str> = BTreeSet::new();
+        taken.extend(PLAIN.iter().map(|&(_, key, _)| key));
+        taken.extend(PRESSURE_CURVES.iter().map(|&(_, key)| key));
+        taken.extend(ABSENT.iter().map(|&(key, _)| key));
+        taken.extend(SLIDERS.iter().flat_map(|&(size, opacity)| [size, opacity]));
+        taken.extend(READ_IN.iter().copied());
+        // a preset's own settings, most shared first: these are its top-level keys
+        let dropped: Vec<&str> = held
+            .iter()
+            .filter(|(path, count)| **count == presets.len() && !path.contains('.') && !taken.contains(path.as_str()))
+            .map(|(path, _)| path.as_str())
+            .collect();
+        let missing: Vec<&&str> = evidence.iter().filter(|path| !held.contains_key(**path)).collect();
+        println!("presets read: {} of {}", presets.len() - refused.len(), presets.len());
+        println!("top-level paths in every preset that no control carries: {}", dropped.len());
+        for path in &dropped {
+            println!("  {path}");
+        }
+        assert!(refused.is_empty(), "presets the reader refused: {refused:?}");
+        assert!(unknown.is_empty(), "paths the evidence does not hold: {unknown:?}");
+        assert!(missing.is_empty(), "paths no preset holds: {missing:?}");
+    }
+
     #[test]
     fn a_size_past_what_the_controls_reach_is_kept_to_their_end() {
         let mut b = Brush::round_pen();

@@ -71,6 +71,60 @@ impl Archive {
         self.object(self.root)
     }
 
+    /// Every key path in the graph from the root, for the evidence check in `brushfile`: dotted
+    /// keys, `[]` for a list's items, `$` keys skipped. A shared object appears under each path
+    /// that reaches it. Stops at 8 levels deep and 50000 steps, so a cycle ends there.
+    #[cfg(test)]
+    pub fn paths(&self) -> Vec<String> {
+        let mut paths = std::collections::BTreeSet::new();
+        let mut steps = 0;
+        if let Some(root) = self.objects.get(usize::try_from(self.root).unwrap_or(usize::MAX)) {
+            self.walk(root, "", 0, &mut steps, &mut paths);
+        }
+        paths.into_iter().collect()
+    }
+
+    #[cfg(test)]
+    fn walk(
+        &self,
+        value: &Value,
+        path: &str,
+        depth: usize,
+        steps: &mut usize,
+        paths: &mut std::collections::BTreeSet<String>,
+    ) {
+        if depth > 8 || *steps > 50_000 {
+            return;
+        }
+        *steps += 1;
+        match value {
+            Value::Uid(uid) => {
+                if let Some(next) = self.objects.get(usize::try_from(*uid).unwrap_or(usize::MAX)) {
+                    self.walk(next, path, depth, steps, paths);
+                }
+                return;
+            }
+            _ => {}
+        }
+        if !path.is_empty() {
+            paths.insert(path.to_owned());
+        }
+        match value {
+            Value::Dict(entries) => {
+                for (key, item) in entries.iter().filter(|(key, _)| !key.starts_with('$')) {
+                    let child = if path.is_empty() { key.clone() } else { format!("{path}.{key}") };
+                    self.walk(item, &child, depth + 1, steps, paths);
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    self.walk(item, &format!("{path}[]"), depth + 1, steps, paths);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn object(&self, uid: u64) -> Option<Object<'_>> {
         let fields = self.objects.get(usize::try_from(uid).ok()?)?;
         match fields {
