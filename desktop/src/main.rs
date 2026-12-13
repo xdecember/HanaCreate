@@ -146,28 +146,9 @@ pub static NvOptimusEnablement: u32 = 1;
 #[unsafe(no_mangle)]
 pub static AmdPowerXpressRequestHighPerformance: u32 = 1;
 
-/// What the layers' textures may take on the GPU, bytes: past it, the layers not worked on are kept
-/// compressed in memory until needed. A graphics card's (see [`layers_on_gpu`]).
-const LAYERS_ON_GPU: u64 = 2 << 30;
-/// The least they may take on a GPU that shares the computer's memory.
-const LAYERS_ON_SHARED_GPU_LEAST: u64 = 512 << 20;
-
-/// What the layers' textures may take on the GPU (see [`LAYERS_ON_GPU`]), on a GPU that has its own
-/// memory or `shares` the computer's `memory` (bytes, none if the system doesn't say). A graphics
-/// card holds 2 GiB of them. An integrated GPU has at most half the computer's memory (as Windows
-/// gives it), which the system and every other app draw on too, and running out of it loses the
-/// device (wgpu loses it on a copy it can't make room for): its layers take an eighth of the
-/// computer's memory, 512 MiB to 2 GiB. A laptop of 8 GB gives them 1 GiB, which the canvas takes
-/// for a device of little memory: its history's older steps kept compressed off the GPU, and fewer
-/// of wet paint's marks to go back to.
-fn layers_on_gpu(shares: bool, memory: Option<u64>) -> u64 {
-    match (shares, memory) {
-        (false, _) => LAYERS_ON_GPU,
-        (true, Some(memory)) => (memory / 8).clamp(LAYERS_ON_SHARED_GPU_LEAST, LAYERS_ON_GPU),
-        (true, None) => LAYERS_ON_GPU / 2,
-    }
-}
-
+/// Desktop wgpu does not expose portable total-VRAM or global GPU-memory-budget queries. Keep the
+/// platform-reported budget unknown instead of inventing a cap from adapter type or system RAM.
+/// HanaCreate's managed GPU tile caches account for their own allocations and obey device limits.
 /// The computer's memory, bytes; none if the system doesn't say.
 #[cfg(windows)]
 #[allow(unsafe_code)]
@@ -533,34 +514,43 @@ impl ApplicationHandler for App {
             }),
             _ => None,
         };
-        let screen =
-            match Screen::new(window, &display, order, from, tried, startup::gpu_trying, self.wake.clone(), memory) {
-                Ok((mut s, backend)) => {
-                    startup::gpu_made(backend);
-                    // on OpenGL, whether the drivers gave it the GPU Direct3D 12 would draw with
-                    startup::gpu_drawing(&s.gpu.adapter.get_info());
-                    // the layers' room on the GPU, by whether its memory is the computer's (before any
-                    // canvas is made)
-                    let gpu_cap = layers_on_gpu(s.gpu.shares_memory(), memory_total());
-                    log::info!("the GPU memory cap for renderer work is {} MB", gpu_cap >> 20);
-                    if let (Some(total), Some(available)) = (memory_total(), memory_available()) {
-                        let sample = hanacreate_renderer::DeviceMemory {
-                            total_system_bytes: total,
-                            available_system_bytes: available,
-                            gpu_memory_cap_bytes: Some(gpu_cap),
-                        };
-                        procraft_core::update_device_memory_sample(total, available, Some(gpu_cap));
-                        s.update_memory(sample);
-                    }
-                    s
-                }
-                Err(e) => {
-                    log::error!("no GPU for the window:\n{e}");
-                    files::tell("HanaCreate can't draw", &startup::no_gpu_text(&e));
-                    event_loop.exit();
-                    return;
-                }
-            };
+        let screen = match Screen::new(
+            window,
+            &display,
+            order,
+            from,
+            tried,
+            startup::gpu_trying,
+            self.wake.clone(),
+            memory,
+        ) {
+            Ok((mut s, backend)) => {
+                startup::gpu_made(backend);
+                // on OpenGL, whether the drivers gave it the GPU Direct3D 12 would draw with
+                startup::gpu_drawing(&s.gpu.adapter.get_info());
+                // Adapter limits are hard API capabilities; total VRAM is not exposed by
+                // portable wgpu. Do not substitute a guessed 2 GiB cap for a real budget.
+                let info = s.gpu.adapter.get_info();
+                let limits = s.gpu.device.limits();
+                log::info!(
+                    "GPU adapter={} vendor={:#06x} device={:#06x} type={:?} backend={:?}; max_buffer={} max_storage_binding={}; dedicated GPU budget unavailable through wgpu",
+                    info.name,
+                    info.vendor,
+                    info.device,
+                    info.device_type,
+                    info.backend,
+                    limits.max_buffer_size,
+                    limits.max_storage_buffer_binding_size,
+                );
+                s
+            }
+            Err(e) => {
+                log::error!("no GPU for the window:\n{e}");
+                files::tell("HanaCreate can't draw", &startup::no_gpu_text(&e));
+                event_loop.exit();
+                return;
+            }
+        };
         // Screen Size's artwork is the screen's size
         self.gallery.screen_px = screen
             .window
@@ -720,16 +710,17 @@ impl ApplicationHandler for App {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if self.last_memory_sample.elapsed() >= Duration::from_secs(5) {
             if let (Some(total), Some(available)) = (memory_total(), memory_available()) {
-                let gpu_cap = self.screen.as_ref().map(|screen| layers_on_gpu(screen.gpu.shares_memory(), Some(total)));
+                // No portable desktop API reports a global GPU budget here. Keep it unknown;
+                // managed caches track their own allocations and admission uses adapter limits.
                 let sample = hanacreate_renderer::DeviceMemory {
                     total_system_bytes: total,
                     available_system_bytes: available,
-                    gpu_memory_cap_bytes: gpu_cap,
+                    gpu_memory_cap_bytes: None,
                 };
                 if let Some(screen) = self.screen.as_mut() {
                     screen.update_memory(sample);
                 }
-                procraft_core::update_device_memory_sample(total, available, gpu_cap);
+                procraft_core::update_device_memory_sample(total, available, None);
             }
             self.last_memory_sample = Instant::now();
         }
@@ -1724,23 +1715,5 @@ mod tests {
             // SAFETY: the export is one of the u32 statics above, there for the process's life
             assert_eq!(unsafe { std::ptr::read(at as *const u32) }, 1);
         }
-    }
-
-    #[test]
-    fn a_gpu_sharing_the_computers_memory_gives_the_layers_an_eighth_of_it() {
-        use super::layers_on_gpu;
-        const GB: u64 = 1 << 30;
-        // a graphics card: 2 GiB, whatever the computer has
-        assert_eq!(layers_on_gpu(false, Some(8 * GB)), 2 * GB);
-        assert_eq!(layers_on_gpu(false, None), 2 * GB);
-        // an integrated GPU: an eighth of the computer's memory, 512 MiB to 2 GiB (a laptop of 8 GB,
-        // as #341's, 1 GiB: a device of little memory to the canvas, at most 1280 MiB)
-        assert_eq!(layers_on_gpu(true, Some(8 * GB)), GB);
-        assert!(layers_on_gpu(true, Some(8 * GB)) <= 1280 << 20);
-        assert_eq!(layers_on_gpu(true, Some(4 * GB)), 512 << 20);
-        assert_eq!(layers_on_gpu(true, Some(2 * GB)), 512 << 20);
-        assert_eq!(layers_on_gpu(true, Some(16 * GB)), 2 * GB);
-        assert_eq!(layers_on_gpu(true, Some(64 * GB)), 2 * GB);
-        assert_eq!(layers_on_gpu(true, None), GB);
     }
 }
