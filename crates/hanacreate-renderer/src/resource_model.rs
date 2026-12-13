@@ -32,6 +32,10 @@ pub struct MemoryTelemetry {
     pub allocation_rate_bytes_per_second: Option<u64>,
     pub swap_in_bytes_per_second: Option<u64>,
     pub swap_out_bytes_per_second: Option<u64>,
+    /// Linux reports paging counters in pages; keep them distinct from byte rates until page size
+    /// has been obtained from the operating system.
+    pub swap_in_pages_per_second: Option<u64>,
+    pub swap_out_pages_per_second: Option<u64>,
     pub major_faults_per_second: Option<u64>,
     pub compressed_bytes: Option<u64>,
 }
@@ -128,8 +132,12 @@ pub enum ResourcePressure {
 /// false critical state; OS-provided pressure should be added by platform adapters when available.
 pub fn classify_pressure(snapshot: DeviceSnapshot) -> ResourcePressure {
     let memory = snapshot.memory;
-    let swap_active =
-        memory.swap_in_bytes_per_second.unwrap_or(0).saturating_add(memory.swap_out_bytes_per_second.unwrap_or(0));
+    let swap_active = memory
+        .swap_in_bytes_per_second
+        .unwrap_or(0)
+        .saturating_add(memory.swap_out_bytes_per_second.unwrap_or(0))
+        .saturating_add(memory.swap_in_pages_per_second.unwrap_or(0))
+        .saturating_add(memory.swap_out_pages_per_second.unwrap_or(0));
     let major_faults = memory.major_faults_per_second.unwrap_or(0);
     let memory_ratio = memory
         .available_bytes
@@ -222,6 +230,107 @@ pub fn next_gpu_chunk_bytes(
     u64::try_from(scaled.clamp(lower, upper)).unwrap_or(maximum).clamp(minimum, maximum)
 }
 
+/// Linux `/proc` sampler. It reports only portable kernel counters; GPU and thermal telemetry
+/// remain unknown unless a backend-specific adapter supplies them.
+#[cfg(target_os = "linux")]
+pub struct LinuxTelemetrySampler {
+    previous: Option<(std::time::Instant, u64, u64, u64, u64, u64)>,
+}
+
+#[cfg(target_os = "linux")]
+impl Default for LinuxTelemetrySampler {
+    fn default() -> Self {
+        Self { previous: None }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxTelemetrySampler {
+    pub fn sample(&mut self) -> std::io::Result<DeviceSnapshot> {
+        let meminfo = std::fs::read_to_string("/proc/meminfo")?;
+        let vmstat = std::fs::read_to_string("/proc/vmstat")?;
+        let stat = std::fs::read_to_string("/proc/stat")?;
+        let process = std::fs::read_to_string("/proc/self/status")?;
+        let now = std::time::Instant::now();
+        let total = proc_kib(&meminfo, "MemTotal:").unwrap_or(0).saturating_mul(1024);
+        let available = proc_kib(&meminfo, "MemAvailable:").unwrap_or(0).saturating_mul(1024);
+        let rss = proc_kib(&process, "VmRSS:").unwrap_or(0).saturating_mul(1024);
+        let (cpu_total, cpu_idle) = proc_cpu(&stat).unwrap_or((0, 0));
+        let swap_in = proc_counter(&vmstat, "pswpin").unwrap_or(0);
+        let swap_out = proc_counter(&vmstat, "pswpout").unwrap_or(0);
+        let major_faults = proc_counter(&vmstat, "pgmajfault").unwrap_or(0);
+        let rates = self.previous.map(|(at, old_total, old_idle, old_in, old_out, old_faults)| {
+            let elapsed = now.duration_since(at).as_secs_f64().max(f64::MIN_POSITIVE);
+            let cpu_delta = cpu_total.saturating_sub(old_total);
+            let idle_delta = cpu_idle.saturating_sub(old_idle);
+            let utilization = if cpu_delta == 0 {
+                None
+            } else {
+                Some(((cpu_delta.saturating_sub(idle_delta) as f64 / cpu_delta as f64) * 10_000.0).clamp(0.0, 10_000.0)
+                    as u16)
+            };
+            let rate = |current: u64, previous: u64| Some((current.saturating_sub(previous) as f64 / elapsed) as u64);
+            (utilization, rate(swap_in, old_in), rate(swap_out, old_out), rate(major_faults, old_faults))
+        });
+        self.previous = Some((now, cpu_total, cpu_idle, swap_in, swap_out, major_faults));
+        let utilization = rates.and_then(|sample| sample.0);
+        let swap_in_rate = rates.and_then(|sample| sample.1);
+        let swap_out_rate = rates.and_then(|sample| sample.2);
+        let fault_rate = rates.and_then(|sample| sample.3);
+        Ok(DeviceSnapshot {
+            sampled_at_micros: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_micros()
+                .min(u128::from(u64::MAX)) as u64,
+            cpu: CpuTelemetry {
+                logical_processors: std::thread::available_parallelism().ok().and_then(|n| u16::try_from(n.get()).ok()),
+                utilization_basis_points: utilization,
+                ..Default::default()
+            },
+            memory: MemoryTelemetry {
+                total_bytes: (total > 0).then_some(total),
+                available_bytes: (available > 0).then_some(available),
+                process_resident_bytes: (rss > 0).then_some(rss),
+                swap_in_pages_per_second: swap_in_rate,
+                swap_out_pages_per_second: swap_out_rate,
+                major_faults_per_second: fault_rate,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn proc_kib(contents: &str, key: &str) -> Option<u64> {
+    contents.lines().find_map(|line| {
+        let rest = line.strip_prefix(key)?;
+        let mut fields = rest.split_whitespace();
+        let value = fields.next()?.parse::<u64>().ok()?;
+        (fields.next()? == "kB").then_some(value)
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn proc_counter(contents: &str, key: &str) -> Option<u64> {
+    contents.lines().find_map(|line| {
+        let (name, value) = line.split_once(char::is_whitespace)?;
+        (name == key).then(|| value.trim().parse().ok()).flatten()
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn proc_cpu(contents: &str) -> Option<(u64, u64)> {
+    let line = contents.lines().find(|line| line.starts_with("cpu "))?;
+    let values = line.split_whitespace().skip(1).map(str::parse::<u64>).collect::<Result<Vec<_>, _>>().ok()?;
+    if values.len() < 4 {
+        return None;
+    }
+    let total = values.iter().copied().fold(0u64, u64::saturating_add);
+    Some((total, values[3].saturating_add(values.get(4).copied().unwrap_or(0))))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -232,6 +341,14 @@ mod tests {
             pressure,
             allow_speculation,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_proc_parsers_read_memory_vmstat_and_cpu_counters() {
+        assert_eq!(proc_kib("MemTotal: 8192 kB\nMemAvailable: 4096 kB", "MemTotal:"), Some(8192));
+        assert_eq!(proc_counter("pswpin 12\npgmajfault 8", "pgmajfault"), Some(8));
+        assert_eq!(proc_cpu("cpu 10 2 3 40 5 1 1 0 0 0"), Some((62, 45)));
     }
 
     #[test]

@@ -27,7 +27,7 @@ No global mutex should span platform sampling, document transactions, GPU submis
 
 ## Feedback and calibration
 
-The first implementation adds a platform-neutral telemetry contract and measured-cost feedback primitive. It does not yet collect every signal on every platform. Adapters must report only values they can actually measure. Cost profiles should be keyed by adapter/backend/driver/OS/renderer version and invalidated when those inputs change.
+The first implementation adds a platform-neutral telemetry contract, a Linux `/proc` sampler for CPU utilization, process RSS, available RAM, swap paging rates and major faults, and measured-cost feedback primitives. It does not yet collect every signal on every platform. Adapters must report only values they can actually measure. Linux swap rates remain in kernel page units until the platform adapter supplies page size; they are not mislabeled as bytes. Cost profiles should be keyed by adapter/backend/driver/OS/renderer version and invalidated when those inputs change.
 
 The benchmark harness should measure CPU brush evaluation, tile decode, GPU allocation, texture sampling, compute throughput, compositing, upload/readback, pipeline creation, and end-to-end stylus-to-visible-pixel latency. Record p50/p95/p99, allocation failures and thermal state over sustained runs. Calibration is background-priority and must stop during active painting.
 
@@ -43,7 +43,7 @@ The benchmark harness should measure CPU brush evaluation, tile decode, GPU allo
 
 - Android: combine ActivityManager memory, `/proc/meminfo`, process stats, Android thermal APIs and GPU adapter/device limits; expose only available signals.
 - iOS: combine process memory headroom, Metal recommended working set, thermal state and GPU command-buffer timing; do not label recommended working set as free VRAM.
-- Linux/desktop: parse `/proc/meminfo`, `/proc/vmstat`, `/proc/self/status` and `/proc/stat`; use backend-specific GPU timing where available.
+- Linux/desktop: the renderer module now samples `/proc/meminfo`, `/proc/vmstat`, `/proc/self/status` and `/proc/stat`; wire its snapshots into the native session resource policy and add backend-specific GPU timing.
 - Windows/macOS: add native process/system memory, thermal and GPU telemetry adapters.
 - Connect actual resource allocations to the ledger and measured execution feedback to tile/stamp chunk sizing.
 - Replace fixed concurrency caps only after per-device sustained benchmarks demonstrate safe worker counts.
