@@ -2,11 +2,11 @@
 //! SQLite history store without depending on Android, a window surface or the legacy ProCraft core.
 
 use hanacreate_document::{ContentId, DigestAlgorithm, Document, LinearRgba16};
+pub use hanacreate_engine::{CropRect, InputQueueError, PendingInput, StrokeId, StrokeInputSender, StrokeTemplate};
 use hanacreate_engine::{
     DocumentObjectStore, DocumentSession, EditError, RenderSnapshot, StrokeInputReceiver, Transaction,
     stroke_input_channel,
 };
-pub use hanacreate_engine::{InputQueueError, PendingInput, StrokeId, StrokeInputSender, StrokeTemplate};
 use hanacreate_renderer::{
     BudgetError, CpuRenderError, DeviceMemory, LogicalTileSpec, MemoryBudgets, RenderAdmission,
     RendererResourceManager, TilePriority, render_document_scanlines, render_standard_paint_layer_tile,
@@ -104,6 +104,13 @@ impl HanaCreateSession {
     /// Call only after handling the semantic error returned by process_input.
     pub fn discard_rejected_input(&mut self) -> bool {
         self.input_receiver.discard_rejected_command()
+    }
+
+    /// Applies an axis-aligned crop to procedural Standard Paint content as one native undo step.
+    /// Pixel-native layers currently return a typed unsupported-content error without mutation.
+    pub fn crop(&mut self, rect: CropRect) -> Result<(), SessionError> {
+        self.engine.crop(rect)?;
+        Ok(())
     }
 
     pub fn apply(&mut self, transaction: Transaction) -> Result<(), SessionError> {
@@ -450,7 +457,7 @@ mod tests {
         CURRENT_PROCEDURAL_STROKE_VERSION, CanvasExtent, CanvasUnit, ColorProfile, DocumentId, Fixed, Layer, LayerId,
         LinearRgba16, Opacity, Rational, StampShape, StandardPaintOperation, StandardPaintOperationKind,
     };
-    use hanacreate_engine::Edit;
+    use hanacreate_engine::{CropRect, Edit};
 
     fn document() -> Document {
         Document {
@@ -543,6 +550,41 @@ mod tests {
             .expect("render native session");
         assert_eq!(rows, 64);
         assert!(saw_paint);
+    }
+
+    #[test]
+    fn cropped_session_renders_and_persists_the_new_revision_without_full_canvas_pixels() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("cropped.hanacreate");
+        let mut session = HanaCreateSession::new(document()).expect("new native session");
+        append_stroke_at(&mut session, 16, 16);
+        let mut source_rows = Vec::new();
+        session
+            .render_scanlines(64, 64, 64.0, 64.0, |_, pixels| {
+                source_rows.push(pixels.to_vec());
+                Ok(())
+            })
+            .expect("render source revision");
+
+        session.crop(CropRect { x: 8, y: 8, width: 32, height: 32 }).expect("native crop");
+        assert_eq!(session.document().extent.pixel_size(), Ok((32, 32)));
+
+        let mut rows = 0u32;
+        session
+            .render_scanlines(32, 32, 32.0, 32.0, |row, pixels| {
+                assert_eq!(row, rows);
+                let source = source_rows.get(usize::try_from(row + 8).expect("row index")).expect("source row");
+                assert_eq!(pixels, &source[8..40], "cropped output must equal the corresponding source pixels");
+                rows += 1;
+                Ok(())
+            })
+            .expect("render cropped revision");
+        assert_eq!(rows, 32);
+
+        session.save_sqlite(&path, 2_000, Some("Cropped")).expect("save crop revision");
+        let reopened = HanaCreateSession::open_sqlite(&path).expect("reopen cropped revision");
+        assert_eq!(reopened.document(), session.document());
+        assert_eq!(reopened.document().extent.pixel_size(), Ok((32, 32)));
     }
 
     #[test]

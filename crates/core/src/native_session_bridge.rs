@@ -11,7 +11,7 @@ use hanacreate_document::{
 };
 use hanacreate_renderer::{DeviceMemory, TilePriority};
 use hanacreate_session::{
-    HanaCreateSession, InputQueueError, PendingInput, StrokeId, StrokeInputSender, StrokeTemplate,
+    CropRect, HanaCreateSession, InputQueueError, PendingInput, StrokeId, StrokeInputSender, StrokeTemplate,
 };
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -339,6 +339,18 @@ impl NativeStandardPaintSession {
             self.input.lock().map_err(|_| NativeSessionBridgeError::failure("input sender lock is poisoned"))?;
         let _ = self.flush_pending(&mut ingress, &input)?;
         u32::try_from(processed).map_err(NativeSessionBridgeError::failure)
+    }
+
+    /// Crops the native HanaCreate document. Input is drained first so the crop cannot overtake
+    /// accepted stylus samples. The crop is one undoable document transaction.
+    pub fn crop(&self, x: u32, y: u32, width: u32, height: u32) -> Result<(), NativeSessionBridgeError> {
+        let _save = self.save_gate.lock().map_err(|_| NativeSessionBridgeError::failure("save gate is poisoned"))?;
+        let mut ingress =
+            self.ingress.lock().map_err(|_| NativeSessionBridgeError::failure("input queue lock is poisoned"))?;
+        let input =
+            self.input.lock().map_err(|_| NativeSessionBridgeError::failure("input sender lock is poisoned"))?;
+        self.drain_all_input(&mut ingress, &input)?;
+        self.lock_session()?.crop(CropRect { x, y, width, height }).map_err(NativeSessionBridgeError::failure)
     }
 
     pub fn undo(&self) -> Result<(), NativeSessionBridgeError> {

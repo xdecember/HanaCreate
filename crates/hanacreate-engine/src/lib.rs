@@ -5,8 +5,9 @@
 //! state and content IDs through separate adapters.
 
 use hanacreate_document::{
-    BlendMode, ContentId, DigestAlgorithm, Document, DocumentError, HybridContent, Layer, LayerContent, LayerId,
-    Opacity, OperationRef, RasterContent, StandardPaintContent, StandardPaintOperation, TileCoord,
+    BlendMode, CanvasExtent, ContentId, DigestAlgorithm, Document, DocumentError, HybridContent, Layer, LayerContent,
+    LayerId, Opacity, OperationRef, RasterContent, Rational, StandardPaintContent, StandardPaintOperation,
+    StandardPaintOperationKind, TileCoord,
 };
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -28,6 +29,7 @@ pub enum Edit {
     RemovePaintOperation { id: LayerId, index: usize },
     InsertPaintOperation { id: LayerId, index: usize, operation: StandardPaintOperation },
     SetTile { id: LayerId, coordinate: TileCoord, content: Option<ContentId> },
+    SetExtent { extent: CanvasExtent },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Default)]
@@ -78,6 +80,8 @@ pub enum EditError {
     UnsupportedContentDigest(ContentId),
     InvalidPaintPayload(ContentId),
     Serialization(String),
+    InvalidCropRect,
+    CropUnsupportedContent(LayerId),
 }
 
 impl fmt::Display for EditError {
@@ -118,6 +122,11 @@ impl fmt::Display for EditError {
                 write!(formatter, "Standard Paint payload {id:?} is invalid or unsupported")
             }
             Self::Serialization(message) => write!(formatter, "could not serialize Standard Paint payload: {message}"),
+            Self::InvalidCropRect => formatter.write_str("crop rectangle is outside the document or has zero area"),
+            Self::CropUnsupportedContent(id) => write!(
+                formatter,
+                "layer {id:?} contains pixel-native or unsupported content that needs tile conversion before cropping"
+            ),
         }
     }
 }
@@ -477,6 +486,16 @@ struct HistoryEntry {
     inverse: Vec<Edit>,
 }
 
+/// Integer pixel rectangle retained by an axis-aligned crop. Crop geometry is document data;
+/// raster conversion remains a renderer/storage concern.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CropRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
 pub struct DocumentSession {
     document: Arc<Document>,
     undo: Vec<HistoryEntry>,
@@ -718,6 +737,130 @@ impl DocumentSession {
         visit(&self.document.layers, target)
     }
 
+    /// Crops a procedural Standard Paint document without materializing pixels. Existing stroke
+    /// payloads are rewritten as immutable content-addressed objects with a translated document
+    /// transform. The transaction is one undo/redo step; unsupported pixel-native layers fail
+    /// before the document revision changes.
+    pub fn crop(&mut self, rect: CropRect) -> Result<(), EditError> {
+        let (canvas_width, canvas_height) = self.document.extent.pixel_size().map_err(DocumentError::InvalidExtent)?;
+        let right = rect.x.checked_add(rect.width).ok_or(EditError::InvalidCropRect)?;
+        let bottom = rect.y.checked_add(rect.height).ok_or(EditError::InvalidCropRect)?;
+        if rect.width == 0 || rect.height == 0 || right > canvas_width || bottom > canvas_height {
+            return Err(EditError::InvalidCropRect);
+        }
+        let old_extent = self.document.extent;
+        let width = Rational::new(
+            old_extent.width().numerator().checked_mul(u64::from(rect.width)).ok_or(EditError::InvalidCropRect)?,
+            old_extent.width().denominator().checked_mul(u64::from(canvas_width)).ok_or(EditError::InvalidCropRect)?,
+        )
+        .map_err(|_| EditError::InvalidCropRect)?;
+        let height = Rational::new(
+            old_extent.height().numerator().checked_mul(u64::from(rect.height)).ok_or(EditError::InvalidCropRect)?,
+            old_extent
+                .height()
+                .denominator()
+                .checked_mul(u64::from(canvas_height))
+                .ok_or(EditError::InvalidCropRect)?,
+        )
+        .map_err(|_| EditError::InvalidCropRect)?;
+        let next_extent = CanvasExtent::new(width, height, old_extent.unit(), old_extent.dpi())
+            .map_err(|error| EditError::Document(DocumentError::InvalidExtent(error)))?;
+
+        fn collect(
+            layers: &[Layer],
+            objects: &DocumentObjectStore,
+            offset_x: i64,
+            offset_y: i64,
+            edits: &mut Vec<Edit>,
+            replacements: &mut Vec<Vec<u8>>,
+        ) -> Result<(), EditError> {
+            for layer in layers {
+                if layer.mask.is_some() {
+                    return Err(EditError::CropUnsupportedContent(layer.id));
+                }
+                match &layer.content {
+                    LayerContent::StandardPaint(content) => {
+                        if !content.checkpoints.is_empty() || !content.rasterization_boundaries.is_empty() {
+                            return Err(EditError::CropUnsupportedContent(layer.id));
+                        }
+                        for (index, operation) in content.operations.iter().enumerate() {
+                            let StandardPaintOperationKind::ProceduralStroke { payload } = &operation.kind else {
+                                return Err(EditError::CropUnsupportedContent(layer.id));
+                            };
+                            let payload = *payload;
+                            if payload.algorithm() != DigestAlgorithm::Sha256 {
+                                return Err(EditError::UnsupportedContentDigest(payload));
+                            }
+                            let bytes = objects.get(payload.digest()).ok_or(EditError::MissingPaintPayload(payload))?;
+                            let mut stroke = hanacreate_document::ProceduralStroke::decode_payload(bytes)
+                                .map_err(|_| EditError::InvalidPaintPayload(payload))?;
+                            stroke.transform.tx = hanacreate_document::Fixed::from_raw(
+                                stroke.transform.tx.raw().checked_sub(offset_x).ok_or(EditError::InvalidCropRect)?,
+                            );
+                            stroke.transform.ty = hanacreate_document::Fixed::from_raw(
+                                stroke.transform.ty.raw().checked_sub(offset_y).ok_or(EditError::InvalidCropRect)?,
+                            );
+                            let transformed =
+                                stroke.encode_payload().map_err(|error| EditError::Serialization(error.to_string()))?;
+                            let digest: [u8; 32] = Sha256::digest(&transformed).into();
+                            let next_id = ContentId::new(DigestAlgorithm::Sha256, digest);
+                            replacements.push(transformed);
+                            edits.push(Edit::RemovePaintOperation { id: layer.id, index });
+                            edits.push(Edit::InsertPaintOperation {
+                                id: layer.id,
+                                index,
+                                operation: StandardPaintOperation {
+                                    kind: StandardPaintOperationKind::ProceduralStroke { payload: next_id },
+                                },
+                            });
+                        }
+                    }
+                    LayerContent::Group(group) => {
+                        collect(&group.children, objects, offset_x, offset_y, edits, replacements)?;
+                    }
+                    _ => return Err(EditError::CropUnsupportedContent(layer.id)),
+                }
+            }
+            Ok(())
+        }
+
+        fn logical_offset(measure: Rational, pixel_offset: u32, pixel_dimension: u32) -> Result<i64, EditError> {
+            let numerator = i128::from(measure.numerator())
+                .checked_mul(i128::from(pixel_offset))
+                .and_then(|value| value.checked_mul(i128::from(hanacreate_document::Fixed::SCALE)))
+                .ok_or(EditError::InvalidCropRect)?;
+            let denominator = i128::from(measure.denominator())
+                .checked_mul(i128::from(pixel_dimension))
+                .ok_or(EditError::InvalidCropRect)?;
+            i64::try_from(numerator / denominator).map_err(|_| EditError::InvalidCropRect)
+        }
+        let offset_x = logical_offset(old_extent.width(), rect.x, canvas_width)?;
+        let offset_y = logical_offset(old_extent.height(), rect.y, canvas_height)?;
+        let mut edits = Vec::new();
+        let mut replacements = Vec::new();
+        collect(&self.document.layers, &self.objects, offset_x, offset_y, &mut edits, &mut replacements)?;
+        edits.push(Edit::SetExtent { extent: next_extent });
+
+        let mut inserted = Vec::new();
+        for bytes in replacements {
+            let id = self.insert_object(bytes);
+            if !self.document_references_object(id) {
+                inserted.push(id);
+            }
+        }
+        match self.apply(Transaction { edits }) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                for id in inserted {
+                    if !self.document_references_object(id) {
+                        Arc::make_mut(&mut self.objects).remove(id.digest());
+                    }
+                }
+                Err(error)
+            }
+        }
+    }
+
     pub fn can_undo(&self) -> bool {
         !self.undo.is_empty()
     }
@@ -890,6 +1033,11 @@ fn apply_one(document: &mut Document, edit: Edit) -> Result<Edit, EditError> {
             }
             content.operations.insert(index, operation);
             Ok(Edit::RemovePaintOperation { id, index })
+        }
+        Edit::SetExtent { extent } => {
+            let previous = document.extent;
+            document.extent = extent;
+            Ok(Edit::SetExtent { extent: previous })
         }
         Edit::SetTile { id, coordinate, content } => {
             let layer = find_layer_mut(&mut document.layers, id).ok_or(EditError::LayerNotFound(id))?;
@@ -1416,6 +1564,124 @@ mod tests {
         assert!(
             matches!(DocumentSession::new_with_objects(document, wrong_store), Err(EditError::ObjectDigestMismatch(id)) if id == payload)
         );
+    }
+
+    #[test]
+    fn procedural_crop_is_one_transaction_and_undo_redo_restore_geometry_and_extent() {
+        let mut session = DocumentSession::new(document()).expect("valid session");
+        let stroke = hanacreate_document::ProceduralStroke {
+            payload_version: hanacreate_document::CURRENT_PROCEDURAL_STROKE_VERSION,
+            brush_id: hanacreate_document::BrushId::from_bytes([7; 16]),
+            brush_version: 1,
+            program: template().program,
+            base_diameter: template().base_diameter,
+            color: template().color,
+            blend_mode: template().blend_mode,
+            deterministic_seed: 42,
+            transform: template().transform,
+            samples: vec![sample(12, 1), sample(24, 2)],
+        };
+        let payload = session.insert_object(stroke.encode_payload().expect("encode"));
+        let mut add = Transaction::new();
+        add.push(Edit::AppendPaintOperation {
+            id: layer_id(1),
+            operation: StandardPaintOperation { kind: StandardPaintOperationKind::ProceduralStroke { payload } },
+        });
+        session.apply(add).expect("add stroke");
+        let revision_before_crop = session.document().revision;
+
+        session.crop(CropRect { x: 10, y: 5, width: 80, height: 70 }).expect("crop procedural document");
+        assert_eq!(session.document().extent.pixel_size(), Ok((80, 70)));
+        assert_eq!(session.document().revision, revision_before_crop + 1);
+        let LayerContent::StandardPaint(content) = &session.document().layers[0].content else {
+            panic!("expected Standard Paint");
+        };
+        let StandardPaintOperationKind::ProceduralStroke { payload: cropped_payload } = content.operations[0].kind
+        else {
+            panic!("expected procedural payload");
+        };
+        let bytes = session.object_bytes(cropped_payload).expect("cropped payload retained");
+        let cropped = hanacreate_document::ProceduralStroke::decode_payload(&bytes).expect("decode cropped stroke");
+        assert_eq!(cropped.transform.tx.raw(), -10 * hanacreate_document::Fixed::SCALE);
+        assert_eq!(cropped.transform.ty.raw(), -5 * hanacreate_document::Fixed::SCALE);
+
+        session.undo().expect("undo crop");
+        assert_eq!(session.document().extent.pixel_size(), Ok((1_920, 1_080)));
+        let LayerContent::StandardPaint(content) = &session.document().layers[0].content else {
+            panic!("expected Standard Paint");
+        };
+        assert!(
+            matches!(content.operations[0].kind, StandardPaintOperationKind::ProceduralStroke { payload: id } if id == payload)
+        );
+        session.redo().expect("redo crop");
+        assert_eq!(session.document().extent.pixel_size(), Ok((80, 70)));
+    }
+
+    #[test]
+    fn physical_canvas_crop_translates_strokes_in_logical_units_not_pixels() {
+        let mut document = document();
+        document.extent = CanvasExtent::new(rational(10, 1), rational(10, 1), CanvasUnit::Centimeter, rational(254, 1))
+            .expect("physical extent");
+        let mut session = DocumentSession::new(document).expect("valid physical session");
+        let stroke = hanacreate_document::ProceduralStroke {
+            payload_version: hanacreate_document::CURRENT_PROCEDURAL_STROKE_VERSION,
+            brush_id: BrushId::from_bytes([6; 16]),
+            brush_version: 1,
+            program: template().program,
+            base_diameter: template().base_diameter,
+            color: template().color,
+            blend_mode: template().blend_mode,
+            deterministic_seed: 43,
+            transform: template().transform,
+            samples: vec![sample(100, 1)],
+        };
+        let payload = session.insert_object(stroke.encode_payload().expect("encode"));
+        let mut add = Transaction::new();
+        add.push(Edit::AppendPaintOperation {
+            id: layer_id(1),
+            operation: StandardPaintOperation { kind: StandardPaintOperationKind::ProceduralStroke { payload } },
+        });
+        session.apply(add).expect("add stroke");
+
+        session.crop(CropRect { x: 100, y: 200, width: 500, height: 400 }).expect("crop physical canvas");
+        assert_eq!(session.document().extent.pixel_size(), Ok((500, 400)));
+        let LayerContent::StandardPaint(content) = &session.document().layers[0].content else {
+            panic!("expected Standard Paint");
+        };
+        let StandardPaintOperationKind::ProceduralStroke { payload: cropped_payload } = content.operations[0].kind
+        else {
+            panic!("expected procedural payload");
+        };
+        let bytes = session.object_bytes(cropped_payload).expect("cropped payload");
+        let cropped = hanacreate_document::ProceduralStroke::decode_payload(&bytes).expect("decode");
+        assert_eq!(cropped.transform.tx.raw(), -hanacreate_document::Fixed::SCALE);
+        assert_eq!(cropped.transform.ty.raw(), -2 * hanacreate_document::Fixed::SCALE);
+    }
+
+    #[test]
+    fn crop_rejects_pixel_native_content_without_changing_document_or_objects() {
+        let mut document = document();
+        document.layers[0].content = LayerContent::Raster(RasterContent::default());
+        let mut session = DocumentSession::new(document).expect("valid raster document");
+        let before = session.immutable_document();
+        let object_count = session.objects.len();
+        assert_eq!(
+            session.crop(CropRect { x: 0, y: 0, width: 50, height: 50 }),
+            Err(EditError::CropUnsupportedContent(layer_id(1)))
+        );
+        assert_eq!(session.document(), before.as_ref());
+        assert_eq!(session.objects.len(), object_count);
+    }
+
+    #[test]
+    fn crop_rejects_out_of_bounds_rect_without_mutation() {
+        let mut session = DocumentSession::new(document()).expect("valid session");
+        let before = session.immutable_document();
+        assert_eq!(
+            session.crop(CropRect { x: 1_910, y: 1_070, width: 20, height: 20 }),
+            Err(EditError::InvalidCropRect)
+        );
+        assert_eq!(session.document(), before.as_ref());
     }
 
     #[test]
