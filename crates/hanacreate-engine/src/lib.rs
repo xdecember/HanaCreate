@@ -528,6 +528,40 @@ fn crop_streamed_tiles(
             let output_top = output_y * tile_size;
             let output_width = (rect.width - output_left).min(tile_size);
             let output_height = (rect.height - output_top).min(tile_size);
+            // If the crop origin is tile-aligned, complete interior destination tiles are
+            // byte-identical to source tiles. Keep their original content IDs instead of
+            // decoding and rewriting them just because the crop's far edge is unaligned.
+            if rect.x.is_multiple_of(tile_size)
+                && rect.y.is_multiple_of(tile_size)
+                && output_width == tile_size
+                && output_height == tile_size
+            {
+                let source_coordinate = TileCoord {
+                    x: i32::try_from(rect.x / tile_size + output_x).map_err(|_| EditError::InvalidCropRect)?,
+                    y: i32::try_from(rect.y / tile_size + output_y).map_err(|_| EditError::InvalidCropRect)?,
+                };
+                if let Some(id) = content.tiles.get(&source_coordinate).copied() {
+                    if id.algorithm() != DigestAlgorithm::Sha256 {
+                        return Err(EditError::UnsupportedContentDigest(id));
+                    }
+                    let bytes = objects.get(id.digest()).ok_or(EditError::MissingContentObject(id))?;
+                    let expected = usize::try_from(u64::from(tile_size) * u64::from(tile_size))
+                        .map_err(|_| EditError::InvalidCropRect)?
+                        .checked_mul(bytes_per_pixel)
+                        .ok_or(EditError::InvalidCropRect)?;
+                    if bytes.len() != expected {
+                        return Err(EditError::CropUnsupportedContent(layer_id));
+                    }
+                    cropped.insert(
+                        TileCoord {
+                            x: i32::try_from(output_x).map_err(|_| EditError::InvalidCropRect)?,
+                            y: i32::try_from(output_y).map_err(|_| EditError::InvalidCropRect)?,
+                        },
+                        id,
+                    );
+                }
+                continue;
+            }
             let pixel_count = usize::try_from(u64::from(output_width) * u64::from(output_height))
                 .map_err(|_| EditError::InvalidCropRect)?;
             let byte_count = pixel_count.checked_mul(bytes_per_pixel).ok_or(EditError::InvalidCropRect)?;
@@ -2021,6 +2055,42 @@ mod tests {
             panic!("expected raster content")
         };
         assert_eq!(raster.tiles.get(&TileCoord { x: 0, y: 0 }), Some(&cropped_id));
+    }
+
+    #[test]
+    fn unaligned_extent_crop_reuses_complete_interior_tiles() {
+        let mut document = document();
+        let mut tiles = BTreeMap::new();
+        let mut objects = BTreeMap::new();
+        for tile_y in 0..3u8 {
+            for tile_x in 0..3u8 {
+                let fill = tile_y * 3 + tile_x + 1;
+                let bytes = vec![fill; 64 * 64 * 4];
+                let id = ContentId::new(DigestAlgorithm::Sha256, Sha256::digest(&bytes).into());
+                tiles.insert(TileCoord { x: i32::from(tile_x), y: i32::from(tile_y) }, id);
+                objects.insert(*id.digest(), bytes);
+            }
+        }
+        document.layers[0].content = LayerContent::Raster(RasterContent {
+            tile_size: 64,
+            pixel_format: PixelFormat::Rgba8Linear,
+            tiles: tiles.clone(),
+        });
+        let mut session = DocumentSession::new_with_objects(document, objects).expect("valid raster document");
+        let original_object_count = session.objects.len();
+        let retained = tiles[&TileCoord { x: 1, y: 1 }];
+
+        session.crop(CropRect { x: 64, y: 64, width: 100, height: 100 }).expect("unaligned extent crop");
+        let LayerContent::Raster(raster) = &session.document().layers[0].content else {
+            panic!("expected raster content")
+        };
+        assert_eq!(raster.tiles[&TileCoord { x: 0, y: 0 }], retained);
+        assert_eq!(raster.tiles.len(), 4);
+        assert_eq!(
+            session.objects.len(),
+            original_object_count + 3,
+            "only the three partial edge tiles need new objects"
+        );
     }
 
     #[test]
