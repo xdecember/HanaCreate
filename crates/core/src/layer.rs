@@ -1,6 +1,6 @@
 //! The iPad app's window: the `CAMetalLayer` its canvas view hands over from Swift, and the wgpu
-//! surface on it. With Android's (`window.rs`), the crate's only unsafe code; the crate root names
-//! this module `window` on iPadOS, so the render thread takes either alike.
+//! surface on it. The crate root names this module `window` on iPadOS, so the render thread takes
+//! either it or Android's alike.
 #![allow(unsafe_code)]
 
 use std::ffi::c_void;

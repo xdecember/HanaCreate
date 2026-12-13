@@ -1,9 +1,7 @@
+//! Startup-only cache admission. This never limits document or layer capacity.
 #![allow(unsafe_code)]
 
-//! Startup-only cache admission. This never limits document or layer capacity.
-
 #[cfg(target_os = "android")]
-#[allow(unsafe_code)]
 #[link(name = "hanacreate_preload_policy", kind = "static")]
 unsafe extern "C" {
     fn hanacreate_preload_memory_admitted(available_bytes: u64, threshold_bytes: u64) -> i32;
@@ -13,10 +11,9 @@ unsafe extern "C" {
 #[uniffi::export]
 pub fn startup_preload_memory_admitted(available_bytes: u64, threshold_bytes: u64) -> bool {
     #[cfg(target_os = "android")]
-    #[allow(unsafe_code)]
     {
-        // Android uses the Zig implementation; host builds use the identical reference logic below
-        // so UniFFI bindings and non-Android tests can be generated without an Android toolchain.
+        // Android uses the Zig implementation. Host builds use this copy so UniFFI bindings and
+        // non-Android tests need no Android toolchain.
         unsafe { hanacreate_preload_memory_admitted(available_bytes, threshold_bytes) == 1 }
     }
     #[cfg(not(target_os = "android"))]
@@ -30,7 +27,6 @@ pub fn startup_preload_memory_admitted(available_bytes: u64, threshold_bytes: u6
 #[uniffi::export]
 pub fn startup_preload_budget_bytes(available_bytes: u64, threshold_bytes: u64, requested_bytes: u64) -> u64 {
     #[cfg(target_os = "android")]
-    #[allow(unsafe_code)]
     {
         unsafe { hanacreate_preload_budget_bytes(available_bytes, threshold_bytes, requested_bytes) }
     }

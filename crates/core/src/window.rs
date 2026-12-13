@@ -1,5 +1,5 @@
 //! The window handed over from Kotlin, the wgpu surface on it, and the screen's refreshes as the
-//! system tells them: the crate's only unsafe code.
+//! system tells them.
 #![allow(unsafe_code)]
 
 use std::ffi::c_void;

@@ -6,7 +6,7 @@ Reduce contention during startup and the first interactive canvas frame. The tar
 
 ## AZenith reference
 
-The local AZenith checkout is at `~/Projects/GitReferences/AZenith` and the upstream project is [AZenith](https://github.com/Liliya2727/AZenith), licensed under Apache-2.0. Its game-preload path detects a configured foreground game, waits five seconds, then starts a detached worker. The worker resolves the app's native-library directory (or split-APK directory) and invokes a vmtouch-derived utility with a configurable maximum file-size budget to touch file-backed pages.
+The local AZenith checkout is at `~/Projects/AZenith` and the upstream project is [AZenith](https://github.com/Liliya2727/AZenith), licensed under Apache-2.0. Its game-preload path detects a configured foreground game, waits five seconds, then starts a detached worker. The worker resolves the app's native-library directory (or split-APK directory) and invokes a vmtouch-derived utility with a configurable maximum file-size budget to touch file-backed pages.
 
 HanaCreate adapts the scheduling shape, not AZenith's privileged Android/root service or game-process policy. The five-second quiet period lets launch and first-frame work settle. The work is optional, serialized and low priority. It runs only while HanaCreate remains foregrounded on the gallery and no artwork is opening. Android memory headroom is checked before GPU preparation and again before brush preparation. If the app leaves the gallery, is backgrounded, or memory headroom falls below twice Android's low-memory threshold, the remaining speculative work is skipped and can be retried on a later foreground visit.
 
@@ -33,7 +33,7 @@ Applied here:
 1. `core.warmGpu()` to create the shared GPU device and canvas pipelines.
 2. `core.prepareBrushesBounded(brushesDir, 32 MiB)` to load the brush library into its existing process cache. Shipped brushes are initialized as usual; speculative loading of the active user-library file is skipped when that file exceeds 32 MiB. Normal on-demand brush loading remains unchanged.
 
-Memory admission is rechecked between the two phases. The policy lives in `crates/core/zig/preload_policy.zig`; `crates/core/build.rs` compiles it as a small static library for the selected Android ABI. The Rust wrapper contains the only unsafe call and exposes a safe UniFFI boolean to Kotlin. `tools/test-startup-preload-policy.sh` runs the Zig boundary tests and cross-compiles both supported Android ABIs. The worker uses one daemon thread at minimum Java priority. A skipped or interrupted attempt releases its one-shot gate so a later foreground visit can retry. Successful preparation remains one-shot for the process.
+Memory admission is rechecked between the two phases. The policy lives in `crates/core/zig/preload_policy.zig`; `crates/core/build.rs` compiles it as a small static library for the selected Android ABI. The Rust wrapper holds the unsafe call and exposes a safe UniFFI boolean to Kotlin. `tools/test-startup-preload-policy.sh` runs the Zig boundary tests and cross-compiles both supported Android ABIs. The worker uses one daemon thread at minimum Java priority. A skipped or interrupted attempt releases its one-shot gate so a later foreground visit can retry. Successful preparation remains one-shot for the process.
 
 ## Boundaries and qualification
 
