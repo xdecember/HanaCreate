@@ -29,6 +29,7 @@ pub enum Edit {
     RemovePaintOperation { id: LayerId, index: usize },
     InsertPaintOperation { id: LayerId, index: usize, operation: StandardPaintOperation },
     SetTile { id: LayerId, coordinate: TileCoord, content: Option<ContentId> },
+    SetMaskTile { id: LayerId, coordinate: TileCoord, content: Option<ContentId> },
     SetExtent { extent: CanvasExtent },
 }
 
@@ -496,6 +497,49 @@ pub struct CropRect {
     pub height: u32,
 }
 
+fn crop_aligned_tiles(
+    layer_id: LayerId,
+    content: &RasterContent,
+    canvas_width: u32,
+    canvas_height: u32,
+    rect: CropRect,
+) -> Result<BTreeMap<TileCoord, ContentId>, EditError> {
+    let size = u32::from(content.tile_size);
+    let right = rect.x.checked_add(rect.width).ok_or(EditError::InvalidCropRect)?;
+    let bottom = rect.y.checked_add(rect.height).ok_or(EditError::InvalidCropRect)?;
+    if !rect.x.is_multiple_of(size)
+        || !rect.y.is_multiple_of(size)
+        || (!right.is_multiple_of(size) && right != canvas_width)
+        || (!bottom.is_multiple_of(size) && bottom != canvas_height)
+    {
+        return Err(EditError::CropUnsupportedContent(layer_id));
+    }
+    let tile_offset_x = i32::try_from(rect.x / size).map_err(|_| EditError::InvalidCropRect)?;
+    let tile_offset_y = i32::try_from(rect.y / size).map_err(|_| EditError::InvalidCropRect)?;
+    let mut cropped = BTreeMap::new();
+    for (coordinate, content_id) in &content.tiles {
+        let left = i64::from(coordinate.x) * i64::from(size);
+        let top = i64::from(coordinate.y) * i64::from(size);
+        let tile_right = (left + i64::from(size)).min(i64::from(canvas_width));
+        let tile_bottom = (top + i64::from(size)).min(i64::from(canvas_height));
+        if left < i64::from(rect.x)
+            || top < i64::from(rect.y)
+            || tile_right > i64::from(right)
+            || tile_bottom > i64::from(bottom)
+            || tile_right <= left
+            || tile_bottom <= top
+        {
+            continue;
+        }
+        let next = TileCoord {
+            x: coordinate.x.checked_sub(tile_offset_x).ok_or(EditError::InvalidCropRect)?,
+            y: coordinate.y.checked_sub(tile_offset_y).ok_or(EditError::InvalidCropRect)?,
+        };
+        cropped.insert(next, *content_id);
+    }
+    Ok(cropped)
+}
+
 pub struct DocumentSession {
     document: Arc<Document>,
     undo: Vec<HistoryEntry>,
@@ -771,14 +815,34 @@ impl DocumentSession {
             objects: &DocumentObjectStore,
             offset_x: i64,
             offset_y: i64,
+            canvas_width: u32,
+            canvas_height: u32,
+            rect: CropRect,
             edits: &mut Vec<Edit>,
             replacements: &mut Vec<Vec<u8>>,
         ) -> Result<(), EditError> {
             for layer in layers {
-                if layer.mask.is_some() {
-                    return Err(EditError::CropUnsupportedContent(layer.id));
+                if let Some(mask) = &layer.mask {
+                    let next_tiles = crop_aligned_tiles(layer.id, &mask.content, canvas_width, canvas_height, rect)
+                        .map_err(|_| EditError::CropUnsupportedContent(layer.id))?;
+                    for coordinate in mask.content.tiles.keys() {
+                        edits.push(Edit::SetMaskTile { id: layer.id, coordinate: *coordinate, content: None });
+                    }
+                    for (coordinate, content) in next_tiles {
+                        edits.push(Edit::SetMaskTile { id: layer.id, coordinate, content: Some(content) });
+                    }
                 }
                 match &layer.content {
+                    LayerContent::Raster(content) => {
+                        let next_tiles = crop_aligned_tiles(layer.id, content, canvas_width, canvas_height, rect)
+                            .map_err(|_| EditError::CropUnsupportedContent(layer.id))?;
+                        for coordinate in content.tiles.keys() {
+                            edits.push(Edit::SetTile { id: layer.id, coordinate: *coordinate, content: None });
+                        }
+                        for (coordinate, content) in next_tiles {
+                            edits.push(Edit::SetTile { id: layer.id, coordinate, content: Some(content) });
+                        }
+                    }
                     LayerContent::StandardPaint(content) => {
                         if !content.checkpoints.is_empty() || !content.rasterization_boundaries.is_empty() {
                             return Err(EditError::CropUnsupportedContent(layer.id));
@@ -816,7 +880,17 @@ impl DocumentSession {
                         }
                     }
                     LayerContent::Group(group) => {
-                        collect(&group.children, objects, offset_x, offset_y, edits, replacements)?;
+                        collect(
+                            &group.children,
+                            objects,
+                            offset_x,
+                            offset_y,
+                            canvas_width,
+                            canvas_height,
+                            rect,
+                            edits,
+                            replacements,
+                        )?;
                     }
                     _ => return Err(EditError::CropUnsupportedContent(layer.id)),
                 }
@@ -838,7 +912,17 @@ impl DocumentSession {
         let offset_y = logical_offset(old_extent.height(), rect.y, canvas_height)?;
         let mut edits = Vec::new();
         let mut replacements = Vec::new();
-        collect(&self.document.layers, &self.objects, offset_x, offset_y, &mut edits, &mut replacements)?;
+        collect(
+            &self.document.layers,
+            &self.objects,
+            offset_x,
+            offset_y,
+            canvas_width,
+            canvas_height,
+            rect,
+            &mut edits,
+            &mut replacements,
+        )?;
         edits.push(Edit::SetExtent { extent: next_extent });
 
         let mut inserted = Vec::new();
@@ -1033,6 +1117,15 @@ fn apply_one(document: &mut Document, edit: Edit) -> Result<Edit, EditError> {
             }
             content.operations.insert(index, operation);
             Ok(Edit::RemovePaintOperation { id, index })
+        }
+        Edit::SetMaskTile { id, coordinate, content } => {
+            let layer = find_layer_mut(&mut document.layers, id).ok_or(EditError::LayerNotFound(id))?;
+            let mask = layer.mask.as_mut().ok_or(EditError::WrongLayerContent(id))?;
+            let previous = match content {
+                Some(content_id) => mask.content.tiles.insert(coordinate, content_id),
+                None => mask.content.tiles.remove(&coordinate),
+            };
+            Ok(Edit::SetMaskTile { id, coordinate, content: previous })
         }
         Edit::SetExtent { extent } => {
             let previous = document.extent;
@@ -1656,6 +1749,83 @@ mod tests {
         let cropped = hanacreate_document::ProceduralStroke::decode_payload(&bytes).expect("decode");
         assert_eq!(cropped.transform.tx.raw(), -hanacreate_document::Fixed::SCALE);
         assert_eq!(cropped.transform.ty.raw(), -2 * hanacreate_document::Fixed::SCALE);
+    }
+
+    #[test]
+    fn aligned_raster_crop_reuses_content_objects_and_undo_restores_tile_references() {
+        let mut document = document();
+        document.layers[0].content = LayerContent::Raster(RasterContent {
+            tile_size: 64,
+            pixel_format: hanacreate_document::PixelFormat::Rgba8Linear,
+            tiles: BTreeMap::new(),
+        });
+        document.layers[0].mask = Some(hanacreate_document::LayerMask {
+            id: layer_id(2),
+            visible: true,
+            content: RasterContent {
+                tile_size: 64,
+                pixel_format: hanacreate_document::PixelFormat::Rgba8Linear,
+                tiles: BTreeMap::new(),
+            },
+        });
+        let mut session = DocumentSession::new(document).expect("valid raster document");
+        let tile_id = session.insert_object(vec![0x7f; 64 * 64 * 4]);
+        let mut add_tiles = Transaction::new();
+        for y in 0..3 {
+            for x in 0..3 {
+                add_tiles.push(Edit::SetTile {
+                    id: layer_id(1),
+                    coordinate: TileCoord { x, y },
+                    content: Some(tile_id),
+                });
+                add_tiles.push(Edit::SetMaskTile {
+                    id: layer_id(1),
+                    coordinate: TileCoord { x, y },
+                    content: Some(tile_id),
+                });
+            }
+        }
+        session.apply(add_tiles).expect("add raster and mask tiles");
+        let object_count = session.objects.len();
+
+        session.crop(CropRect { x: 64, y: 64, width: 128, height: 128 }).expect("aligned raster crop");
+        let layer = session.document().layers.first().expect("raster layer");
+        let LayerContent::Raster(raster) = &layer.content else { panic!("expected raster content") };
+        let expected = BTreeMap::from([
+            (TileCoord { x: 0, y: 0 }, tile_id),
+            (TileCoord { x: 1, y: 0 }, tile_id),
+            (TileCoord { x: 0, y: 1 }, tile_id),
+            (TileCoord { x: 1, y: 1 }, tile_id),
+        ]);
+        assert_eq!(raster.tiles, expected);
+        assert_eq!(layer.mask.as_ref().expect("mask").content.tiles, expected);
+        assert_eq!(session.objects.len(), object_count, "aligned crops reuse immutable tile objects");
+
+        session.undo().expect("undo raster crop");
+        let layer = session.document().layers.first().expect("raster layer");
+        let LayerContent::Raster(raster) = &layer.content else { panic!("expected raster content") };
+        assert_eq!(raster.tiles.len(), 9);
+        assert_eq!(layer.mask.as_ref().expect("mask").content.tiles.len(), 9);
+        session.redo().expect("redo raster crop");
+        let LayerContent::Raster(raster) = &session.document().layers[0].content else {
+            panic!("expected raster content")
+        };
+        assert_eq!(raster.tiles, expected);
+    }
+
+    #[test]
+    fn unaligned_raster_crop_fails_without_mutating_document_or_objects() {
+        let mut document = document();
+        document.layers[0].content = LayerContent::Raster(RasterContent::default());
+        let mut session = DocumentSession::new(document).expect("valid raster document");
+        let before = session.immutable_document();
+        let object_count = session.objects.len();
+        assert_eq!(
+            session.crop(CropRect { x: 1, y: 1, width: 100, height: 100 }),
+            Err(EditError::CropUnsupportedContent(layer_id(1)))
+        );
+        assert_eq!(session.document(), before.as_ref());
+        assert_eq!(session.objects.len(), object_count);
     }
 
     #[test]
