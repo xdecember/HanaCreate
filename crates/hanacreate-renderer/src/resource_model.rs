@@ -345,6 +345,18 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn linux_sampler_reads_live_process_and_system_memory() {
+        let mut sampler = LinuxTelemetrySampler::default();
+        let snapshot = sampler.sample().expect("read Linux telemetry");
+        assert!(snapshot.memory.total_bytes.is_some_and(|bytes| bytes > 0));
+        assert!(snapshot.memory.available_bytes.is_some_and(|bytes| bytes > 0));
+        assert!(snapshot.memory.process_resident_bytes.is_some_and(|bytes| bytes > 0));
+        assert!(snapshot.cpu.logical_processors.is_some_and(|count| count > 0));
+        assert!(sampler.sample().is_ok(), "subsequent samples must remain available");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn linux_proc_parsers_read_memory_vmstat_and_cpu_counters() {
         assert_eq!(proc_kib("MemTotal: 8192 kB\nMemAvailable: 4096 kB", "MemTotal:"), Some(8192));
         assert_eq!(proc_counter("pswpin 12\npgmajfault 8", "pgmajfault"), Some(8));
