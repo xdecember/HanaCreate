@@ -3,7 +3,7 @@
 
 use super::{StorageError, collect_content_digests};
 use hanacreate_document::{ContentId, DigestAlgorithm, Document};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::path::Path;
@@ -74,7 +74,8 @@ impl SqliteDocumentStore {
 
     fn initialize(connection: Connection, file_backed: bool) -> Result<Self, StorageError> {
         connection.pragma_update(None, "foreign_keys", "ON")?;
-        connection.pragma_update(None, "synchronous", "NORMAL")?;
+        // FULL makes a committed revision durable across power loss, not only process crashes.
+        connection.pragma_update(None, "synchronous", "FULL")?;
         if file_backed {
             connection.pragma_update(None, "journal_mode", "WAL")?;
         }
@@ -127,7 +128,7 @@ impl SqliteDocumentStore {
         let mut object_ids = std::collections::BTreeSet::new();
         collect_content_digests(document, &mut object_ids)?;
         let json = serde_json::to_vec(document).map_err(|error| StorageError::Manifest(error.to_string()))?;
-        let transaction = self.connection.transaction()?;
+        let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let parent_id: Option<i64> = transaction
             .query_row("SELECT value FROM store_meta WHERE key='current_revision'", [], |row| row.get(0))
             .optional()?;
@@ -328,7 +329,7 @@ impl SqliteDocumentStore {
     /// Restore by creating a new revision that references the historical revision's existing
     /// immutable objects. No payload is copied through application memory or re-streamed.
     pub fn restore(&mut self, revision_id: i64, saved_at_unix_ms: u64) -> Result<SqliteSaveReport, StorageError> {
-        let transaction = self.connection.transaction()?;
+        let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (mut document, object_bytes): (Document, i64) = transaction.query_row(
             "SELECT document_json, object_bytes FROM revisions WHERE id=?1",
             params![revision_id],
@@ -395,14 +396,15 @@ impl SqliteDocumentStore {
     }
 
     pub fn delete_revision(&mut self, id: i64) -> Result<(), StorageError> {
-        let current: Option<i64> = self
-            .connection
+        let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Check the current root after acquiring the write reservation. Checking before the
+        // transaction permits another connection to publish this revision between check/delete.
+        let current: Option<i64> = transaction
             .query_row("SELECT value FROM store_meta WHERE key='current_revision'", [], |row| row.get(0))
             .optional()?;
         if current == Some(id) {
             return Err(StorageError::Manifest("cannot delete the current revision".into()));
         }
-        let transaction = self.connection.transaction()?;
         let changed = transaction.execute("DELETE FROM revisions WHERE id=?1", params![id])?;
         if changed == 0 {
             return Err(StorageError::Manifest(format!("revision {id} does not exist")));
@@ -470,6 +472,59 @@ impl SqliteDocumentStore {
             database_pages: u64::try_from(page_count).unwrap_or(0),
             page_size: u64::try_from(page_size).unwrap_or(0),
         })
+    }
+
+    /// Verifies SQLite structure, foreign-key ownership, revision roots, and every stored
+    /// content digest. This is an explicit full-store audit; it is intentionally not run on
+    /// every open because large artwork packages may contain many gigabytes of immutable data.
+    pub fn verify_integrity(&self) -> Result<(), StorageError> {
+        let integrity: String = self.connection.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+        if integrity != "ok" {
+            return Err(StorageError::Manifest(format!("SQLite integrity check failed: {integrity}")));
+        }
+        let foreign_key_failure: Option<String> = self
+            .connection
+            .query_row(
+                r#"SELECT printf('%s:%d -> %s', "table", rowid, parent) FROM pragma_foreign_key_check LIMIT 1"#,
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(failure) = foreign_key_failure {
+            return Err(StorageError::Manifest(format!("SQLite foreign-key check failed: {failure}")));
+        }
+        let orphan_count: i64 = self.connection.query_row(
+            "SELECT COUNT(*) FROM objects o WHERE NOT EXISTS (SELECT 1 FROM revision_objects ro WHERE ro.object_id=o.object_id)",
+            [],
+            |row| row.get(0),
+        )?;
+        if orphan_count != 0 {
+            return Err(StorageError::Manifest(format!("SQLite contains {orphan_count} unowned content objects")));
+        }
+        let current_exists: bool = self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM store_meta m JOIN revisions r ON r.id=m.value WHERE m.key='current_revision')",
+            [],
+            |row| row.get(0),
+        )?;
+        let has_current: bool = self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM store_meta WHERE key='current_revision')",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_current && !current_exists {
+            return Err(StorageError::Manifest("current revision pointer references a missing revision".into()));
+        }
+        let mut statement = self.connection.prepare("SELECT object_id FROM objects ORDER BY object_id")?;
+        let digests = statement.query_map([], |row| row.get::<_, Vec<u8>>(0))?;
+        // Keep verification memory bounded to one digest and the fixed-size BLOB copy buffer,
+        // even when the artwork contains millions of immutable objects.
+        for digest in digests {
+            let digest: [u8; 32] = digest?
+                .try_into()
+                .map_err(|_| StorageError::Manifest("object table contains an invalid content digest".into()))?;
+            self.read_object_to(ContentId::new(DigestAlgorithm::Sha256, digest), &mut std::io::sink())?;
+        }
+        Ok(())
     }
 
     pub fn checkpoint_wal(&self) -> Result<(), StorageError> {
@@ -558,6 +613,7 @@ mod tests {
         let saved_second = store.save(&second, &source, 200, None).expect("save second");
         assert_eq!(saved_second.objects_reused, 1);
         assert_eq!(store.metrics().expect("metrics").unique_objects, 1);
+        store.verify_integrity().expect("verify saved revisions and objects");
         let restored = store.restore(saved.revision_id, 300).expect("restore first");
         assert_eq!(store.revisions().expect("history").len(), 3);
         let summaries = store.revision_summaries().expect("history summaries");
@@ -613,6 +669,7 @@ mod tests {
                 });
             }
             store.save(&persistent, &source, 123, Some("Saved")).expect("save revision");
+            store.verify_integrity().expect("verify persisted revision");
             store.checkpoint_wal().expect("checkpoint WAL");
         }
         {
@@ -637,6 +694,26 @@ mod tests {
     }
 
     #[test]
+    fn integrity_audit_detects_corrupted_immutable_object_bytes() {
+        let mut store = SqliteDocumentStore::open_in_memory().expect("open store");
+        let bytes = b"integrity checked object".to_vec();
+        let id = ContentId::new(DigestAlgorithm::Sha256, Sha256::digest(&bytes).into());
+        let source = MemoryObjects(BTreeMap::from([(*id.digest(), bytes)]));
+        let mut doc = document(1, "Audited");
+        doc.color_profile = ColorProfile::Icc(id);
+        store.save(&doc, &source, 1, None).expect("save");
+        store.verify_integrity().expect("valid store passes audit");
+        store
+            .connection
+            .execute(
+                "UPDATE objects SET payload=?1 WHERE object_id=?2",
+                params![b"tampered immutable bytes".as_slice(), id.digest().as_slice()],
+            )
+            .expect("tamper test fixture");
+        assert!(matches!(store.verify_integrity(), Err(StorageError::DigestMismatch(found)) if found == id));
+    }
+
+    #[test]
     fn current_revision_cannot_be_deleted_and_old_objects_are_collected() {
         let mut store = SqliteDocumentStore::open_in_memory().expect("open store");
         let bytes = b"object retained only by revision one".to_vec();
@@ -651,5 +728,6 @@ mod tests {
         store.delete_revision(first.revision_id).expect("delete old revision");
         assert_eq!(store.revisions().expect("history").len(), 1);
         assert_eq!(store.metrics().expect("metrics").unique_objects, 0);
+        store.verify_integrity().expect("verify ownership after collection");
     }
 }
