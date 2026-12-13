@@ -454,8 +454,9 @@ mod tests {
     use super::*;
     use hanacreate_document::{
         AffineTransform, BlendMode, BrushId, BrushInput, BrushNode, BrushNodeId, BrushNodeKind, BrushProgram,
-        CURRENT_PROCEDURAL_STROKE_VERSION, CanvasExtent, CanvasUnit, ColorProfile, DocumentId, Fixed, Layer, LayerId,
-        LinearRgba16, Opacity, Rational, StampShape, StandardPaintOperation, StandardPaintOperationKind,
+        CURRENT_PROCEDURAL_STROKE_VERSION, CanvasExtent, CanvasUnit, ColorProfile, DocumentId, Fixed, Layer,
+        LayerContent, LayerId, LinearRgba16, Opacity, PixelFormat, RasterContent, Rational, StampShape,
+        StandardPaintOperation, StandardPaintOperationKind, TileCoord,
     };
     use hanacreate_engine::{CropRect, Edit};
 
@@ -585,6 +586,49 @@ mod tests {
         let reopened = HanaCreateSession::open_sqlite(&path).expect("reopen cropped revision");
         assert_eq!(reopened.document(), session.document());
         assert_eq!(reopened.document().extent.pixel_size(), Ok((32, 32)));
+    }
+
+    #[test]
+    fn unaligned_raster_crop_saves_and_reopens_the_transformed_tile_objects() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("raster-crop.hanacreate");
+        let mut source = Vec::with_capacity(64 * 64 * 4);
+        for y in 0..64u8 {
+            for x in 0..64u8 {
+                source.extend_from_slice(&[x, y, 33, 255]);
+            }
+        }
+        let id = hanacreate_storage::content_id(&source);
+        let mut artwork = document();
+        artwork.layers[0].content = LayerContent::Raster(RasterContent {
+            tile_size: 64,
+            pixel_format: PixelFormat::Rgba8Linear,
+            tiles: std::collections::BTreeMap::from([(TileCoord { x: 0, y: 0 }, id)]),
+        });
+        let mut session =
+            HanaCreateSession::new_with_objects(artwork, std::collections::BTreeMap::from([(*id.digest(), source)]))
+                .expect("new raster session");
+
+        session.crop(CropRect { x: 8, y: 8, width: 32, height: 32 }).expect("unaligned raster crop");
+        let LayerContent::Raster(raster) = &session.document().layers[0].content else {
+            panic!("expected raster content")
+        };
+        let cropped_id = raster.tiles[&TileCoord { x: 0, y: 0 }];
+        let cropped_snapshot = session.render_snapshot();
+        let cropped_bytes = Arc::clone(cropped_snapshot.objects.get(cropped_id.digest()).expect("cropped tile object"));
+        assert_eq!(cropped_bytes.len(), 32 * 32 * 4);
+        assert_eq!(&cropped_bytes[..4], &[8, 8, 33, 255]);
+
+        session.save_sqlite(&path, 3_000, Some("Raster crop")).expect("save raster crop");
+        let reopened = HanaCreateSession::open_sqlite(&path).expect("reopen raster crop");
+        let LayerContent::Raster(reopened_raster) = &reopened.document().layers[0].content else {
+            panic!("expected reopened raster content")
+        };
+        assert_eq!(reopened_raster.tiles[&TileCoord { x: 0, y: 0 }], cropped_id);
+        assert_eq!(
+            reopened.render_snapshot().objects.get(cropped_id.digest()).expect("reopened tile object").as_ref(),
+            cropped_bytes.as_ref(),
+        );
     }
 
     #[test]
