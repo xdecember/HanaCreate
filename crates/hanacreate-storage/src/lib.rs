@@ -429,7 +429,7 @@ fn prune_history(manifest: &mut Manifest, policy: HistoryPolicy) -> Result<usize
 fn build_dependency_manifest(
     snapshots: &[Snapshot],
     digests: &BTreeSet<[u8; 32]>,
-    existing: Option<&mut Package>,
+    mut existing: Option<&mut Package>,
     source: &impl ObjectSource,
 ) -> Result<ArtworkDependencyManifest, StorageError> {
     let content_objects =
@@ -446,7 +446,6 @@ fn build_dependency_manifest(
         collect_brush_payloads(&snapshot.document.layers, &mut brush_payloads)?;
     }
 
-    let mut existing = existing;
     let mut brush_programs = Vec::new();
     for digest in brush_payloads {
         let payload = ContentId::new(DigestAlgorithm::Sha256, digest);
@@ -618,8 +617,8 @@ mod tests {
     use hanacreate_document::{
         AffineTransform, BlendMode, BrushId, BrushInput, BrushNode, BrushNodeId, BrushNodeKind, BrushProgram,
         CanvasExtent, CanvasUnit, ColorProfile, Document, DocumentId, Fixed, Layer, LayerContent, LayerId,
-        LinearRgba16, Opacity, PixelFormat, RasterContent, Rational, ResolutionCapability, StampShape,
-        StandardPaintContent, StandardPaintOperation, StandardPaintOperationKind, StrokeSample, TileCoord,
+        LinearRgba16, Opacity, PixelFormat, ProceduralStroke, RasterContent, Rational, ResolutionCapability,
+        StampShape, StandardPaintContent, StandardPaintOperation, StandardPaintOperationKind, StrokeSample, TileCoord,
         VectorContent,
     };
     use std::collections::BTreeMap;
@@ -943,7 +942,36 @@ mod tests {
         let path = directory.join("standard.hanacreate");
         let checkpoint = b"derived-render-checkpoint".to_vec();
         let checkpoint_id = content_id(&checkpoint);
-        let stroke_payload = b"typed-standard-paint-stroke-payload".to_vec();
+        let stroke = ProceduralStroke {
+            payload_version: 1,
+            brush_id: BrushId::from_bytes([42; 16]),
+            brush_version: 7,
+            program: BrushProgram {
+                nodes: vec![
+                    BrushNode { id: BrushNodeId(0), kind: BrushNodeKind::Input(BrushInput::Pressure) },
+                    BrushNode { id: BrushNodeId(1), kind: BrushNodeKind::Input(BrushInput::Constant(Fixed::ONE)) },
+                ],
+                diameter_output: BrushNodeId(1),
+                opacity_output: BrushNodeId(0),
+                shape: StampShape::Circle,
+                spacing: Fixed::from_raw(250_000),
+            },
+            base_diameter: Fixed::from_raw(8 * Fixed::SCALE),
+            color: LinearRgba16 { red: 65_535, green: 0, blue: 0, alpha: 65_535 },
+            blend_mode: BlendMode::Normal,
+            deterministic_seed: 99,
+            transform: AffineTransform::default(),
+            samples: vec![StrokeSample {
+                x: Fixed::ZERO,
+                y: Fixed::ZERO,
+                pressure: 65_535,
+                tilt_x: 0,
+                tilt_y: 0,
+                azimuth: 0,
+                timestamp_ns: 1,
+            }],
+        };
+        let stroke_payload = stroke.encode_payload().expect("encode procedural stroke");
         let stroke_id = content_id(&stroke_payload);
         let mut objects = objects();
         objects.insert(*checkpoint_id.digest(), checkpoint.clone());

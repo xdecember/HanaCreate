@@ -231,35 +231,7 @@ impl NativeStandardPaintSession {
         stroke_id: u64,
         samples: Vec<NativePenSample>,
     ) -> Result<u32, NativeSessionBridgeError> {
-        if samples.len() > 4_096 {
-            return Err(NativeSessionBridgeError::failure("sample batch exceeds 4096 points"));
-        }
-        let samples = samples.into_iter().map(convert_sample).collect::<Result<Vec<_>, _>>()?;
-        if samples.is_empty() {
-            return Ok(0);
-        }
-        let count = u32::try_from(samples.len())
-            .map_err(|_| NativeSessionBridgeError::failure("sample batch exceeds the Kotlin bridge limit"))?;
-        let id = stroke_id_from_u64(stroke_id);
-        let mut ingress =
-            self.ingress.lock().map_err(|_| NativeSessionBridgeError::failure("input queue lock is poisoned"))?;
-        let input =
-            self.input.lock().map_err(|_| NativeSessionBridgeError::failure("input sender lock is poisoned"))?;
-        if !self.flush_pending(&mut ingress, &input)? {
-            return Ok(0);
-        }
-        match input.append_samples(id, samples) {
-            Ok(()) => Ok(count),
-            Err(InputQueueError::Full(pending)) => {
-                // The retry suffix is now owned by this bridge and will be flushed before later
-                // commands. Report the whole batch accepted so Kotlin must not enqueue it twice.
-                ingress.pending = Some(pending);
-                Ok(count)
-            }
-            Err(InputQueueError::Closed(_)) => {
-                Err(NativeSessionBridgeError::failure("native input receiver is closed"))
-            }
-        }
+        self.append_samples_with_sequence(stroke_id, None, samples)
     }
 
     /// Appends a sample batch with a per-stroke sequence watermark. The first sample passed to
@@ -269,6 +241,15 @@ impl NativeStandardPaintSession {
         &self,
         stroke_id: u64,
         first_sequence: u64,
+        samples: Vec<NativePenSample>,
+    ) -> Result<u32, NativeSessionBridgeError> {
+        self.append_samples_with_sequence(stroke_id, Some(first_sequence), samples)
+    }
+
+    fn append_samples_with_sequence(
+        &self,
+        stroke_id: u64,
+        first_sequence: Option<u64>,
         samples: Vec<NativePenSample>,
     ) -> Result<u32, NativeSessionBridgeError> {
         if samples.len() > 4_096 {
@@ -288,7 +269,11 @@ impl NativeStandardPaintSession {
         if !self.flush_pending(&mut ingress, &input)? {
             return Ok(0);
         }
-        match input.append_sequenced_samples(id, first_sequence, samples) {
+        let result = match first_sequence {
+            Some(sequence) => input.append_sequenced_samples(id, sequence, samples),
+            None => input.append_samples(id, samples),
+        };
+        match result {
             Ok(()) => Ok(count),
             Err(InputQueueError::Full(pending)) => {
                 ingress.pending = Some(pending);

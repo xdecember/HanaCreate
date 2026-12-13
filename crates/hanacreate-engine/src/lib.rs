@@ -6,7 +6,7 @@
 
 use hanacreate_document::{
     BlendMode, CanvasExtent, ContentId, DigestAlgorithm, Document, DocumentError, HybridContent, Layer, LayerContent,
-    LayerId, Opacity, OperationRef, RasterContent, Rational, StandardPaintContent, StandardPaintOperation,
+    LayerId, Opacity, OperationRef, PixelFormat, RasterContent, Rational, StandardPaintContent, StandardPaintOperation,
     StandardPaintOperationKind, TileCoord,
 };
 use sha2::{Digest as _, Sha256};
@@ -82,6 +82,7 @@ pub enum EditError {
     InvalidPaintPayload(ContentId),
     Serialization(String),
     InvalidCropRect,
+    CropAllocationFailed(usize),
     CropUnsupportedContent(LayerId),
 }
 
@@ -124,9 +125,10 @@ impl fmt::Display for EditError {
             }
             Self::Serialization(message) => write!(formatter, "could not serialize Standard Paint payload: {message}"),
             Self::InvalidCropRect => formatter.write_str("crop rectangle is outside the document or has zero area"),
+            Self::CropAllocationFailed(bytes) => write!(formatter, "could not allocate {bytes} bytes for a crop tile"),
             Self::CropUnsupportedContent(id) => write!(
                 formatter,
-                "layer {id:?} contains pixel-native or unsupported content that needs tile conversion before cropping"
+                "layer {id:?} contains content that the current crop operation cannot transform losslessly"
             ),
         }
     }
@@ -303,15 +305,15 @@ impl StrokeInputSender {
     fn enqueue(&self, command: StrokeInputCommand) -> Result<(), InputQueueError> {
         match self.sender.try_send(command) {
             Ok(()) => Ok(()),
-            Err(mpsc::TrySendError::Full(command)) => {
+            Err(error) => {
+                let closed = matches!(error, mpsc::TrySendError::Disconnected(_));
+                let command = match error {
+                    mpsc::TrySendError::Full(command) | mpsc::TrySendError::Disconnected(command) => command,
+                };
                 let mut commands = VecDeque::new();
                 commands.push_back(command);
-                Err(InputQueueError::Full(PendingInput { commands }))
-            }
-            Err(mpsc::TrySendError::Disconnected(command)) => {
-                let mut commands = VecDeque::new();
-                commands.push_back(command);
-                Err(InputQueueError::Closed(PendingInput { commands }))
+                let pending = PendingInput { commands };
+                if closed { Err(InputQueueError::Closed(pending)) } else { Err(InputQueueError::Full(pending)) }
             }
         }
     }
@@ -322,13 +324,17 @@ impl StrokeInputSender {
         while let Some(command) = pending.commands.pop_front() {
             match self.sender.try_send(command) {
                 Ok(()) => {}
-                Err(mpsc::TrySendError::Full(command)) => {
+                Err(error) => {
+                    let closed = matches!(error, mpsc::TrySendError::Disconnected(_));
+                    let command = match error {
+                        mpsc::TrySendError::Full(command) | mpsc::TrySendError::Disconnected(command) => command,
+                    };
                     pending.commands.push_front(command);
-                    return Err(InputQueueError::Full(pending));
-                }
-                Err(mpsc::TrySendError::Disconnected(command)) => {
-                    pending.commands.push_front(command);
-                    return Err(InputQueueError::Closed(pending));
+                    return if closed {
+                        Err(InputQueueError::Closed(pending))
+                    } else {
+                        Err(InputQueueError::Full(pending))
+                    };
                 }
             }
         }
@@ -362,15 +368,19 @@ impl StrokeInputSender {
         for command in &mut chunks {
             match self.sender.try_send(command) {
                 Ok(()) => {}
-                Err(mpsc::TrySendError::Full(command)) => {
+                Err(error) => {
+                    let closed = matches!(error, mpsc::TrySendError::Disconnected(_));
+                    let command = match error {
+                        mpsc::TrySendError::Full(command) | mpsc::TrySendError::Disconnected(command) => command,
+                    };
                     pending.push_back(command);
                     pending.extend(chunks);
-                    return Err(InputQueueError::Full(PendingInput { commands: pending }));
-                }
-                Err(mpsc::TrySendError::Disconnected(command)) => {
-                    pending.push_back(command);
-                    pending.extend(chunks);
-                    return Err(InputQueueError::Closed(PendingInput { commands: pending }));
+                    let pending = PendingInput { commands: pending };
+                    return if closed {
+                        Err(InputQueueError::Closed(pending))
+                    } else {
+                        Err(InputQueueError::Full(pending))
+                    };
                 }
             }
         }
@@ -398,7 +408,11 @@ impl StrokeInputSender {
                 Ok(()) => {
                     next_sequence = next_sequence.saturating_add(chunk.len() as u64);
                 }
-                Err(mpsc::TrySendError::Full(command)) => {
+                Err(error) => {
+                    let closed = matches!(error, mpsc::TrySendError::Disconnected(_));
+                    let command = match error {
+                        mpsc::TrySendError::Full(command) | mpsc::TrySendError::Disconnected(command) => command,
+                    };
                     let mut pending = VecDeque::from([command]);
                     next_sequence = next_sequence.saturating_add(chunk.len() as u64);
                     for remaining in chunks {
@@ -410,21 +424,12 @@ impl StrokeInputSender {
                         pending.push_back(command);
                         next_sequence = next_sequence.saturating_add(remaining.len() as u64);
                     }
-                    return Err(InputQueueError::Full(PendingInput { commands: pending }));
-                }
-                Err(mpsc::TrySendError::Disconnected(command)) => {
-                    let mut pending = VecDeque::from([command]);
-                    next_sequence = next_sequence.saturating_add(chunk.len() as u64);
-                    for remaining in chunks {
-                        let command = StrokeInputCommand::Samples {
-                            id,
-                            first_sequence: Some(next_sequence),
-                            samples: remaining.to_vec(),
-                        };
-                        pending.push_back(command);
-                        next_sequence = next_sequence.saturating_add(remaining.len() as u64);
-                    }
-                    return Err(InputQueueError::Closed(PendingInput { commands: pending }));
+                    let pending = PendingInput { commands: pending };
+                    return if closed {
+                        Err(InputQueueError::Closed(pending))
+                    } else {
+                        Err(InputQueueError::Full(pending))
+                    };
                 }
             }
         }
@@ -488,7 +493,7 @@ struct HistoryEntry {
 }
 
 /// Integer pixel rectangle retained by an axis-aligned crop. Crop geometry is document data;
-/// raster conversion remains a renderer/storage concern.
+/// raster transformation is tile-bounded and independent of the renderer and storage container.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CropRect {
     pub x: u32,
@@ -497,9 +502,130 @@ pub struct CropRect {
     pub height: u32,
 }
 
+/// Rebuilds only destination tiles, reading at most one source tile and holding one output tile
+/// buffer at a time. Tile payload bytes are copied without color conversion, preserving both
+/// supported linear pixel formats exactly. Sparse source tiles remain transparent.
+fn crop_streamed_tiles(
+    layer_id: LayerId,
+    content: &RasterContent,
+    objects: &DocumentObjectStore,
+    prepared_objects: &mut DocumentObjectStore,
+    canvas_width: u32,
+    canvas_height: u32,
+    rect: CropRect,
+) -> Result<BTreeMap<TileCoord, ContentId>, EditError> {
+    let tile_size = u32::from(content.tile_size);
+    let bytes_per_pixel = match content.pixel_format {
+        PixelFormat::Rgba8Linear => 4usize,
+        PixelFormat::Rgba16FloatLinear => 8usize,
+    };
+    let mut cropped = BTreeMap::new();
+    let columns = rect.width.div_ceil(tile_size);
+    let rows = rect.height.div_ceil(tile_size);
+    for output_y in 0..rows {
+        for output_x in 0..columns {
+            let output_left = output_x * tile_size;
+            let output_top = output_y * tile_size;
+            let output_width = (rect.width - output_left).min(tile_size);
+            let output_height = (rect.height - output_top).min(tile_size);
+            let pixel_count = usize::try_from(u64::from(output_width) * u64::from(output_height))
+                .map_err(|_| EditError::InvalidCropRect)?;
+            let byte_count = pixel_count.checked_mul(bytes_per_pixel).ok_or(EditError::InvalidCropRect)?;
+            let mut output = Vec::new();
+            output.try_reserve_exact(byte_count).map_err(|_| EditError::CropAllocationFailed(byte_count))?;
+            output.resize(byte_count, 0);
+            for row in 0..output_height {
+                let source_y = rect.y + output_top + row;
+                let source_tile_y = source_y / tile_size;
+                let local_y = source_y % tile_size;
+                for column in 0..output_width {
+                    let source_x = rect.x + output_left + column;
+                    let coordinate = TileCoord {
+                        x: i32::try_from(source_x / tile_size).map_err(|_| EditError::InvalidCropRect)?,
+                        y: i32::try_from(source_tile_y).map_err(|_| EditError::InvalidCropRect)?,
+                    };
+                    let Some(id) = content.tiles.get(&coordinate).copied() else {
+                        continue;
+                    };
+                    if id.algorithm() != DigestAlgorithm::Sha256 {
+                        return Err(EditError::UnsupportedContentDigest(id));
+                    }
+                    let source = objects.get(id.digest()).ok_or(EditError::MissingContentObject(id))?;
+                    let source_left = u32::try_from(coordinate.x).map_err(|_| EditError::InvalidCropRect)? * tile_size;
+                    let source_top = u32::try_from(coordinate.y).map_err(|_| EditError::InvalidCropRect)? * tile_size;
+                    let source_width = (canvas_width - source_left).min(tile_size);
+                    let source_height = (canvas_height - source_top).min(tile_size);
+                    let expected = usize::try_from(u64::from(source_width) * u64::from(source_height))
+                        .map_err(|_| EditError::InvalidCropRect)?
+                        .checked_mul(bytes_per_pixel)
+                        .ok_or(EditError::InvalidCropRect)?;
+                    if source.len() != expected {
+                        return Err(EditError::CropUnsupportedContent(layer_id));
+                    }
+                    let local_x = source_x % tile_size;
+                    if local_y >= source_height || local_x >= source_width {
+                        return Err(EditError::InvalidCropRect);
+                    }
+                    let source_offset = (usize::try_from(local_y).map_err(|_| EditError::InvalidCropRect)?
+                        * usize::try_from(source_width).map_err(|_| EditError::InvalidCropRect)?
+                        + usize::try_from(local_x).map_err(|_| EditError::InvalidCropRect)?)
+                    .checked_mul(bytes_per_pixel)
+                    .ok_or(EditError::InvalidCropRect)?;
+                    let destination_offset = (usize::try_from(row).map_err(|_| EditError::InvalidCropRect)?
+                        * usize::try_from(output_width).map_err(|_| EditError::InvalidCropRect)?
+                        + usize::try_from(column).map_err(|_| EditError::InvalidCropRect)?)
+                    .checked_mul(bytes_per_pixel)
+                    .ok_or(EditError::InvalidCropRect)?;
+                    let source_pixel = source
+                        .get(source_offset..source_offset + bytes_per_pixel)
+                        .ok_or(EditError::CropUnsupportedContent(layer_id))?;
+                    output[destination_offset..destination_offset + bytes_per_pixel].copy_from_slice(source_pixel);
+                }
+            }
+            if output.iter().any(|byte| *byte != 0) {
+                let digest: [u8; 32] = Sha256::digest(&output).into();
+                let id = ContentId::new(DigestAlgorithm::Sha256, digest);
+                prepared_objects.entry(*id.digest()).or_insert_with(|| Arc::<[u8]>::from(output));
+                cropped.insert(
+                    TileCoord {
+                        x: i32::try_from(output_x).map_err(|_| EditError::InvalidCropRect)?,
+                        y: i32::try_from(output_y).map_err(|_| EditError::InvalidCropRect)?,
+                    },
+                    id,
+                );
+            }
+        }
+    }
+    Ok(cropped)
+}
+
+fn crop_raster_content(
+    layer_id: LayerId,
+    content: &RasterContent,
+    objects: &DocumentObjectStore,
+    prepared_objects: &mut DocumentObjectStore,
+    canvas_width: u32,
+    canvas_height: u32,
+    rect: CropRect,
+) -> Result<BTreeMap<TileCoord, ContentId>, EditError> {
+    let size = u32::from(content.tile_size);
+    let right = rect.x.checked_add(rect.width).ok_or(EditError::InvalidCropRect)?;
+    let bottom = rect.y.checked_add(rect.height).ok_or(EditError::InvalidCropRect)?;
+    let aligned = rect.x.is_multiple_of(size)
+        && rect.y.is_multiple_of(size)
+        && (right.is_multiple_of(size) || right == canvas_width)
+        && (bottom.is_multiple_of(size) || bottom == canvas_height);
+    if aligned {
+        crop_aligned_tiles(layer_id, content, objects, canvas_width, canvas_height, rect)
+    } else {
+        crop_streamed_tiles(layer_id, content, objects, prepared_objects, canvas_width, canvas_height, rect)
+    }
+}
+
 fn crop_aligned_tiles(
     layer_id: LayerId,
     content: &RasterContent,
+    objects: &DocumentObjectStore,
     canvas_width: u32,
     canvas_height: u32,
     rect: CropRect,
@@ -530,6 +656,22 @@ fn crop_aligned_tiles(
             || tile_bottom <= top
         {
             continue;
+        }
+        if content_id.algorithm() != DigestAlgorithm::Sha256 {
+            return Err(EditError::UnsupportedContentDigest(*content_id));
+        }
+        let bytes = objects.get(content_id.digest()).ok_or(EditError::MissingContentObject(*content_id))?;
+        let bytes_per_pixel = match content.pixel_format {
+            PixelFormat::Rgba8Linear => 4u64,
+            PixelFormat::Rgba16FloatLinear => 8u64,
+        };
+        let expected = u64::try_from(tile_right - left)
+            .ok()
+            .and_then(|width| u64::try_from(tile_bottom - top).ok().and_then(|height| width.checked_mul(height)))
+            .and_then(|pixels| pixels.checked_mul(bytes_per_pixel))
+            .ok_or(EditError::InvalidCropRect)?;
+        if u64::try_from(bytes.len()).ok() != Some(expected) {
+            return Err(EditError::CropUnsupportedContent(layer_id));
         }
         let next = TileCoord {
             x: coordinate.x.checked_sub(tile_offset_x).ok_or(EditError::InvalidCropRect)?,
@@ -813,6 +955,7 @@ impl DocumentSession {
         fn collect(
             layers: &[Layer],
             objects: &DocumentObjectStore,
+            prepared_objects: &mut DocumentObjectStore,
             offset_x: i64,
             offset_y: i64,
             canvas_width: u32,
@@ -823,8 +966,15 @@ impl DocumentSession {
         ) -> Result<(), EditError> {
             for layer in layers {
                 if let Some(mask) = &layer.mask {
-                    let next_tiles = crop_aligned_tiles(layer.id, &mask.content, canvas_width, canvas_height, rect)
-                        .map_err(|_| EditError::CropUnsupportedContent(layer.id))?;
+                    let next_tiles = crop_raster_content(
+                        layer.id,
+                        &mask.content,
+                        objects,
+                        prepared_objects,
+                        canvas_width,
+                        canvas_height,
+                        rect,
+                    )?;
                     for coordinate in mask.content.tiles.keys() {
                         edits.push(Edit::SetMaskTile { id: layer.id, coordinate: *coordinate, content: None });
                     }
@@ -834,8 +984,15 @@ impl DocumentSession {
                 }
                 match &layer.content {
                     LayerContent::Raster(content) => {
-                        let next_tiles = crop_aligned_tiles(layer.id, content, canvas_width, canvas_height, rect)
-                            .map_err(|_| EditError::CropUnsupportedContent(layer.id))?;
+                        let next_tiles = crop_raster_content(
+                            layer.id,
+                            content,
+                            objects,
+                            prepared_objects,
+                            canvas_width,
+                            canvas_height,
+                            rect,
+                        )?;
                         for coordinate in content.tiles.keys() {
                             edits.push(Edit::SetTile { id: layer.id, coordinate: *coordinate, content: None });
                         }
@@ -883,6 +1040,7 @@ impl DocumentSession {
                         collect(
                             &group.children,
                             objects,
+                            prepared_objects,
                             offset_x,
                             offset_y,
                             canvas_width,
@@ -912,9 +1070,11 @@ impl DocumentSession {
         let offset_y = logical_offset(old_extent.height(), rect.y, canvas_height)?;
         let mut edits = Vec::new();
         let mut replacements = Vec::new();
+        let mut prepared_objects = self.objects.as_ref().clone();
         collect(
             &self.document.layers,
             &self.objects,
+            &mut prepared_objects,
             offset_x,
             offset_y,
             canvas_width,
@@ -925,21 +1085,18 @@ impl DocumentSession {
         )?;
         edits.push(Edit::SetExtent { extent: next_extent });
 
-        let mut inserted = Vec::new();
+        // Prepare the new object set separately. No object becomes visible to the live session
+        // until every tile/stroke has been transformed and the document transaction can commit.
+        let previous_objects = Arc::clone(&self.objects);
         for bytes in replacements {
-            let id = self.insert_object(bytes);
-            if !self.document_references_object(id) {
-                inserted.push(id);
-            }
+            let digest: [u8; 32] = Sha256::digest(&bytes).into();
+            prepared_objects.entry(digest).or_insert_with(|| Arc::<[u8]>::from(bytes));
         }
+        self.objects = Arc::new(prepared_objects);
         match self.apply(Transaction { edits }) {
             Ok(()) => Ok(()),
             Err(error) => {
-                for id in inserted {
-                    if !self.document_references_object(id) {
-                        Arc::make_mut(&mut self.objects).remove(id.digest());
-                    }
-                }
+                self.objects = previous_objects;
                 Err(error)
             }
         }
@@ -1814,14 +1971,109 @@ mod tests {
     }
 
     #[test]
-    fn unaligned_raster_crop_fails_without_mutating_document_or_objects() {
+    fn unaligned_raster_crop_streams_across_source_tiles_and_preserves_exact_pixels() {
         let mut document = document();
-        document.layers[0].content = LayerContent::Raster(RasterContent::default());
-        let mut session = DocumentSession::new(document).expect("valid raster document");
+        let mut tiles = BTreeMap::new();
+        let mut objects = BTreeMap::new();
+        for tile_y in 0..2u32 {
+            for tile_x in 0..2u32 {
+                let mut bytes = Vec::with_capacity(256 * 256 * 4);
+                for y in 0..256u32 {
+                    for x in 0..256u32 {
+                        bytes.extend_from_slice(&[
+                            ((tile_x * 256 + x) % 256) as u8,
+                            ((tile_y * 256 + y) % 256) as u8,
+                            17,
+                            255,
+                        ]);
+                    }
+                }
+                let id = ContentId::new(DigestAlgorithm::Sha256, Sha256::digest(&bytes).into());
+                tiles.insert(TileCoord { x: tile_x as i32, y: tile_y as i32 }, id);
+                objects.insert(*id.digest(), bytes);
+            }
+        }
+        document.layers[0].content = LayerContent::Raster(RasterContent {
+            tile_size: 256,
+            pixel_format: PixelFormat::Rgba8Linear,
+            tiles: tiles.clone(),
+        });
+        let mut session = DocumentSession::new_with_objects(document, objects).expect("valid raster document");
+
+        session.crop(CropRect { x: 200, y: 200, width: 100, height: 100 }).expect("unaligned crop across tiles");
+        let LayerContent::Raster(raster) = &session.document().layers[0].content else {
+            panic!("expected raster content")
+        };
+        let cropped_id = raster.tiles[&TileCoord { x: 0, y: 0 }];
+        let cropped = session.object_bytes(cropped_id).expect("cropped tile payload");
+        assert_eq!(cropped.len(), 100 * 100 * 4);
+        assert_eq!(&cropped[..4], &[200, 200, 17, 255]);
+        assert_eq!(&cropped[(56 * 100 + 56) * 4..(56 * 100 + 56) * 4 + 4], &[0, 0, 17, 255]);
+        assert_eq!(&cropped[(99 * 100 + 99) * 4..(99 * 100 + 99) * 4 + 4], &[43, 43, 17, 255]);
+
+        session.undo().expect("undo streamed crop");
+        let LayerContent::Raster(raster) = &session.document().layers[0].content else {
+            panic!("expected raster content")
+        };
+        assert_eq!(raster.tiles, tiles);
+        session.redo().expect("redo streamed crop");
+        let LayerContent::Raster(raster) = &session.document().layers[0].content else {
+            panic!("expected raster content")
+        };
+        assert_eq!(raster.tiles.get(&TileCoord { x: 0, y: 0 }), Some(&cropped_id));
+    }
+
+    #[test]
+    fn unaligned_crop_preserves_rgba16_float_tile_bytes() {
+        let mut document = document();
+        let mut source = Vec::with_capacity(64 * 64 * 8);
+        for y in 0..64u8 {
+            for x in 0..64u8 {
+                source.extend_from_slice(&[x, y, 1, 2, 3, 4, 5, 6]);
+            }
+        }
+        let id = ContentId::new(DigestAlgorithm::Sha256, Sha256::digest(&source).into());
+        document.layers[0].content = LayerContent::Raster(RasterContent {
+            tile_size: 64,
+            pixel_format: PixelFormat::Rgba16FloatLinear,
+            tiles: BTreeMap::from([(TileCoord { x: 0, y: 0 }, id)]),
+        });
+        let mut session = DocumentSession::new_with_objects(document, BTreeMap::from([(*id.digest(), source)]))
+            .expect("valid RGBA16 raster document");
+
+        session.crop(CropRect { x: 1, y: 1, width: 10, height: 10 }).expect("RGBA16 crop");
+        let LayerContent::Raster(raster) = &session.document().layers[0].content else {
+            panic!("expected raster content")
+        };
+        let output = session.object_bytes(raster.tiles[&TileCoord { x: 0, y: 0 }]).expect("cropped payload");
+        assert_eq!(output.len(), 10 * 10 * 8);
+        assert_eq!(&output[..8], &[1, 1, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(&output[99 * 8..100 * 8], &[10, 10, 1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn crop_rejects_pixel_native_content_without_changing_document_or_objects() {
+        let mut document = document();
+        let checkpoint = ContentId::new(DigestAlgorithm::Sha256, Sha256::digest([]).into());
+        document.layers[0].content = LayerContent::StandardPaint(StandardPaintContent {
+            operations: vec![StandardPaintOperation {
+                kind: StandardPaintOperationKind::PixelEffect(hanacreate_document::PixelEffectOperation {
+                    kind: hanacreate_document::PixelEffectKind::WetMix,
+                    source_checkpoint: checkpoint,
+                    output_checkpoint: checkpoint,
+                    sampling_dpi: 300,
+                }),
+            }],
+            checkpoints: BTreeMap::from([(TileCoord { x: 0, y: 0 }, checkpoint)]),
+            rasterization_boundaries: Vec::new(),
+        });
+        let mut session =
+            DocumentSession::new_with_objects(document, BTreeMap::from([(*checkpoint.digest(), Vec::new())]))
+                .expect("valid pixel-native document");
         let before = session.immutable_document();
         let object_count = session.objects.len();
         assert_eq!(
-            session.crop(CropRect { x: 1, y: 1, width: 100, height: 100 }),
+            session.crop(CropRect { x: 0, y: 0, width: 50, height: 50 }),
             Err(EditError::CropUnsupportedContent(layer_id(1)))
         );
         assert_eq!(session.document(), before.as_ref());
@@ -1829,15 +2081,33 @@ mod tests {
     }
 
     #[test]
-    fn crop_rejects_pixel_native_content_without_changing_document_or_objects() {
+    fn crop_failure_discards_prepared_tile_objects_and_keeps_the_old_revision() {
         let mut document = document();
-        document.layers[0].content = LayerContent::Raster(RasterContent::default());
-        let mut session = DocumentSession::new(document).expect("valid raster document");
+        let source = vec![91; 256 * 256 * 4];
+        let source_id = ContentId::new(DigestAlgorithm::Sha256, Sha256::digest(&source).into());
+        document.layers[0].content = LayerContent::Raster(RasterContent {
+            tile_size: 256,
+            pixel_format: PixelFormat::Rgba8Linear,
+            tiles: BTreeMap::from([(TileCoord { x: 0, y: 0 }, source_id)]),
+        });
+        document.layers.push(Layer {
+            id: layer_id(2),
+            name: "Unsupported vector".into(),
+            visible: true,
+            opacity: Opacity::OPAQUE,
+            blend_mode: BlendMode::Normal,
+            clipped: false,
+            mask: None,
+            content: LayerContent::Vector(hanacreate_document::VectorContent { scene: None }),
+        });
+        let mut session = DocumentSession::new_with_objects(document, BTreeMap::from([(*source_id.digest(), source)]))
+            .expect("valid document");
         let before = session.immutable_document();
         let object_count = session.objects.len();
+
         assert_eq!(
-            session.crop(CropRect { x: 0, y: 0, width: 50, height: 50 }),
-            Err(EditError::CropUnsupportedContent(layer_id(1)))
+            session.crop(CropRect { x: 1, y: 1, width: 100, height: 100 }),
+            Err(EditError::CropUnsupportedContent(layer_id(2)))
         );
         assert_eq!(session.document(), before.as_ref());
         assert_eq!(session.objects.len(), object_count);
