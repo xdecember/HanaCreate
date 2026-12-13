@@ -38,8 +38,13 @@ One package holds every saved generation of one artwork. The manifest is HanaCre
 
 ```json
 {
-  "format_version": 2,
+  "format_version": 3,
   "current": 1,
+  "dependencies": {
+    "content_objects": [],
+    "color_profiles": [],
+    "brush_programs": []
+  },
   "snapshots": [
     { "id": 0, "parent": null, "revision": 1, "saved_at_unix_ms": 0, "label": null, "document": { } },
     { "id": 1, "parent": 0, "revision": 2, "saved_at_unix_ms": 0, "label": null, "document": { } }
@@ -49,7 +54,7 @@ One package holds every saved generation of one artwork. The manifest is HanaCre
 
 A snapshot stores the logical document graph only. Tiles, retained operations, brush references, ICC profiles and previews are content objects referenced by ID, so two generations that share a tile store it once. Snapshot IDs are sequential from zero, a parent is always older than its child, and `current` points at the snapshot to open. Dropping a generation renumbers the survivors, so the oldest survivor has no parent and each later one's parent is the snapshot before it.
 
-Manifest format 2 adds layer masks and clipping. Version 1 packages still open, and a save normalizes the manifest to format 2.
+Manifest format 2 adds layer masks and clipping. Format 3 adds a dependency inventory of referenced content objects, embedded ICC profiles, and procedural brush payload IDs with brush identity and version. Versions 1 and 2 still open; missing dependency inventories default to empty and the next save normalizes the manifest to format 3. The inventory is a manifest of resources already referenced by the document, not a substitute for typed references to external grain textures, fonts, linked images or plugin assets.
 
 The rules `hanacreate-storage` enforces:
 

@@ -15,6 +15,57 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::Hash;
 use std::num::{NonZeroU64, NonZeroUsize};
 
+/// Runtime policy for placing immutable tile replay checkpoints. The native engine's undo
+/// history already stores inverse transactions, so this policy targets expensive render replay
+/// rather than adding duplicate full-document snapshots to every undo step.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AdaptiveCheckpointPolicy {
+    pub minimum_operations: u32,
+    pub target_replay_micros: u64,
+}
+
+impl Default for AdaptiveCheckpointPolicy {
+    fn default() -> Self {
+        Self { minimum_operations: 24, target_replay_micros: 8_000 }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CheckpointObservation {
+    pub operations_since_checkpoint: u32,
+    pub measured_replay_micros: u64,
+    pub estimated_checkpoint_bytes: u64,
+    pub available_checkpoint_bytes: u64,
+    pub pressure: MemoryPressure,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CheckpointDecision {
+    NotDue,
+    Create,
+    DeferForMemoryPressure,
+    DeferForBudget,
+}
+
+impl AdaptiveCheckpointPolicy {
+    /// Places a checkpoint only when measured replay cost justifies its retained memory.
+    /// Critical pressure always defers speculative checkpoint allocation.
+    pub fn decide(self, observation: CheckpointObservation) -> CheckpointDecision {
+        if observation.operations_since_checkpoint < self.minimum_operations
+            || observation.measured_replay_micros < self.target_replay_micros
+        {
+            return CheckpointDecision::NotDue;
+        }
+        if observation.pressure == MemoryPressure::Critical {
+            return CheckpointDecision::DeferForMemoryPressure;
+        }
+        if observation.estimated_checkpoint_bytes > observation.available_checkpoint_bytes {
+            return CheckpointDecision::DeferForBudget;
+        }
+        CheckpointDecision::Create
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DeviceMemory {
     pub total_system_bytes: u64,
@@ -1103,6 +1154,80 @@ pub fn standard_paint_tile_dependency(
     Ok(hash.finalize().into())
 }
 
+/// A stable explanation of why one procedural stroke contributes to a rendered tile.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StrokeTileProvenance {
+    pub operation_index: usize,
+    pub payload: ContentId,
+    pub brush_id: hanacreate_document::BrushId,
+    pub brush_version: u32,
+    pub deterministic_seed: u64,
+    pub sample_count: usize,
+}
+
+/// One ordered operation that affects a tile. Pixel effects remain opaque until they expose
+/// spatial footprints; they are reported rather than silently omitted from diagnostics.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TileOperationProvenance {
+    ProceduralStroke(StrokeTileProvenance),
+    PixelEffect {
+        operation_index: usize,
+        kind: hanacreate_document::PixelEffectKind,
+        source_checkpoint: ContentId,
+        output_checkpoint: ContentId,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TileProvenanceReport {
+    pub dependency: [u8; 32],
+    pub operations: Vec<TileOperationProvenance>,
+}
+
+/// Explains the ordered document operations that invalidate or produce a tile. This is a
+/// diagnostic path, not a renderer hot path: it intentionally decodes stroke payloads to expose
+/// brush identity, version, seed and sample count alongside the dependency fingerprint.
+pub fn explain_standard_paint_tile(
+    layer: &Layer,
+    objects: &std::collections::BTreeMap<[u8; 32], std::sync::Arc<[u8]>>,
+    tile: LogicalTileSpec,
+) -> Result<TileProvenanceReport, CpuRenderError> {
+    let dependency = standard_paint_tile_dependency(layer, objects, tile)?;
+    let LayerContent::StandardPaint(content) = &layer.content else {
+        return Err(CpuRenderError::WrongLayerContent);
+    };
+    let (min_x, min_y, max_x, max_y) = tile_logical_bounds(tile)?;
+    let mut operations = Vec::new();
+    for (operation_index, operation) in content.operations.iter().enumerate() {
+        match &operation.kind {
+            StandardPaintOperationKind::ProceduralStroke { payload } => {
+                let bytes = objects.get(payload.digest()).ok_or(CpuRenderError::MissingStrokePayload(*payload))?;
+                let stroke = ProceduralStroke::decode_payload(bytes)
+                    .map_err(|_| CpuRenderError::InvalidStrokePayload(*payload))?;
+                if stroke_intersects_bounds(&stroke, min_x, min_y, max_x, max_y) {
+                    operations.push(TileOperationProvenance::ProceduralStroke(StrokeTileProvenance {
+                        operation_index,
+                        payload: *payload,
+                        brush_id: stroke.brush_id,
+                        brush_version: stroke.brush_version,
+                        deterministic_seed: stroke.deterministic_seed,
+                        sample_count: stroke.samples.len(),
+                    }));
+                }
+            }
+            StandardPaintOperationKind::PixelEffect(effect) => {
+                operations.push(TileOperationProvenance::PixelEffect {
+                    operation_index,
+                    kind: effect.kind,
+                    source_checkpoint: effect.source_checkpoint,
+                    output_checkpoint: effect.output_checkpoint,
+                });
+            }
+        }
+    }
+    Ok(TileProvenanceReport { dependency, operations })
+}
+
 fn tile_logical_bounds(tile: LogicalTileSpec) -> Result<(f64, f64, f64, f64), CpuRenderError> {
     if tile.width == 0
         || tile.height == 0
@@ -1919,6 +2044,58 @@ pub fn plan_tile_demands(
     Ok(demands)
 }
 
+/// A viewport or predicted stylus-path demand, with an explicit scheduling class.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PredictiveTileDemand {
+    pub demand: TileDemand,
+    pub priority: TileWorkPriority,
+    /// Zero is the current stylus tile; positive values are successive trajectory samples.
+    pub trajectory_order: usize,
+}
+
+/// Plans exact target-density tiles for the visible viewport and a caller-predicted stylus path.
+/// Predicted tiles use the same density required by the current zoom; they are never thumbnail or
+/// lower-resolution substitutes. The caller supplies trajectory points in logical canvas space.
+pub fn plan_predictive_tile_demands(
+    viewport: LogicalRect,
+    tile_size: i32,
+    screen_pixels_per_logical_unit: f64,
+    max_level: u8,
+    active_focus: Option<(i32, i32)>,
+    predicted_focuses: &[(i32, i32)],
+) -> Result<Vec<PredictiveTileDemand>, TilePlanError> {
+    let visible = plan_tile_demands(viewport, tile_size, screen_pixels_per_logical_unit, max_level, active_focus)?;
+    let base_level = screen_pixels_per_logical_unit.log2().ceil().max(0.0).min(f64::from(max_level)) as u8;
+    let mut result = visible
+        .into_iter()
+        .map(|demand| PredictiveTileDemand {
+            priority: if demand.active { TileWorkPriority::ActiveEdit } else { TileWorkPriority::Visible },
+            demand,
+            trajectory_order: 0,
+        })
+        .collect::<Vec<_>>();
+    for (index, (x, y)) in predicted_focuses.iter().copied().enumerate() {
+        let coordinate = TileCoord { x: x.div_euclid(tile_size), y: y.div_euclid(tile_size) };
+        if let Some(existing) = result.iter().find(|item| item.demand.coordinate == coordinate) {
+            if existing.priority == TileWorkPriority::ActiveEdit || existing.priority == TileWorkPriority::Visible {
+                continue;
+            }
+        }
+        if let Some(existing) = result.iter_mut().find(|item| item.demand.coordinate == coordinate) {
+            if index + 1 < existing.trajectory_order {
+                existing.trajectory_order = index + 1;
+            }
+            continue;
+        }
+        result.push(PredictiveTileDemand {
+            demand: TileDemand { coordinate, density: TileDensity { level: base_level }, active: false },
+            priority: TileWorkPriority::Prefetch,
+            trajectory_order: index + 1,
+        });
+    }
+    Ok(result)
+}
+
 /// Work priority for dynamic tile rendering. Active stylus tiles always precede visible tiles;
 /// speculative prefetch and background cache rebuilds cannot block interactive work.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -2004,6 +2181,18 @@ impl TileScheduler {
     }
 
     /// Converts a visible-tile demand into visible or active-edit work.
+    /// Enqueues a viewport or predicted-path demand without weakening its requested density.
+    pub fn enqueue_predictive_demand(
+        &mut self,
+        key: TileRenderKey,
+        demand: PredictiveTileDemand,
+    ) -> Result<TileScheduleOutcome, TileScheduleError> {
+        if key.coordinate != demand.demand.coordinate || key.density != demand.demand.density {
+            return Err(TileScheduleError::DemandKeyMismatch);
+        }
+        self.enqueue(key, demand.priority)
+    }
+
     pub fn enqueue_demand(
         &mut self,
         key: TileRenderKey,
@@ -2177,6 +2366,48 @@ mod procedural_tests {
         );
         let rendered = render_standard_paint_layer_tile(&layer, &objects, tile).expect("render empty tile");
         assert!(rendered.pixels.iter().all(|pixel| pixel.alpha == 0));
+    }
+
+    #[test]
+    fn tile_provenance_explains_the_brush_identity_and_seed_for_each_contributor() {
+        use hanacreate_document::{
+            ContentId, DigestAlgorithm, Layer, StandardPaintOperation, StandardPaintOperationKind,
+        };
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        let source = stroke();
+        let bytes = source.encode_payload().expect("encode source stroke");
+        let payload = ContentId::new(DigestAlgorithm::Sha256, [77; 32]);
+        let objects = BTreeMap::from([(*payload.digest(), Arc::<[u8]>::from(bytes))]);
+        let mut layer = Layer::standard(hanacreate_document::LayerId::from_bytes([77; 16]), "Ink");
+        let LayerContent::StandardPaint(content) = &mut layer.content else {
+            panic!("expected Standard Paint");
+        };
+        content
+            .operations
+            .push(StandardPaintOperation { kind: StandardPaintOperationKind::ProceduralStroke { payload } });
+        let tile = LogicalTileSpec {
+            origin_x: 0.0,
+            origin_y: 0.0,
+            width: 32,
+            height: 32,
+            pixels_per_logical_unit_x: 1.0,
+            pixels_per_logical_unit_y: 1.0,
+        };
+
+        let report = explain_standard_paint_tile(&layer, &objects, tile).expect("explain tile");
+        assert_ne!(report.dependency, [0; 32]);
+        assert_eq!(report.operations.len(), 1);
+        let TileOperationProvenance::ProceduralStroke(provenance) = report.operations[0] else {
+            panic!("expected stroke provenance");
+        };
+        assert_eq!(provenance.operation_index, 0);
+        assert_eq!(provenance.payload, payload);
+        assert_eq!(provenance.brush_id, source.brush_id);
+        assert_eq!(provenance.brush_version, source.brush_version);
+        assert_eq!(provenance.deterministic_seed, source.deterministic_seed);
+        assert_eq!(provenance.sample_count, source.samples.len());
     }
 
     #[test]
@@ -2524,12 +2755,67 @@ mod procedural_tests {
     }
 
     #[test]
+    fn predictive_tile_plan_prefetches_ahead_at_exact_zoom_density() {
+        let demands = plan_predictive_tile_demands(
+            LogicalRect { min_x: 0, min_y: 0, max_x: 256, max_y: 128 },
+            128,
+            3.0,
+            6,
+            Some((32, 32)),
+            &[(180, 32), (300, 32)],
+        )
+        .expect("plan predicted path");
+        let active = demands.iter().find(|item| item.demand.active).expect("active tile");
+        assert_eq!(active.demand.density.level(), 3);
+        let predicted = demands
+            .iter()
+            .find(|item| item.demand.coordinate == TileCoord { x: 2, y: 0 })
+            .expect("tile ahead of stylus");
+        assert_eq!(predicted.priority, TileWorkPriority::Prefetch);
+        assert_eq!(predicted.demand.density.level(), 2);
+        assert!(!predicted.demand.active);
+        assert_eq!(predicted.trajectory_order, 2);
+        assert!(
+            demands.iter().filter(|item| item.priority == TileWorkPriority::Visible).all(|item| item
+                .demand
+                .density
+                .level()
+                == 2)
+        );
+    }
+
+    #[test]
     fn gpu_compositor_parameters_use_stable_blend_codes_and_fixed_opacity() {
         let params =
             GpuCompositeParams::new(640, 480, Opacity::from_basis_points(7_500).expect("opacity"), BlendMode::Multiply);
         assert_eq!(params.size, [640, 480]);
         assert_eq!(params.opacity, 0.75);
         assert_eq!(params.mode, 1);
+    }
+
+    #[test]
+    fn adaptive_checkpoint_policy_trades_measured_replay_cost_against_memory_pressure() {
+        let policy = AdaptiveCheckpointPolicy::default();
+        let observation = CheckpointObservation {
+            operations_since_checkpoint: 40,
+            measured_replay_micros: 12_000,
+            estimated_checkpoint_bytes: 8 * 1024 * 1024,
+            available_checkpoint_bytes: 16 * 1024 * 1024,
+            pressure: MemoryPressure::Normal,
+        };
+        assert_eq!(policy.decide(observation), CheckpointDecision::Create);
+        assert_eq!(
+            policy.decide(CheckpointObservation { operations_since_checkpoint: 8, ..observation }),
+            CheckpointDecision::NotDue
+        );
+        assert_eq!(
+            policy.decide(CheckpointObservation { pressure: MemoryPressure::Critical, ..observation }),
+            CheckpointDecision::DeferForMemoryPressure
+        );
+        assert_eq!(
+            policy.decide(CheckpointObservation { available_checkpoint_bytes: 1024, ..observation }),
+            CheckpointDecision::DeferForBudget
+        );
     }
 
     #[test]

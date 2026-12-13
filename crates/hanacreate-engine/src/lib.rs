@@ -68,6 +68,8 @@ pub enum EditError {
     StrokeNotActive(StrokeId),
     StrokeLayerNotStandard(LayerId),
     InvalidStrokeSamples(StrokeId),
+    InputSequenceMismatch { stroke: StrokeId, expected: u64, received: u64 },
+    InputSequenceExhausted(StrokeId),
     StrokeSampleLimitExceeded(StrokeId),
     InvalidStrokeTemplate(StrokeId),
     ObjectDigestMismatch(ContentId),
@@ -100,6 +102,10 @@ impl fmt::Display for EditError {
             Self::StrokeNotActive(id) => write!(formatter, "stroke {id:?} is not active"),
             Self::StrokeLayerNotStandard(id) => write!(formatter, "layer {id:?} is not a Standard Paint layer"),
             Self::InvalidStrokeSamples(id) => write!(formatter, "stroke {id:?} contains out-of-order samples"),
+            Self::InputSequenceMismatch { stroke, expected, received } => {
+                write!(formatter, "stroke {stroke:?} expected input sequence {expected}, received {received}")
+            }
+            Self::InputSequenceExhausted(id) => write!(formatter, "stroke {id:?} exhausted its input sequence space"),
             Self::StrokeSampleLimitExceeded(id) => write!(formatter, "stroke {id:?} exceeds the retained sample limit"),
             Self::InvalidStrokeTemplate(id) => write!(formatter, "stroke {id:?} has an invalid brush template"),
             Self::ObjectDigestMismatch(id) => write!(formatter, "object bytes do not match content ID {id:?}"),
@@ -195,7 +201,7 @@ pub struct StrokeTemplate {
 #[derive(Clone, Debug)]
 enum StrokeInputCommand {
     Begin { id: StrokeId, layer: LayerId, template: StrokeTemplate, first_sample: hanacreate_document::StrokeSample },
-    Samples { id: StrokeId, samples: Vec<hanacreate_document::StrokeSample> },
+    Samples { id: StrokeId, first_sequence: Option<u64>, samples: Vec<hanacreate_document::StrokeSample> },
     End { id: StrokeId },
     Cancel { id: StrokeId },
 }
@@ -337,9 +343,11 @@ impl StrokeInputSender {
         if samples.is_empty() {
             return Ok(());
         }
-        let mut chunks = samples
-            .chunks(MAX_STROKE_INPUT_BATCH_SAMPLES)
-            .map(|chunk| StrokeInputCommand::Samples { id, samples: chunk.to_vec() });
+        let mut chunks = samples.chunks(MAX_STROKE_INPUT_BATCH_SAMPLES).map(|chunk| StrokeInputCommand::Samples {
+            id,
+            first_sequence: None,
+            samples: chunk.to_vec(),
+        });
         let mut pending = VecDeque::new();
         for command in &mut chunks {
             match self.sender.try_send(command) {
@@ -352,6 +360,60 @@ impl StrokeInputSender {
                 Err(mpsc::TrySendError::Disconnected(command)) => {
                     pending.push_back(command);
                     pending.extend(chunks);
+                    return Err(InputQueueError::Closed(PendingInput { commands: pending }));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Enqueues samples with an explicit per-stroke sequence. The first sample passed to
+    /// begin_stroke is sequence 0; this method therefore normally starts at sequence 1.
+    /// Gaps, duplicates and reordered batches are rejected by the document actor.
+    pub fn append_sequenced_samples(
+        &self,
+        id: StrokeId,
+        first_sequence: u64,
+        samples: Vec<hanacreate_document::StrokeSample>,
+    ) -> Result<(), InputQueueError> {
+        if samples.is_empty() {
+            return Ok(());
+        }
+        let mut next_sequence = first_sequence;
+        let mut chunks = samples.chunks(MAX_STROKE_INPUT_BATCH_SAMPLES);
+        while let Some(chunk) = chunks.next() {
+            let command =
+                StrokeInputCommand::Samples { id, first_sequence: Some(next_sequence), samples: chunk.to_vec() };
+            match self.sender.try_send(command) {
+                Ok(()) => {
+                    next_sequence = next_sequence.saturating_add(chunk.len() as u64);
+                }
+                Err(mpsc::TrySendError::Full(command)) => {
+                    let mut pending = VecDeque::from([command]);
+                    next_sequence = next_sequence.saturating_add(chunk.len() as u64);
+                    for remaining in chunks {
+                        let command = StrokeInputCommand::Samples {
+                            id,
+                            first_sequence: Some(next_sequence),
+                            samples: remaining.to_vec(),
+                        };
+                        pending.push_back(command);
+                        next_sequence = next_sequence.saturating_add(remaining.len() as u64);
+                    }
+                    return Err(InputQueueError::Full(PendingInput { commands: pending }));
+                }
+                Err(mpsc::TrySendError::Disconnected(command)) => {
+                    let mut pending = VecDeque::from([command]);
+                    next_sequence = next_sequence.saturating_add(chunk.len() as u64);
+                    for remaining in chunks {
+                        let command = StrokeInputCommand::Samples {
+                            id,
+                            first_sequence: Some(next_sequence),
+                            samples: remaining.to_vec(),
+                        };
+                        pending.push_back(command);
+                        next_sequence = next_sequence.saturating_add(remaining.len() as u64);
+                    }
                     return Err(InputQueueError::Closed(PendingInput { commands: pending }));
                 }
             }
@@ -374,6 +436,7 @@ struct ActiveStroke {
     template: StrokeTemplate,
     samples: Vec<hanacreate_document::StrokeSample>,
     start_order: u64,
+    next_input_sequence: u64,
 }
 
 impl ActiveStroke {
@@ -543,13 +606,32 @@ impl DocumentSession {
                 }
                 self.active_strokes.insert(
                     id,
-                    ActiveStroke { layer, template, samples: vec![first_sample], start_order: self.next_stroke_order },
+                    ActiveStroke {
+                        layer,
+                        template,
+                        samples: vec![first_sample],
+                        start_order: self.next_stroke_order,
+                        next_input_sequence: 1,
+                    },
                 );
                 self.next_stroke_order = self.next_stroke_order.saturating_add(1);
                 self.render_revision = self.render_revision.saturating_add(1);
             }
-            StrokeInputCommand::Samples { id, samples } => {
+            StrokeInputCommand::Samples { id, first_sequence, samples } => {
                 let active = self.active_strokes.get_mut(&id).ok_or(EditError::StrokeNotActive(id))?;
+                if let Some(received) = first_sequence
+                    && received != active.next_input_sequence
+                {
+                    return Err(EditError::InputSequenceMismatch {
+                        stroke: id,
+                        expected: active.next_input_sequence,
+                        received,
+                    });
+                }
+                let next_input_sequence = active
+                    .next_input_sequence
+                    .checked_add(u64::try_from(samples.len()).map_err(|_| EditError::InputSequenceExhausted(id))?)
+                    .ok_or(EditError::InputSequenceExhausted(id))?;
                 if active
                     .samples
                     .len()
@@ -567,6 +649,7 @@ impl DocumentSession {
                     return Err(EditError::InvalidStrokeSamples(id));
                 }
                 active.samples.extend(samples);
+                active.next_input_sequence = next_input_sequence;
                 self.render_revision = self.render_revision.saturating_add(1);
             }
             StrokeInputCommand::End { id } => {
@@ -975,6 +1058,43 @@ mod tests {
         session.redo().expect("redo transaction");
         assert!(!session.document().layers[0].visible);
         assert_eq!(session.document().layers[0].blend_mode, BlendMode::Multiply);
+    }
+
+    #[test]
+    fn sequenced_input_rejects_gaps_duplicates_and_invalid_batches() {
+        let mut session = DocumentSession::new(document()).expect("valid session");
+        let (input, mut receiver) = stroke_input_channel();
+        let stroke_id = StrokeId::from_bytes([31; 16]);
+        input.begin_stroke(stroke_id, layer_id(1), template(), sample(0, 1)).expect("begin");
+        input.append_sequenced_samples(stroke_id, 1, vec![sample(10, 2)]).expect("sequence one");
+        session.process_input(&mut receiver).expect("process valid prefix");
+
+        input.append_sequenced_samples(stroke_id, 3, vec![sample(20, 3)]).expect("enqueue gap");
+        assert!(matches!(
+            session.process_input(&mut receiver),
+            Err(EditError::InputSequenceMismatch { expected: 2, received: 3, .. })
+        ));
+        assert_eq!(receiver.pending_commands(), 1);
+        assert_eq!(session.render_snapshot().active_strokes[0].stroke.samples.len(), 2);
+
+        assert!(receiver.discard_rejected_command());
+        input.append_sequenced_samples(stroke_id, 2, vec![sample(20, 3)]).expect("sequence two");
+        session.process_input(&mut receiver).expect("process corrected sequence");
+        assert_eq!(session.render_snapshot().active_strokes[0].stroke.samples.len(), 3);
+
+        input.append_sequenced_samples(stroke_id, 2, vec![sample(30, 4)]).expect("enqueue duplicate");
+        assert!(matches!(
+            session.process_input(&mut receiver),
+            Err(EditError::InputSequenceMismatch { expected: 3, received: 2, .. })
+        ));
+        assert!(receiver.discard_rejected_command());
+
+        input.append_sequenced_samples(stroke_id, 3, vec![sample(30, 2)]).expect("enqueue invalid timestamp");
+        assert_eq!(session.process_input(&mut receiver), Err(EditError::InvalidStrokeSamples(stroke_id)));
+        assert!(receiver.discard_rejected_command());
+        input.append_sequenced_samples(stroke_id, 3, vec![sample(30, 4)]).expect("retry valid sequence");
+        session.process_input(&mut receiver).expect("invalid batch did not advance watermark");
+        assert_eq!(session.render_snapshot().active_strokes[0].stroke.samples.len(), 4);
     }
 
     #[test]

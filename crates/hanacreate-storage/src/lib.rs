@@ -10,7 +10,8 @@
 //! published without damaging the previous file.
 
 use hanacreate_document::{
-    ColorProfile, ContentId, DigestAlgorithm, Document, DocumentError, Layer, LayerContent, StandardPaintOperationKind,
+    ColorProfile, ContentId, DigestAlgorithm, Document, DocumentError, Layer, LayerContent, ProceduralStroke,
+    StandardPaintOperationKind,
 };
 use hanacreate_format::{FormatError, Limits, PackageBuilder, PackageReader};
 use hv_identity::{ObjectId, sha256};
@@ -22,10 +23,10 @@ use std::io::{BufReader, BufWriter};
 use std::path::{Path, PathBuf};
 
 /// The manifest schema this crate writes.
-pub const MANIFEST_FORMAT: u16 = 2;
+pub const MANIFEST_FORMAT: u16 = 3;
 
-/// Manifest versions this crate reads: format 2 adds layer masks and clipping, and format 1
-/// packages still open.
+/// Manifest versions this crate reads. Format 3 adds a self-contained dependency inventory;
+/// older packages remain readable and receive an empty inventory until next save.
 fn supports_manifest_format(version: u16) -> bool {
     (1..=MANIFEST_FORMAT).contains(&version)
 }
@@ -42,16 +43,43 @@ pub struct Snapshot {
     pub document: Document,
 }
 
+/// Exact procedural brush dependency retained by an artwork snapshot.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BrushProgramDependency {
+    pub brush_id: [u8; 16],
+    pub brush_version: u32,
+    pub payload: ContentId,
+}
+
+/// Resource closure recorded in the package manifest. The package stores the referenced object
+/// bytes; this inventory makes the dependency set inspectable before opening or rendering artwork.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ArtworkDependencyManifest {
+    #[serde(default)]
+    pub content_objects: Vec<ContentId>,
+    #[serde(default)]
+    pub color_profiles: Vec<ContentId>,
+    #[serde(default)]
+    pub brush_programs: Vec<BrushProgramDependency>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Manifest {
     pub format_version: u16,
     pub snapshots: Vec<Snapshot>,
     pub current: u32,
+    #[serde(default)]
+    pub dependencies: ArtworkDependencyManifest,
 }
 
 impl Manifest {
     fn empty() -> Self {
-        Self { format_version: MANIFEST_FORMAT, snapshots: Vec::new(), current: 0 }
+        Self {
+            format_version: MANIFEST_FORMAT,
+            snapshots: Vec::new(),
+            current: 0,
+            dependencies: ArtworkDependencyManifest::default(),
+        }
     }
 }
 
@@ -112,6 +140,7 @@ pub enum StorageError {
     Manifest(String),
     UnsupportedManifest(u16),
     MissingObject(ContentId),
+    InvalidStrokeDependency(ContentId),
     UnsupportedDigest(DigestAlgorithm),
     DigestMismatch(ContentId),
     Sqlite(rusqlite::Error),
@@ -131,6 +160,9 @@ impl fmt::Display for StorageError {
             }
             Self::MissingObject(id) => {
                 write!(formatter, "no object supplied for content {id:?}")
+            }
+            Self::InvalidStrokeDependency(id) => {
+                write!(formatter, "procedural brush dependency {id:?} is not a valid stroke payload")
             }
             Self::UnsupportedDigest(algorithm) => {
                 write!(formatter, ".hanacreate objects are identified by SHA-256, not {algorithm:?}")
@@ -224,6 +256,7 @@ pub fn save_atomic(
     for snapshot in &manifest.snapshots {
         collect_content_digests(&snapshot.document, &mut digests)?;
     }
+    manifest.dependencies = build_dependency_manifest(&manifest.snapshots, &digests, existing.as_mut(), source)?;
     let mut builder = PackageBuilder::default();
     let mut objects_written = 0usize;
     let mut objects_reused = 0usize;
@@ -393,6 +426,78 @@ fn prune_history(manifest: &mut Manifest, policy: HistoryPolicy) -> Result<usize
     Ok(dropped)
 }
 
+fn build_dependency_manifest(
+    snapshots: &[Snapshot],
+    digests: &BTreeSet<[u8; 32]>,
+    existing: Option<&mut Package>,
+    source: &impl ObjectSource,
+) -> Result<ArtworkDependencyManifest, StorageError> {
+    let content_objects =
+        digests.iter().copied().map(|digest| ContentId::new(DigestAlgorithm::Sha256, digest)).collect::<Vec<_>>();
+    let mut color_profiles = BTreeSet::new();
+    let mut brush_payloads = BTreeSet::new();
+    for snapshot in snapshots {
+        if let ColorProfile::Icc(id) = snapshot.document.color_profile {
+            if id.algorithm() != DigestAlgorithm::Sha256 {
+                return Err(StorageError::UnsupportedDigest(id.algorithm()));
+            }
+            color_profiles.insert(*id.digest());
+        }
+        collect_brush_payloads(&snapshot.document.layers, &mut brush_payloads)?;
+    }
+
+    let mut existing = existing;
+    let mut brush_programs = Vec::new();
+    for digest in brush_payloads {
+        let payload = ContentId::new(DigestAlgorithm::Sha256, digest);
+        let bytes = match existing.as_mut() {
+            Some(package) => match package.find_object(payload)? {
+                Some(bytes) => bytes,
+                None => source.object(payload)?,
+            },
+            None => source.object(payload)?,
+        };
+        let stroke =
+            ProceduralStroke::decode_payload(&bytes).map_err(|_| StorageError::InvalidStrokeDependency(payload))?;
+        brush_programs.push(BrushProgramDependency {
+            brush_id: *stroke.brush_id.as_bytes(),
+            brush_version: stroke.brush_version,
+            payload,
+        });
+    }
+    brush_programs
+        .sort_by_key(|dependency| (dependency.brush_id, dependency.brush_version, *dependency.payload.digest()));
+
+    Ok(ArtworkDependencyManifest {
+        content_objects,
+        color_profiles: color_profiles
+            .into_iter()
+            .map(|digest| ContentId::new(DigestAlgorithm::Sha256, digest))
+            .collect(),
+        brush_programs,
+    })
+}
+
+fn collect_brush_payloads(layers: &[Layer], payloads: &mut BTreeSet<[u8; 32]>) -> Result<(), StorageError> {
+    for layer in layers {
+        match &layer.content {
+            LayerContent::StandardPaint(content) => {
+                for operation in &content.operations {
+                    if let StandardPaintOperationKind::ProceduralStroke { payload } = &operation.kind {
+                        if payload.algorithm() != DigestAlgorithm::Sha256 {
+                            return Err(StorageError::UnsupportedDigest(payload.algorithm()));
+                        }
+                        payloads.insert(*payload.digest());
+                    }
+                }
+            }
+            LayerContent::Group(group) => collect_brush_payloads(&group.children, payloads)?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn collect_content_digests(document: &Document, digests: &mut BTreeSet<[u8; 32]>) -> Result<(), StorageError> {
     if let ColorProfile::Icc(id) = document.color_profile {
         push_digest(id, digests)?;
@@ -511,9 +616,11 @@ fn sync_parent_directory(path: &Path) {
 mod tests {
     use super::*;
     use hanacreate_document::{
-        BlendMode, CanvasExtent, CanvasUnit, ColorProfile, Document, DocumentId, Layer, LayerContent, LayerId, Opacity,
-        PixelFormat, RasterContent, Rational, ResolutionCapability, StandardPaintContent, StandardPaintOperation,
-        StandardPaintOperationKind, TileCoord, VectorContent,
+        AffineTransform, BlendMode, BrushId, BrushInput, BrushNode, BrushNodeId, BrushNodeKind, BrushProgram,
+        CanvasExtent, CanvasUnit, ColorProfile, Document, DocumentId, Fixed, Layer, LayerContent, LayerId,
+        LinearRgba16, Opacity, PixelFormat, RasterContent, Rational, ResolutionCapability, StampShape,
+        StandardPaintContent, StandardPaintOperation, StandardPaintOperationKind, StrokeSample, TileCoord,
+        VectorContent,
     };
     use std::collections::BTreeMap;
     use std::path::PathBuf;
@@ -614,11 +721,81 @@ mod tests {
     }
 
     #[test]
-    fn manifest_versions_one_and_two_open_and_others_do_not() {
+    fn manifest_versions_one_through_three_open_and_others_do_not() {
         assert!(!supports_manifest_format(0));
         assert!(supports_manifest_format(1));
         assert!(supports_manifest_format(2));
-        assert!(!supports_manifest_format(3));
+        assert!(supports_manifest_format(3));
+        assert!(!supports_manifest_format(4));
+    }
+
+    #[test]
+    fn package_manifest_records_brush_versions_profiles_and_content_closure() {
+        let directory = scratch("dependency-manifest");
+        let path = directory.join("artwork.hanacreate");
+        let mut artwork = document(&[], 1, CanvasUnit::Pixel);
+        let profile_bytes = b"embedded ICC profile".to_vec();
+        let profile_id = content_id(&profile_bytes);
+        artwork.color_profile = ColorProfile::Icc(profile_id);
+
+        let stroke = ProceduralStroke {
+            payload_version: 1,
+            brush_id: BrushId::from_bytes([42; 16]),
+            brush_version: 7,
+            program: BrushProgram {
+                nodes: vec![
+                    BrushNode { id: BrushNodeId(0), kind: BrushNodeKind::Input(BrushInput::Pressure) },
+                    BrushNode { id: BrushNodeId(1), kind: BrushNodeKind::Input(BrushInput::Constant(Fixed::ONE)) },
+                ],
+                diameter_output: BrushNodeId(1),
+                opacity_output: BrushNodeId(0),
+                shape: StampShape::Circle,
+                spacing: Fixed::from_raw(250_000),
+            },
+            base_diameter: Fixed::from_raw(8 * Fixed::SCALE),
+            color: LinearRgba16 { red: 65_535, green: 0, blue: 0, alpha: 65_535 },
+            blend_mode: BlendMode::Normal,
+            deterministic_seed: 99,
+            transform: AffineTransform::default(),
+            samples: vec![StrokeSample {
+                x: Fixed::ZERO,
+                y: Fixed::ZERO,
+                pressure: 65_535,
+                tilt_x: 0,
+                tilt_y: 0,
+                azimuth: 0,
+                timestamp_ns: 1,
+            }],
+        };
+        let stroke_bytes = stroke.encode_payload().expect("encode procedural stroke");
+        let stroke_id = content_id(&stroke_bytes);
+        let mut paint = Layer::standard(LayerId::from_bytes([8; 16]), "Procedural");
+        let LayerContent::StandardPaint(content) = &mut paint.content else {
+            panic!("expected Standard Paint");
+        };
+        content
+            .operations
+            .push(StandardPaintOperation { kind: StandardPaintOperationKind::ProceduralStroke { payload: stroke_id } });
+        artwork.layers.push(paint);
+
+        let mut objects = objects();
+        objects.insert(*profile_id.digest(), profile_bytes);
+        objects.insert(*stroke_id.digest(), stroke_bytes);
+        let source = |id: ContentId| objects.get(id.digest()).cloned().ok_or(StorageError::MissingObject(id));
+        save_atomic(&path, &artwork, &source, &SaveOptions::default()).expect("save artwork with dependency closure");
+        let package = Package::open(&path).expect("reopen package");
+        let dependencies = &package.manifest.dependencies;
+        assert!(dependencies.content_objects.contains(&profile_id));
+        assert!(dependencies.content_objects.contains(&stroke_id));
+        assert_eq!(dependencies.color_profiles, vec![profile_id]);
+        assert_eq!(dependencies.brush_programs.len(), 1);
+        assert_eq!(dependencies.brush_programs[0].brush_id, [42; 16]);
+        assert_eq!(dependencies.brush_programs[0].brush_version, 7);
+        assert_eq!(dependencies.brush_programs[0].payload, stroke_id);
+
+        let legacy: Manifest = serde_json::from_str(r#"{"format_version":2,"snapshots":[],"current":0}"#)
+            .expect("old manifest remains readable");
+        assert!(legacy.dependencies.content_objects.is_empty());
     }
 
     #[test]

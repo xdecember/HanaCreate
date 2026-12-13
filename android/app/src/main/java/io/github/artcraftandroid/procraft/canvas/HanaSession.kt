@@ -117,17 +117,19 @@ class HanaSession private constructor(
             session.processPendingInput(64u)
         }
 
+        var nextSequence = 1uL
         for (chunk in points.subList(1, points.size).chunked(APPEND_BATCH)) {
             val samples = chunk.map(HanaStrokePoint::penSample)
             var offset = 0
             while (offset < samples.size) {
                 val remaining = samples.subList(offset, samples.size)
-                val accepted = session.appendSamples(id, remaining)
+                val accepted = session.appendSequencedSamples(id, nextSequence, remaining)
                 if (accepted == 0u) {
                     session.processPendingInput(64u)
                 } else {
                     check(accepted <= remaining.size.toUInt()) { "native bridge accepted more samples than supplied" }
                     offset += accepted.toInt()
+                    nextSequence += accepted.toULong()
                 }
             }
         }

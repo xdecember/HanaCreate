@@ -262,6 +262,44 @@ impl NativeStandardPaintSession {
         }
     }
 
+    /// Appends a sample batch with a per-stroke sequence watermark. The first sample passed to
+    /// begin_stroke is sequence zero; later batches must continue at the next sequence.
+    /// Returns the accepted sample count, including any suffix retained for ordered retry.
+    pub fn append_sequenced_samples(
+        &self,
+        stroke_id: u64,
+        first_sequence: u64,
+        samples: Vec<NativePenSample>,
+    ) -> Result<u32, NativeSessionBridgeError> {
+        if samples.len() > 4_096 {
+            return Err(NativeSessionBridgeError::failure("sample batch exceeds 4096 points"));
+        }
+        let samples = samples.into_iter().map(convert_sample).collect::<Result<Vec<_>, _>>()?;
+        if samples.is_empty() {
+            return Ok(0);
+        }
+        let count = u32::try_from(samples.len())
+            .map_err(|_| NativeSessionBridgeError::failure("sample batch exceeds the Kotlin bridge limit"))?;
+        let id = stroke_id_from_u64(stroke_id);
+        let mut ingress =
+            self.ingress.lock().map_err(|_| NativeSessionBridgeError::failure("input queue lock is poisoned"))?;
+        let input =
+            self.input.lock().map_err(|_| NativeSessionBridgeError::failure("input sender lock is poisoned"))?;
+        if !self.flush_pending(&mut ingress, &input)? {
+            return Ok(0);
+        }
+        match input.append_sequenced_samples(id, first_sequence, samples) {
+            Ok(()) => Ok(count),
+            Err(InputQueueError::Full(pending)) => {
+                ingress.pending = Some(pending);
+                Ok(count)
+            }
+            Err(InputQueueError::Closed(_)) => {
+                Err(NativeSessionBridgeError::failure("native input receiver is closed"))
+            }
+        }
+    }
+
     /// Non-blocking end. False means retry this exact end after the pending input suffix drains.
     pub fn end_stroke(&self, stroke_id: u64) -> Result<bool, NativeSessionBridgeError> {
         let id = stroke_id_from_u64(stroke_id);
@@ -280,6 +318,12 @@ impl NativeStandardPaintSession {
         let input =
             self.input.lock().map_err(|_| NativeSessionBridgeError::failure("input sender lock is poisoned"))?;
         self.enqueue_command(&mut ingress, &input, |input| input.cancel_stroke(id))
+    }
+
+    /// Explicitly acknowledges the semantic error from the rejected command at the actor queue
+    /// head. Later samples remain blocked until the platform handles the error and calls this.
+    pub fn discard_rejected_input(&self) -> Result<bool, NativeSessionBridgeError> {
+        self.lock_session().map(|mut session| session.discard_rejected_input())
     }
 
     /// Worker-side queue drain; safe to call from Dispatchers.IO, never from the Android input callback.
@@ -590,7 +634,7 @@ mod tests {
         };
 
         assert!(session.begin_stroke(1, brush.clone(), sample(12.0, 1)).expect("begin stroke"));
-        assert_eq!(session.append_samples(1, vec![sample(20.0, 2)]).expect("append sample"), 1);
+        assert_eq!(session.append_sequenced_samples(1, 1, vec![sample(20.0, 2)]).expect("append sequenced sample"), 1);
         assert!(session.end_stroke(1).expect("end stroke"));
         let first_revision = session.save(Some("First stroke".into()), 1_000).expect("save first revision");
         assert_eq!(first_revision, 1);
