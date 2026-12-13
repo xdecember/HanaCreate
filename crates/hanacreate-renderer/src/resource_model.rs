@@ -132,12 +132,13 @@ pub enum ResourcePressure {
 /// false critical state; OS-provided pressure should be added by platform adapters when available.
 pub fn classify_pressure(snapshot: DeviceSnapshot) -> ResourcePressure {
     let memory = snapshot.memory;
-    let swap_active = memory
-        .swap_in_bytes_per_second
-        .unwrap_or(0)
-        .saturating_add(memory.swap_out_bytes_per_second.unwrap_or(0))
-        .saturating_add(memory.swap_in_pages_per_second.unwrap_or(0))
-        .saturating_add(memory.swap_out_pages_per_second.unwrap_or(0));
+    // Byte rates and page rates have different units. Never add them or compare page counts
+    // against a byte threshold: page size is platform-specific and intentionally not guessed.
+    let swap_bytes_per_second =
+        memory.swap_in_bytes_per_second.unwrap_or(0).saturating_add(memory.swap_out_bytes_per_second.unwrap_or(0));
+    let swap_pages_per_second =
+        memory.swap_in_pages_per_second.unwrap_or(0).saturating_add(memory.swap_out_pages_per_second.unwrap_or(0));
+    let swap_active = swap_bytes_per_second > 0 || swap_pages_per_second > 0;
     let major_faults = memory.major_faults_per_second.unwrap_or(0);
     let memory_ratio = memory
         .available_bytes
@@ -149,10 +150,13 @@ pub fn classify_pressure(snapshot: DeviceSnapshot) -> ResourcePressure {
     let cpu_busy = snapshot.cpu.utilization_basis_points.is_some_and(|v| v >= 9_000);
     let thermal = snapshot.cpu.thermal_throttled;
 
-    if memory_ratio.is_some_and(|ratio| ratio <= 0.04) || swap_active >= 32 * 1024 * 1024 || major_faults >= 128 {
+    if memory_ratio.is_some_and(|ratio| ratio <= 0.04)
+        || swap_bytes_per_second >= 32 * 1024 * 1024
+        || major_faults >= 128
+    {
         ResourcePressure::Critical
     } else if memory_ratio.is_some_and(|ratio| ratio <= 0.12)
-        || swap_active > 0
+        || swap_active
         || major_faults > 0
         || gpu_busy
         || cpu_busy
@@ -200,6 +204,149 @@ pub struct PerformanceFeedback {
     pub allocation_elapsed: Duration,
     pub deadline_missed: bool,
     pub allocation_failed: bool,
+}
+
+/// Identity and expiry for speculative resource reservations. A lease reserves disposable
+/// capacity only; it can never reserve or own authoritative document data.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ResourceReservationLease {
+    pub owner: u64,
+    pub expires_at_micros: u64,
+    pub priority: u8,
+    pub expected_work_micros: u64,
+}
+
+impl ResourceReservationLease {
+    pub fn is_valid_at(self, now_micros: u64) -> bool {
+        now_micros < self.expires_at_micros
+    }
+}
+
+/// Measurement provenance. In particular, an OS working-set recommendation is not free memory.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TelemetryKind {
+    Measured,
+    Estimated,
+    Recommended,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TelemetrySource {
+    OperatingSystem,
+    GpuBackend,
+    RuntimeBenchmark,
+    ApplicationAccounting,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TelemetryConfidence {
+    Low,
+    Medium,
+    High,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TelemetryObservation<T> {
+    pub value: T,
+    pub sampled_at_micros: u64,
+    pub source: TelemetrySource,
+    pub kind: TelemetryKind,
+    pub confidence: TelemetryConfidence,
+}
+
+impl<T> TelemetryObservation<T> {
+    pub fn is_fresh_at(self, now_micros: u64, max_age_micros: u64) -> bool {
+        now_micros >= self.sampled_at_micros && now_micros - self.sampled_at_micros <= max_age_micros
+    }
+}
+
+/// Queue and presentation timings for causal bottleneck attribution. Durations are independently
+/// measured; consumers must not infer a GPU bottleneck merely from a slow presented frame.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct AllocationTelemetry {
+    pub requested_bytes: u64,
+    pub available_bytes: Option<u64>,
+    pub largest_successful_allocation_bytes: Option<u64>,
+    pub attempts: u64,
+    pub failures: u64,
+    pub allocation_latency: Duration,
+    pub churn_bytes: u64,
+}
+
+impl AllocationTelemetry {
+    /// A failed large allocation despite nominal headroom is evidence of fragmentation, not
+    /// proof: allocator-specific telemetry must corroborate it before changing policy.
+    pub fn fragmentation_suspected(self) -> bool {
+        self.failures > 0
+            && self.available_bytes.is_some_and(|available| available >= self.requested_bytes)
+            && self.largest_successful_allocation_bytes.is_some_and(|largest| largest < self.requested_bytes)
+    }
+
+    pub fn failure_basis_points(self) -> Option<u16> {
+        (self.attempts > 0).then(|| (self.failures.min(self.attempts) * 10_000 / self.attempts).min(10_000) as u16)
+    }
+}
+
+/// Stable brush workload identity for per-pipeline execution-cost calibration. Hashes are
+/// produced by the caller from canonical brush parameters, not process-random hash state.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct BrushWorkloadFingerprint {
+    pub program_id: u128,
+    pub program_version: u64,
+    pub parameter_hash: u64,
+    pub tile_density: u8,
+    pub pixel_format: u8,
+    pub backend_id: u64,
+    pub pipeline_version: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RenderLatencyBreakdown {
+    pub input_to_transaction: Duration,
+    pub cpu_queue_wait: Duration,
+    pub cpu_execution: Duration,
+    pub gpu_queue_wait: Duration,
+    pub gpu_execution: Duration,
+    pub allocation_wait: Duration,
+    pub presentation_wait: Duration,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Bottleneck {
+    InputOrTransaction,
+    CpuQueue,
+    CpuExecution,
+    GpuQueue,
+    GpuExecution,
+    Allocation,
+    Presentation,
+    Unattributed,
+}
+
+pub fn dominant_bottleneck(latency: RenderLatencyBreakdown) -> Bottleneck {
+    let stages = [
+        (Bottleneck::InputOrTransaction, latency.input_to_transaction),
+        (Bottleneck::CpuQueue, latency.cpu_queue_wait),
+        (Bottleneck::CpuExecution, latency.cpu_execution),
+        (Bottleneck::GpuQueue, latency.gpu_queue_wait),
+        (Bottleneck::GpuExecution, latency.gpu_execution),
+        (Bottleneck::Allocation, latency.allocation_wait),
+        (Bottleneck::Presentation, latency.presentation_wait),
+    ];
+    stages
+        .into_iter()
+        .max_by_key(|(_, duration)| *duration)
+        .filter(|(_, duration)| !duration.is_zero())
+        .map_or(Bottleneck::Unattributed, |(cause, _)| cause)
+}
+
+/// Priority aging lets background work make progress without allowing it to overtake live input.
+pub fn aged_priority(base: u8, waited: Duration, aging_interval: Duration, maximum: u8) -> u8 {
+    if aging_interval.is_zero() {
+        return base.min(maximum);
+    }
+    let steps = (waited.as_nanos() / aging_interval.as_nanos()).min(u128::from(u8::MAX)) as u8;
+    base.saturating_add(steps).min(maximum)
 }
 
 /// Multiplicative, bounded cost correction. A missed deadline or allocation failure raises the
@@ -361,6 +508,94 @@ mod tests {
         assert_eq!(proc_kib("MemTotal: 8192 kB\nMemAvailable: 4096 kB", "MemTotal:"), Some(8192));
         assert_eq!(proc_counter("pswpin 12\npgmajfault 8", "pgmajfault"), Some(8));
         assert_eq!(proc_cpu("cpu 10 2 3 40 5 1 1 0 0 0"), Some((62, 45)));
+    }
+
+    #[test]
+    fn linux_page_rates_are_not_mistaken_for_byte_thresholds() {
+        let snapshot = DeviceSnapshot {
+            memory: MemoryTelemetry { swap_in_pages_per_second: Some(1_000_000), ..Default::default() },
+            ..Default::default()
+        };
+        assert_eq!(classify_pressure(snapshot), ResourcePressure::Contended);
+    }
+
+    #[test]
+    fn thermal_pressure_defers_speculation_without_changing_render_fidelity() {
+        let snapshot = DeviceSnapshot {
+            cpu: CpuTelemetry { thermal_throttled: true, ..Default::default() },
+            ..Default::default()
+        };
+        assert_eq!(classify_pressure(snapshot), ResourcePressure::Contended);
+        let visible =
+            WorkloadDemand { class: WorkClass::VisibleTile, cost: ResourceCost::default(), deadline_after: None };
+        assert!(admit_work(visible, allowance(ResourcePressure::Contended, false)));
+    }
+
+    #[test]
+    fn reservation_leases_expire_and_are_owner_scoped_values() {
+        let lease =
+            ResourceReservationLease { owner: 42, expires_at_micros: 1_500, priority: 2, expected_work_micros: 300 };
+        assert!(lease.is_valid_at(1_499));
+        assert!(!lease.is_valid_at(1_500));
+    }
+
+    #[test]
+    fn future_telemetry_timestamp_is_not_fresh() {
+        let observation = TelemetryObservation {
+            value: 1u8,
+            sampled_at_micros: 101,
+            source: TelemetrySource::OperatingSystem,
+            kind: TelemetryKind::Measured,
+            confidence: TelemetryConfidence::High,
+        };
+        assert!(!observation.is_fresh_at(100, 10));
+    }
+
+    #[test]
+    fn allocation_failures_with_headroom_flag_fragmentation_for_investigation() {
+        let allocation = AllocationTelemetry {
+            requested_bytes: 16 << 20,
+            available_bytes: Some(64 << 20),
+            largest_successful_allocation_bytes: Some(8 << 20),
+            attempts: 100,
+            failures: 4,
+            allocation_latency: Duration::from_millis(12),
+            churn_bytes: 128 << 20,
+        };
+        assert!(allocation.fragmentation_suspected());
+        assert_eq!(allocation.failure_basis_points(), Some(400));
+    }
+
+    #[test]
+    fn telemetry_observations_preserve_provenance_and_age() {
+        let observation = TelemetryObservation {
+            value: 1024u64,
+            sampled_at_micros: 100,
+            source: TelemetrySource::GpuBackend,
+            kind: TelemetryKind::Recommended,
+            confidence: TelemetryConfidence::Medium,
+        };
+        assert!(observation.is_fresh_at(150, 100));
+        assert!(!observation.is_fresh_at(250, 100));
+        assert_eq!(observation.kind, TelemetryKind::Recommended);
+    }
+
+    #[test]
+    fn latency_breakdown_identifies_the_largest_measured_stage() {
+        let latency = RenderLatencyBreakdown {
+            cpu_queue_wait: Duration::from_millis(2),
+            gpu_execution: Duration::from_millis(18),
+            presentation_wait: Duration::from_millis(4),
+            ..Default::default()
+        };
+        assert_eq!(dominant_bottleneck(latency), Bottleneck::GpuExecution);
+        assert_eq!(dominant_bottleneck(RenderLatencyBreakdown::default()), Bottleneck::Unattributed);
+    }
+
+    #[test]
+    fn priority_aging_is_bounded_and_never_wraps() {
+        assert_eq!(aged_priority(2, Duration::from_secs(9), Duration::from_secs(2), 8), 6);
+        assert_eq!(aged_priority(250, Duration::from_secs(99), Duration::from_millis(1), 255), 255);
     }
 
     #[test]

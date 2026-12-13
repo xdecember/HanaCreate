@@ -134,21 +134,6 @@ fn gl_array_layers(n: u32) -> u32 {
     if n.is_multiple_of(6) { n + 1 } else { n }
 }
 
-/// Whether this is a software renderer. Physical GPU performance is measured from workload
-/// feedback; adapter marketing names are not a reliable performance classification.
-fn weak_gpu(device_type: wgpu::DeviceType) -> bool {
-    device_type == wgpu::DeviceType::Cpu
-}
-
-/// Every GPU taken for a weak one (see [`weak_gpu`]): for measuring what that saves on others.
-static WEAK: AtomicBool = AtomicBool::new(false);
-
-/// Takes every GPU for a weak one from now on (`on`), as [`Gpu::is_weak`] tells: for measuring.
-#[doc(hidden)]
-pub fn treat_as_weak(on: bool) {
-    WEAK.store(on, Ordering::Relaxed);
-}
-
 /// What a device made as an old GPU's is held to (see [`Gpu::headless_old`]): what a 2014 Mali
 /// offers on OpenGL ES 3.1 at the least. The downlevel limits, with no storage buffers or images
 /// in any stage (wgpu takes the vertex and fragment stages' counts, often none there, for every
@@ -553,9 +538,6 @@ impl Gpu {
             UNCOMPRESSED.store(true, Ordering::Relaxed);
             log::info!("the canvas's textures kept uncompressed on this GPU");
         }
-        if weak_gpu(info.device_type) {
-            log::info!("a weak GPU: the frosted glass is blurred from a smaller picture");
-        }
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("procraft"),
             // where the GPU has it: the pipelines' compiled form to keep between runs
@@ -758,12 +740,6 @@ impl Gpu {
         if self.is_gl() { gl_array_layers(n) } else { n.max(1) }
     }
 
-    /// Whether the GPU is a weak one (see [`weak_gpu`]).
-    pub fn is_weak(&self) -> bool {
-        let info = self.adapter.get_info();
-        WEAK.load(Ordering::Relaxed) || weak_gpu(info.device_type)
-    }
-
     /// Whether the GPU's memory is the computer's own: an integrated GPU's (a laptop's Intel or
     /// AMD graphics, a Mac's) or the system's software one. What it holds, the system and every
     /// other app go without, and its share of it is smaller than a graphics card's own memory.
@@ -956,15 +932,6 @@ mod tests {
     }
 
     #[test]
-    fn only_software_renderers_are_classified_without_runtime_measurements() {
-        use super::weak_gpu;
-        use wgpu::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu, Other};
-        assert!(weak_gpu(Cpu));
-        assert!(!weak_gpu(IntegratedGpu));
-        assert!(!weak_gpu(DiscreteGpu));
-        assert!(!weak_gpu(Other));
-    }
-
     #[test]
     fn mali_gpus_on_vulkan_keep_their_canvas_textures_uncompressed() {
         use wgpu::Backend;

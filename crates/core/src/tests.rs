@@ -95,8 +95,7 @@ fn frames_are_spaced_by_the_screens_fastest_refresh() {
 /// alone. `FRAME_COST_WINDOW` (1340x800, a small tablet's), `FRAME_COST_SCALE` (pixels a point,
 /// 1.5), `FRAME_COST_SIDE` (the canvas, 2048 square) and `FRAME_COST_LAYERS` (6) set the scene;
 /// `FRAME_COST_BRUSHES` (names, `,` between), `FRAME_COST_SIZE` (0.3) and `FRAME_COST_TOOL`
-/// (`smudge`) the strokes; `FRAME_COST_WEAK=1` takes the GPU for a weak one. Run on a device with
-/// `--ignored --nocapture`.
+/// (`smudge`) the strokes. Run on a device with `--ignored --nocapture`.
 #[test]
 #[ignore]
 fn frame_cost() {
@@ -112,8 +111,6 @@ fn frame_cost() {
     let frames: usize = env("FRAME_COST_FRAMES", "240").parse().unwrap_or(240);
     // as the tablet keeps them: the layers not worked on composited once, kept
     crate::layers::set_gpu_resident_budget(1 << 30);
-    // as on a weak GPU (FRAME_COST_WEAK=1)
-    procraft_gpu::treat_as_weak(env("FRAME_COST_WEAK", "0") == "1");
     let Some(s) = session(side, width.max(height)) else { return };
     s.resize_window(width, height);
     s.set_display_scale(scale);

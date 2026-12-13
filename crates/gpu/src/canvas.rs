@@ -598,12 +598,9 @@ pub struct Backdrop<'a> {
 /// given.
 pub type SmallScene<'s> = &'s mut dyn FnMut(&mut wgpu::CommandEncoder, &wgpu::TextureView, (u32, u32));
 
-/// The backdrop's blur is this many texels wide (sigma) where it is worked out: the scene is
-/// drawn that much smaller, and drawn back up as it is that's a window's softening. On a weak GPU
-/// half that: a quarter of the texels, each blurred over half the taps (the blur as wide, its
-/// picture coarser under it, which so wide a blur hides).
+/// The backdrop blur's texel density. Keep this independent of adapter class: resource pressure
+/// may defer work, but must not silently lower visual fidelity.
 const BACKDROP_TEXELS: f32 = 5.0;
-const BACKDROP_TEXELS_WEAK: f32 = 2.5;
 
 /// The scene drawn small for frosted panels, half blurred, and blurred; and what it was drawn
 /// for, while it still shows that (see [`Canvas::frost_ready`]).
@@ -3937,7 +3934,7 @@ impl Canvas {
             stores: HashMap::new(),
             next_plane: 0,
             backdrop: None,
-            backdrop_texels: if gpu.is_weak() { BACKDROP_TEXELS_WEAK } else { BACKDROP_TEXELS },
+            backdrop_texels: BACKDROP_TEXELS,
             frost_stale: IRect::from_size(width, height),
             frosts: 0,
             shapes,
