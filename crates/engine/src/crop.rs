@@ -3,6 +3,24 @@
 
 use crate::document::canvas_edge_most;
 use crate::geom::{Affine, Vec2};
+use std::fmt;
+
+#[derive(Debug)]
+pub enum ResampleError {
+    OutputSizeOverflow,
+    Allocation(std::collections::TryReserveError),
+}
+
+impl fmt::Display for ResampleError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::OutputSizeOverflow => formatter.write_str("crop output byte size overflowed"),
+            Self::Allocation(error) => write!(formatter, "could not allocate crop output: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for ResampleError {}
 
 /// A new canvas: its size, and the map from its pixels to the old canvas's.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -46,8 +64,25 @@ impl Crop {
 /// `src` (premultiplied RGBA8, `sw` × `sh`) seen through `crop`: bilinear, transparent past its
 /// edges. A move by whole pixels copies them as they are.
 pub fn resample(src: &[u8], sw: u32, sh: u32, crop: &Crop) -> Vec<u8> {
+    let byte_len = crop.width as usize * crop.height as usize * 4;
+    resample_into(src, sw, sh, crop, vec![0; byte_len])
+}
+
+/// Resamples with checked dimensions and a fallible output allocation. Resource-sensitive crop
+/// callers should use this instead of allowing an allocation failure to abort the process.
+pub fn try_resample(src: &[u8], sw: u32, sh: u32, crop: &Crop) -> Result<Vec<u8>, ResampleError> {
+    let byte_len = (crop.width as usize)
+        .checked_mul(crop.height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or(ResampleError::OutputSizeOverflow)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(byte_len).map_err(ResampleError::Allocation)?;
+    out.resize(byte_len, 0);
+    Ok(resample_into(src, sw, sh, crop, out))
+}
+
+fn resample_into(src: &[u8], sw: u32, sh: u32, crop: &Crop, mut out: Vec<u8>) -> Vec<u8> {
     let (w, h) = (crop.width as usize, crop.height as usize);
-    let mut out = vec![0u8; w * h * 4];
     let m = crop.to_old;
     if let Some((dx, dy)) = crop.whole_pixels() {
         for y in 0..h {
@@ -77,29 +112,26 @@ pub fn resample(src: &[u8], sw: u32, sh: u32, crop: &Crop) -> Vec<u8> {
         let i = ((y as usize) * sw as usize + x as usize) * 4;
         src.get(i..i + 4).and_then(|p| <[u8; 4]>::try_from(p).ok()).map_or([0.0; 4], |p| p.map(f32::from))
     };
-    // the rows made side by side
-    let rows: Vec<usize> = (0..h).collect();
-    let made = crate::par::side_by_side(&rows, |&y| {
-        let mut line = vec![0u8; w * 4];
-        for (x, dst) in line.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+    // Work one row at a time. Keeping every row's temporary buffer alive in parallel multiplies
+    // peak memory by the worker count, exactly when crop is already under memory pressure.
+    for y in 0..h {
+        let row_start = y * w * 4;
+        for x in 0..w {
             let p = m.apply(Vec2::new(x as f32 + 0.5, y as f32 + 0.5));
             let (fx, fy) = (p.x - 0.5, p.y - 0.5);
             let (x0, y0) = (fx.floor(), fy.floor());
             let (tx, ty) = (fx - x0, fy - y0);
             let (ix, iy) = (x0 as i64, y0 as i64);
             let (a, b, c, d) = (pixel(ix, iy), pixel(ix + 1, iy), pixel(ix, iy + 1), pixel(ix + 1, iy + 1));
-            for (k, v) in dst.iter_mut().enumerate() {
-                let at = |p: [f32; 4]| p.get(k).copied().unwrap_or(0.0);
+            let Some(destination) = out.get_mut(row_start + x * 4..row_start + x * 4 + 4) else {
+                continue;
+            };
+            for (channel, value) in destination.iter_mut().enumerate() {
+                let at = |sample: [f32; 4]| sample.get(channel).copied().unwrap_or_default();
                 let top = at(a) + (at(b) - at(a)) * tx;
                 let bottom = at(c) + (at(d) - at(c)) * tx;
-                *v = (top + (bottom - top) * ty).round().clamp(0.0, 255.0) as u8;
+                *value = (top + (bottom - top) * ty).round().clamp(0.0, 255.0) as u8;
             }
-        }
-        line
-    });
-    for (line, row) in made.into_iter().zip(out.chunks_exact_mut((w * 4).max(1))) {
-        if let Some(line) = line {
-            row.copy_from_slice(&line);
         }
     }
     out
@@ -111,6 +143,19 @@ mod tests {
 
     fn picture(w: u32, h: u32) -> Vec<u8> {
         (0..w * h).flat_map(|i| [(i % w) as u8 * 10, (i / w) as u8 * 10, 0, 255]).collect()
+    }
+
+    #[test]
+    fn fallible_resampling_rejects_output_size_overflow_before_allocating() {
+        let crop = Crop { width: u32::MAX, height: u32::MAX, to_old: Affine::IDENTITY };
+        assert!(matches!(try_resample(&[], 0, 0, &crop), Err(ResampleError::OutputSizeOverflow)));
+    }
+
+    #[test]
+    fn fallible_resampling_matches_the_compatibility_entry_point() {
+        let src = picture(8, 6);
+        let crop = crop([2.0, 1.0, 4.0, 3.0], 0.0, None);
+        assert_eq!(try_resample(&src, 8, 6, &crop).unwrap(), resample(&src, 8, 6, &crop));
     }
 
     #[test]

@@ -24,17 +24,12 @@ static DEVICE: Mutex<Option<Gpu>> = Mutex::new(None);
 /// The backend the app's device was made from (`usize::MAX`: none yet).
 static BACKEND: AtomicUsize = AtomicUsize::new(usize::MAX);
 
-/// What is left to the system whatever the app asks for, bytes: GPU memory is charged to no
-/// process, so the system can't tell who to stop when it runs out, and stops everything else first.
-const LEFT_FREE: u64 = 512 << 20;
-
-/// Less than this, bytes, is never what leaves the system short.
-const SMALL_ASK: u64 = 32 << 20;
-
-/// Whether `bytes` more of the GPU's memory would leave the system short. Only where the system
-/// says what it has free (Android, whose GPU memory is the same memory as everything else's).
+/// Whether a prospective shared-memory allocation exceeds the OS-reported available memory.
+/// `MemAvailable` already accounts for reclaimable cache and the kernel's own reserve; adding a
+/// second fixed reserve here double-counts headroom and rejects valid workloads on small devices.
+/// Unknown telemetry is not treated as proof of shortage: the allocator remains authoritative.
 pub(crate) fn short_of_memory(bytes: u64) -> bool {
-    bytes >= SMALL_ASK && memory_free().is_some_and(|free| bytes.saturating_add(LEFT_FREE) > free)
+    memory_free().is_some_and(|available| bytes > available)
 }
 
 #[cfg(test)]

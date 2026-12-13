@@ -2,7 +2,7 @@
 //! resampled; the canvas from before is kept, history and all, and undoing past the new canvas's
 //! first step puts it back.
 
-use procraft_engine::crop::{crop, resample};
+use procraft_engine::crop::{crop, try_resample};
 use procraft_engine::view::View;
 use procraft_gpu::{Canvas, Gpu};
 
@@ -18,13 +18,31 @@ const LOST_SAID: &str =
 /// What the apps tell when a smudge stroke couldn't be begun, or couldn't go on.
 const SMUDGE_SAID: &str = "There isn't enough graphics memory to smudge on this canvas.";
 
-/// What the apps tell when a crop couldn't be made.
-fn crop_failure_said(e: &procraft_gpu::GpuError) -> String {
-    match e {
-        procraft_gpu::GpuError::Lost => LOST_SAID,
-        _ => "The canvas couldn't be cropped, most likely for lack of graphics memory. Nothing was changed.",
+/// Reports the actual failure category instead of guessing that every crop error is GPU memory.
+fn crop_failure_said(error: &procraft_gpu::GpuError) -> String {
+    match error {
+        procraft_gpu::GpuError::Lost => LOST_SAID.to_owned(),
+        procraft_gpu::GpuError::OutOfMemory(_) => {
+            "There wasn't enough graphics memory to complete this crop. The artwork was not changed.".to_owned()
+        }
+        procraft_gpu::GpuError::Readback(_) => {
+            "HanaCreate couldn't retrieve or prepare the pixel data needed for this crop. The artwork was not changed."
+                .to_owned()
+        }
+        procraft_gpu::GpuError::TooLarge(width, height, maximum) => format!(
+            "The requested crop is {width} × {height} pixels, exceeding this graphics device's {maximum}-pixel dimension limit. The artwork was not changed."
+        ),
+        procraft_gpu::GpuError::NoAdapter(reason) => {
+            format!(
+                "No compatible graphics device is available to complete this crop: {reason}. The artwork was not changed."
+            )
+        }
+        procraft_gpu::GpuError::Device(reason)
+        | procraft_gpu::GpuError::Surface(reason)
+        | procraft_gpu::GpuError::Failed(reason) => {
+            format!("The crop could not be completed: {reason}. The artwork was not changed.")
+        }
     }
-    .to_owned()
 }
 
 /// How a crop's new canvas takes the layers.
@@ -62,7 +80,9 @@ fn cropped(
                 None => canvas.resample_layer_from(gpu, old, id, [m.a, m.b, m.c, m.d, m.e, m.f]),
             };
         if !on_gpu {
-            let pixels = resample(&old.read_layer(gpu, id)?, sw, sh, c);
+            let source = old.read_layer(gpu, id)?;
+            let pixels = try_resample(&source, sw, sh, c)
+                .map_err(|error| procraft_gpu::GpuError::Readback(error.to_string()))?;
             // past what fits, kept compressed until needed
             if room {
                 canvas.upload_layer(gpu, id, &pixels)?;
@@ -143,17 +163,14 @@ impl CanvasSession {
         let budget = old.resident_budget();
         let per = u64::from(c.width) * u64::from(c.height) * 4;
         let resident = ids.len().min(procraft_gpu::most_resident(budget, c.width, c.height)) as u64;
-        let short = |layers: u64| crate::device::short_of_memory(layers.saturating_mul(per));
-        let ways: Vec<Across> = [(Across::Gpu, !short(resident)), (Across::Compressed, !short(0))]
-            .into_iter()
-            .filter(|w| w.1)
-            .map(|w| w.0)
-            .collect();
-        if ways.is_empty() {
-            log::error!("cropping: {} layers of {per} bytes won't fit in the memory free", resident);
-            st.crop_edit.failure = Some(crop_failure_said(&procraft_gpu::GpuError::OutOfMemory(String::new())));
-            return false;
+        let estimated_gpu_bytes = resident.saturating_mul(per);
+        let mut ways = Vec::with_capacity(2);
+        if !crate::device::short_of_memory(estimated_gpu_bytes) {
+            ways.push(Across::Gpu);
         }
+        // The compressed CPU fallback is attempted even when the GPU estimate exceeds current
+        // shared-memory headroom. Its actual allocations and readback determine whether it works.
+        ways.push(Across::Compressed);
         // the new canvas made beside the old, which stays as it is unless every layer went across
         // as it should: a texture the GPU had no memory for would otherwise come over empty
         let mut made = Err(procraft_gpu::GpuError::Failed("not tried".to_owned()));
@@ -360,13 +377,29 @@ mod tests {
 
     use crate::{CanvasSession, PenSample, PointerKind};
 
-    use super::Across;
+    use super::{Across, LOST_SAID, crop_failure_said};
 
     std::thread_local! {
         /// The ways this thread's next crop fails (see [`fail_here`]).
         static FAILING: std::cell::RefCell<Vec<Across>> = const { std::cell::RefCell::new(Vec::new()) };
         /// Whether drawing the canvas as the next crop begins makes a fault (see [`fault_drawing`]).
         static FAULT_DRAWING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[test]
+    fn crop_failures_report_the_actual_gpu_failure_category() {
+        use procraft_gpu::GpuError;
+
+        assert_eq!(crop_failure_said(&GpuError::Lost), LOST_SAID);
+        assert!(crop_failure_said(&GpuError::OutOfMemory("allocation".into())).contains("graphics memory"));
+        assert!(
+            crop_failure_said(&GpuError::Readback("mapping".into())).contains("retrieve or prepare the pixel data")
+        );
+        assert!(crop_failure_said(&GpuError::TooLarge(9000, 8000, 8192)).contains("9000 × 8000"));
+        assert!(crop_failure_said(&GpuError::NoAdapter("no backend".into())).contains("No compatible graphics device"));
+        assert!(crop_failure_said(&GpuError::Device("device error".into())).contains("device error"));
+        assert!(crop_failure_said(&GpuError::Surface("surface error".into())).contains("surface error"));
+        assert!(crop_failure_said(&GpuError::Failed("validation error".into())).contains("validation error"));
     }
 
     /// Makes this thread's next crop fail on the GPU every way it is tried, as one whose new
@@ -619,16 +652,16 @@ mod tests {
     /// Memory free for the new canvas but not for its layers on the GPU too: they go across
     /// compressed.
     #[test]
-    fn a_crop_with_room_only_for_the_canvas_keeps_its_layers_compressed() {
+    fn a_crop_uses_measured_available_memory_without_a_fixed_system_reserve() {
         let (Some(short), Some(roomy)) = (painted(120), painted(120)) else { return };
-        // 2000 square: the layers on the GPU and the canvas's own (3 + 7) 160 MB, beside what the
-        // system keeps (512): 672 won't fit in 650, the canvas's own alone (624) will
+        // 650 MiB is sufficient for this bounded crop. A second, fixed 512 MiB reserve used to
+        // reject the GPU path despite the OS already reporting MemAvailable.
         crate::device::MEMORY_FREE.with(|f| f.set(Some(650 << 20)));
         assert!(short.crop_canvas(10.0, 10.0, 60.0, 50.0, 0.0, true, 2000, 2000));
         crate::device::MEMORY_FREE.with(|f| f.set(None));
         assert!(roomy.crop_canvas(10.0, 10.0, 60.0, 50.0, 0.0, true, 2000, 2000));
         assert_eq!(short.take_failure(), None);
-        assert_eq!(short.shared.lock().canvas.as_deref().map(procraft_gpu::Canvas::parked_layers), Some(3));
+        assert_eq!(short.shared.lock().canvas.as_deref().map(procraft_gpu::Canvas::parked_layers), Some(0));
         alike(&short, &roomy, 1);
     }
 
