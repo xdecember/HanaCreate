@@ -134,33 +134,10 @@ fn gl_array_layers(n: u32) -> u32 {
     if n.is_multiple_of(6) { n + 1 } else { n }
 }
 
-/// Whether a GPU named `name` is a weak one, as budget tablets and phones have (PowerVR's, the
-/// smaller Malis, Adrenos below the 630s and 710), or draws on the CPU: what costs it most and
-/// shows least is made cheaper (the glass's blur is worked out on a smaller picture).
-fn weak_gpu(name: &str, device_type: wgpu::DeviceType) -> bool {
-    if device_type == wgpu::DeviceType::Cpu {
-        return true;
-    }
-    let name = name.to_ascii_lowercase();
-    // the number after `prefix`, if the name has one there ("adreno (tm) 610" → 610)
-    let number_after = |prefix: &str| -> Option<u32> {
-        let rest = name.get(name.find(prefix)? + prefix.len()..)?;
-        let digits: String = rest.trim_start().chars().take_while(char::is_ascii_digit).collect();
-        digits.parse().ok()
-    };
-    if name.contains("powervr") || name.contains("llvmpipe") || name.contains("swiftshader") {
-        return true;
-    }
-    if name.contains("mali-t") {
-        return true;
-    }
-    if let Some(n) = number_after("mali-g") {
-        return matches!(n, 31 | 51 | 52 | 53 | 57 | 71 | 72 | 310);
-    }
-    if let Some(n) = number_after("adreno (tm)").or_else(|| number_after("adreno")) {
-        return n < 630 || (700..710).contains(&n);
-    }
-    false
+/// Whether this is a software renderer. Physical GPU performance is measured from workload
+/// feedback; adapter marketing names are not a reliable performance classification.
+fn weak_gpu(device_type: wgpu::DeviceType) -> bool {
+    device_type == wgpu::DeviceType::Cpu
 }
 
 /// Every GPU taken for a weak one (see [`weak_gpu`]): for measuring what that saves on others.
@@ -576,7 +553,7 @@ impl Gpu {
             UNCOMPRESSED.store(true, Ordering::Relaxed);
             log::info!("the canvas's textures kept uncompressed on this GPU");
         }
-        if weak_gpu(&info.name, info.device_type) {
+        if weak_gpu(info.device_type) {
             log::info!("a weak GPU: the frosted glass is blurred from a smaller picture");
         }
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
@@ -784,7 +761,7 @@ impl Gpu {
     /// Whether the GPU is a weak one (see [`weak_gpu`]).
     pub fn is_weak(&self) -> bool {
         let info = self.adapter.get_info();
-        WEAK.load(Ordering::Relaxed) || weak_gpu(&info.name, info.device_type)
+        WEAK.load(Ordering::Relaxed) || weak_gpu(info.device_type)
     }
 
     /// Whether the GPU's memory is the computer's own: an integrated GPU's (a laptop's Intel or
@@ -979,41 +956,13 @@ mod tests {
     }
 
     #[test]
-    fn budget_gpus_are_told_from_their_names() {
+    fn only_software_renderers_are_classified_without_runtime_measurements() {
         use super::weak_gpu;
-        use wgpu::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu};
-        for weak in [
-            "PowerVR Rogue GE8320",
-            "PowerVR B-Series BXM-8-256",
-            "Mali-G52 MC2",
-            "Mali-G57 MC2",
-            "Mali-G53 MC2",
-            "Mali-G310 MC1",
-            "Mali-T830 MP2",
-            "Adreno (TM) 610",
-            "Adreno (TM) 619",
-            "Adreno (TM) 506",
-            "Adreno (TM) 702",
-        ] {
-            assert!(weak_gpu(weak, IntegratedGpu), "{weak}");
-        }
-        for strong in [
-            "Mali-G68 MC4",
-            "Mali-G610 MC6",
-            "Mali-G78 MP14",
-            "Adreno (TM) 642L",
-            "Adreno (TM) 710",
-            "Adreno (TM) 750",
-            "Adreno (TM) 830",
-            "Samsung Xclipse 940",
-            "Intel(R) Graphics",
-            "NVIDIA GeForce RTX 5060 Laptop GPU",
-            "Apple M2",
-        ] {
-            assert!(!weak_gpu(strong, IntegratedGpu), "{strong}");
-        }
-        assert!(!weak_gpu("NVIDIA GeForce RTX 5060 Laptop GPU", DiscreteGpu));
-        assert!(weak_gpu("Microsoft Basic Render Driver", Cpu));
+        use wgpu::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu, Other};
+        assert!(weak_gpu(Cpu));
+        assert!(!weak_gpu(IntegratedGpu));
+        assert!(!weak_gpu(DiscreteGpu));
+        assert!(!weak_gpu(Other));
     }
 
     #[test]

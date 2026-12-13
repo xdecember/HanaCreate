@@ -15,6 +15,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::Hash;
 use std::num::{NonZeroU64, NonZeroUsize};
 
+pub mod resource_model;
+
 /// Runtime policy for placing immutable tile replay checkpoints. The native engine's undo
 /// history already stores inverse transactions, so this policy targets expensive render replay
 /// rather than adding duplicate full-document snapshots to every undo step.

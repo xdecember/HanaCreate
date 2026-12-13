@@ -1,0 +1,302 @@
+//! Device observations and multi-resource admission primitives.
+//!
+//! Platform adapters populate snapshots. This module never guesses a device's capacity from its
+//! marketing name, and it never owns document data. Resource allowances govern disposable work.
+
+use std::time::Duration;
+
+/// A bounded observation. `None` means the platform does not expose the measurement.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CpuTelemetry {
+    pub logical_processors: Option<u16>,
+    pub utilization_basis_points: Option<u16>,
+    pub sustained_frequency_khz: Option<u64>,
+    pub thermal_throttled: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct GpuTelemetry {
+    pub allocated_bytes: Option<u64>,
+    pub recommended_working_set_bytes: Option<u64>,
+    pub utilization_basis_points: Option<u16>,
+    pub recent_execution: Option<Duration>,
+    pub queue_depth: Option<u32>,
+    pub shared_with_system_memory: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct MemoryTelemetry {
+    pub total_bytes: Option<u64>,
+    pub available_bytes: Option<u64>,
+    pub process_resident_bytes: Option<u64>,
+    pub allocation_rate_bytes_per_second: Option<u64>,
+    pub swap_in_bytes_per_second: Option<u64>,
+    pub swap_out_bytes_per_second: Option<u64>,
+    pub major_faults_per_second: Option<u64>,
+    pub compressed_bytes: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct StorageTelemetry {
+    pub read_bytes_per_second: Option<u64>,
+    pub write_bytes_per_second: Option<u64>,
+    pub read_latency: Option<Duration>,
+    pub write_latency: Option<Duration>,
+}
+
+/// Immutable hardware/OS observation distributed to workers. Missing fields are unknown, never
+/// interpreted as zero capacity or unlimited capacity.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DeviceSnapshot {
+    pub sampled_at_micros: u64,
+    pub cpu: CpuTelemetry,
+    pub gpu: GpuTelemetry,
+    pub memory: MemoryTelemetry,
+    pub storage: StorageTelemetry,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ResourceCost {
+    /// Relative measured CPU execution cost, normalized by the calibration harness.
+    pub cpu: u32,
+    /// Relative measured GPU execution cost, normalized by the calibration harness.
+    pub gpu: u32,
+    /// Estimated transient memory footprint in bytes.
+    pub memory_bytes: u64,
+    /// Relative memory-bandwidth cost.
+    pub memory_bandwidth: u32,
+    /// Relative storage I/O cost.
+    pub storage_io: u32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WorkClass {
+    InteractiveInput,
+    ActiveStrokeRender,
+    VisibleTile,
+    PredictiveTile,
+    Import,
+    Export,
+    Thumbnail,
+    HistoryPreview,
+}
+
+impl WorkClass {
+    pub const fn is_interactive(self) -> bool {
+        matches!(self, Self::InteractiveInput | Self::ActiveStrokeRender | Self::VisibleTile)
+    }
+
+    pub const fn may_be_deferred(self) -> bool {
+        !self.is_interactive()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WorkloadDemand {
+    pub class: WorkClass,
+    pub cost: ResourceCost,
+    pub deadline_after: Option<Duration>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ResourceCredits {
+    pub cpu: u64,
+    pub gpu: u64,
+    pub memory_bytes: u64,
+    pub memory_bandwidth: u64,
+    pub storage_io: u64,
+}
+
+impl ResourceCredits {
+    pub fn fits(self, cost: ResourceCost) -> bool {
+        u64::from(cost.cpu) <= self.cpu
+            && u64::from(cost.gpu) <= self.gpu
+            && cost.memory_bytes <= self.memory_bytes
+            && u64::from(cost.memory_bandwidth) <= self.memory_bandwidth
+            && u64::from(cost.storage_io) <= self.storage_io
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ResourcePressure {
+    Normal,
+    Contended,
+    Critical,
+}
+
+/// Conservative classification from independent signals. Unknown telemetry does not trigger a
+/// false critical state; OS-provided pressure should be added by platform adapters when available.
+pub fn classify_pressure(snapshot: DeviceSnapshot) -> ResourcePressure {
+    let memory = snapshot.memory;
+    let swap_active =
+        memory.swap_in_bytes_per_second.unwrap_or(0).saturating_add(memory.swap_out_bytes_per_second.unwrap_or(0));
+    let major_faults = memory.major_faults_per_second.unwrap_or(0);
+    let memory_ratio = memory
+        .available_bytes
+        .zip(memory.total_bytes)
+        .filter(|(_, total)| *total > 0)
+        .map(|(available, total)| available as f64 / total as f64);
+    let gpu_busy = snapshot.gpu.utilization_basis_points.is_some_and(|v| v >= 9_000)
+        || snapshot.gpu.queue_depth.is_some_and(|v| v >= 3);
+    let cpu_busy = snapshot.cpu.utilization_basis_points.is_some_and(|v| v >= 9_000);
+    let thermal = snapshot.cpu.thermal_throttled;
+
+    if memory_ratio.is_some_and(|ratio| ratio <= 0.04) || swap_active >= 32 * 1024 * 1024 || major_faults >= 128 {
+        ResourcePressure::Critical
+    } else if memory_ratio.is_some_and(|ratio| ratio <= 0.12)
+        || swap_active > 0
+        || major_faults > 0
+        || gpu_busy
+        || cpu_busy
+        || thermal
+    {
+        ResourcePressure::Contended
+    } else {
+        ResourcePressure::Normal
+    }
+}
+
+/// A resource allowance is a snapshot, not a lock or a shared mutable counter. Subsystems account
+/// their own live allocations and periodically request a new allowance from the coordinator.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ResourceAllowance {
+    pub credits: ResourceCredits,
+    pub pressure: ResourcePressure,
+    pub allow_speculation: bool,
+}
+
+/// Stateless admission policy. Interactive input is always admitted: it must append to the
+/// authoritative document transaction stream without waiting for renderer resources.
+pub fn admit_work(demand: WorkloadDemand, allowance: ResourceAllowance) -> bool {
+    if demand.class == WorkClass::InteractiveInput {
+        return true;
+    }
+    if demand.class.may_be_deferred()
+        && !allowance.allow_speculation
+        && matches!(demand.class, WorkClass::PredictiveTile | WorkClass::Thumbnail | WorkClass::HistoryPreview)
+    {
+        return false;
+    }
+    if allowance.pressure == ResourcePressure::Critical && demand.class.may_be_deferred() {
+        return false;
+    }
+    allowance.credits.fits(demand.cost)
+}
+
+/// Feedback for tuning a workload's estimate. The sample is explicit about missed deadlines and
+/// allocation failures; no device-model name is involved.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PerformanceFeedback {
+    pub cpu_elapsed: Duration,
+    pub gpu_elapsed: Duration,
+    pub allocation_elapsed: Duration,
+    pub deadline_missed: bool,
+    pub allocation_failed: bool,
+}
+
+/// Multiplicative, bounded cost correction. A missed deadline or allocation failure raises the
+/// estimate quickly; successful work slowly converges it downward without oscillating sharply.
+pub fn update_cost_estimate(current: u32, feedback: PerformanceFeedback) -> u32 {
+    let pressure = feedback.deadline_missed || feedback.allocation_failed;
+    if pressure { current.saturating_mul(5).div_ceil(4).max(1) } else { current.saturating_mul(15).div_ceil(16).max(1) }
+}
+
+/// Chooses the next GPU submission size from measured completion time while retaining an API- or
+/// driver-derived hard upper bound. The hard bound is a safety constraint, not a performance tier.
+pub fn next_gpu_chunk_bytes(
+    current_bytes: u64,
+    measured: Duration,
+    target: Duration,
+    minimum_bytes: u64,
+    device_safe_max_bytes: u64,
+) -> u64 {
+    let minimum = minimum_bytes.max(1).min(device_safe_max_bytes.max(1));
+    let maximum = device_safe_max_bytes.max(minimum);
+    let current = current_bytes.clamp(minimum, maximum);
+    if measured.is_zero() || target.is_zero() {
+        return current;
+    }
+    let scaled = u128::from(current).saturating_mul(target.as_nanos()) / measured.as_nanos();
+    let lower = u128::from(current / 2).max(u128::from(minimum));
+    let upper = u128::from(current).saturating_mul(2).min(u128::from(maximum));
+    u64::try_from(scaled.clamp(lower, upper)).unwrap_or(maximum).clamp(minimum, maximum)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn allowance(pressure: ResourcePressure, allow_speculation: bool) -> ResourceAllowance {
+        ResourceAllowance {
+            credits: ResourceCredits { cpu: 10, gpu: 10, memory_bytes: 1024, memory_bandwidth: 10, storage_io: 10 },
+            pressure,
+            allow_speculation,
+        }
+    }
+
+    #[test]
+    fn missing_telemetry_is_unknown_not_zero_capacity() {
+        assert_eq!(classify_pressure(DeviceSnapshot::default()), ResourcePressure::Normal);
+    }
+
+    #[test]
+    fn swap_and_major_faults_raise_pressure_before_ram_exhaustion() {
+        let snapshot = DeviceSnapshot {
+            memory: MemoryTelemetry {
+                total_bytes: Some(8 * 1024 * 1024 * 1024),
+                available_bytes: Some(4 * 1024 * 1024 * 1024),
+                swap_out_bytes_per_second: Some(1024 * 1024),
+                major_faults_per_second: Some(2),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(classify_pressure(snapshot), ResourcePressure::Contended);
+    }
+
+    #[test]
+    fn independent_cpu_gpu_and_memory_credits_gate_expensive_work() {
+        let demand = WorkloadDemand {
+            class: WorkClass::VisibleTile,
+            cost: ResourceCost { cpu: 2, gpu: 12, memory_bytes: 512, memory_bandwidth: 2, storage_io: 0 },
+            deadline_after: Some(Duration::from_millis(16)),
+        };
+        assert!(!admit_work(demand, allowance(ResourcePressure::Normal, true)));
+        let input = WorkloadDemand { class: WorkClass::InteractiveInput, ..demand };
+        assert!(admit_work(input, allowance(ResourcePressure::Critical, false)));
+    }
+
+    #[test]
+    fn critical_pressure_defers_speculation_but_not_visible_work_within_allowance() {
+        let predictive = WorkloadDemand {
+            class: WorkClass::PredictiveTile,
+            cost: ResourceCost { cpu: 1, gpu: 1, memory_bytes: 1, memory_bandwidth: 1, storage_io: 0 },
+            deadline_after: None,
+        };
+        assert!(!admit_work(predictive, allowance(ResourcePressure::Critical, true)));
+        let visible = WorkloadDemand { class: WorkClass::VisibleTile, ..predictive };
+        assert!(admit_work(visible, allowance(ResourcePressure::Critical, true)));
+    }
+
+    #[test]
+    fn gpu_chunk_size_tracks_measured_execution_with_a_hard_device_bound() {
+        let target = Duration::from_millis(8);
+        assert_eq!(next_gpu_chunk_bytes(8_000, Duration::from_millis(16), target, 1_000, 32_000), 4_000);
+        assert_eq!(next_gpu_chunk_bytes(8_000, Duration::from_millis(4), target, 1_000, 10_000), 10_000);
+        assert_eq!(next_gpu_chunk_bytes(8_000, Duration::ZERO, target, 1_000, 32_000), 8_000);
+    }
+
+    #[test]
+    fn feedback_increases_cost_after_deadline_miss_and_slowly_decays_after_success() {
+        let failed = PerformanceFeedback {
+            cpu_elapsed: Duration::ZERO,
+            gpu_elapsed: Duration::from_millis(30),
+            allocation_elapsed: Duration::ZERO,
+            deadline_missed: true,
+            allocation_failed: false,
+        };
+        assert!(update_cost_estimate(100, failed) > 100);
+        let success = PerformanceFeedback { deadline_missed: false, ..failed };
+        assert!(update_cost_estimate(100, success) < 100);
+    }
+}
