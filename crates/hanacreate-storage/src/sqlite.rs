@@ -5,6 +5,7 @@ use super::{StorageError, collect_content_digests};
 use hanacreate_document::{ContentId, DigestAlgorithm, Document};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::path::Path;
 
@@ -733,6 +734,38 @@ impl SqliteDocumentStore {
         if has_current && !current_exists {
             return Err(StorageError::Manifest("current revision pointer references a missing revision".into()));
         }
+
+        // Prove the explicit ownership graph matches each serialized document, not merely that
+        // foreign keys are valid. A missing link can otherwise hide an object still referenced by
+        // a document whenever another retained revision happens to own the same object.
+        let mut revisions = self.connection.prepare("SELECT id, document_json FROM revisions ORDER BY id")?;
+        let rows = revisions.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)))?;
+        for row in rows {
+            let (revision_id, json) = row?;
+            let document: Document = serde_json::from_slice(&json).map_err(|error| {
+                StorageError::Manifest(format!("revision {revision_id} has invalid document data: {error}"))
+            })?;
+            document.validate()?;
+            let mut expected = BTreeSet::new();
+            collect_content_digests(&document, &mut expected)?;
+            let mut ownership = self
+                .connection
+                .prepare("SELECT object_id FROM revision_objects WHERE revision_id=?1 ORDER BY object_id")?;
+            let actual_rows = ownership.query_map(params![revision_id], |row| row.get::<_, Vec<u8>>(0))?;
+            let mut actual = BTreeSet::new();
+            for object_id in actual_rows {
+                let digest: [u8; 32] = object_id?.try_into().map_err(|_| {
+                    StorageError::Manifest(format!("revision {revision_id} contains an invalid object reference"))
+                })?;
+                actual.insert(digest);
+            }
+            if actual != expected {
+                return Err(StorageError::Manifest(format!(
+                    "revision {revision_id} object ownership does not match its document dependencies"
+                )));
+            }
+        }
+
         let journal_count: i64 = self.connection.query_row(
             "SELECT COUNT(*) FROM edit_journal j LEFT JOIN journal_receipts r ON r.transaction_id=j.transaction_id WHERE r.transaction_id IS NULL OR r.sequence != j.sequence OR r.document_revision != j.document_revision OR r.payload_version != j.payload_version", [], |row| row.get(0)
         )?;
@@ -986,6 +1019,32 @@ mod tests {
         assert_eq!(pending.oldest_pending_revision, Some(2));
         let page = store.pending_journal_batch(0, 1).expect("bounded journal page");
         assert_eq!(page.len(), 1);
+    }
+
+    #[test]
+    fn integrity_audit_detects_missing_revision_ownership_even_when_object_is_shared() {
+        let mut store = SqliteDocumentStore::open_in_memory().expect("open store");
+        let bytes = b"shared revision object".to_vec();
+        let id = ContentId::new(DigestAlgorithm::Sha256, Sha256::digest(&bytes).into());
+        let source = MemoryObjects(BTreeMap::from([(*id.digest(), bytes)]));
+        let mut first = document(1, "First");
+        first.color_profile = ColorProfile::Icc(id);
+        let first_revision = store.save(&first, &source, 1, None).expect("save first").revision_id;
+        let mut second = first.clone();
+        second.revision = 2;
+        let second_revision = store.save(&second, &source, 2, None).expect("save second").revision_id;
+        store.verify_integrity().expect("valid shared ownership graph");
+        store
+            .connection
+            .execute(
+                "DELETE FROM revision_objects WHERE revision_id=?1 AND object_id=?2",
+                params![first_revision, id.digest().as_slice()],
+            )
+            .expect("corrupt first revision ownership");
+        assert!(
+            matches!(store.verify_integrity(), Err(StorageError::Manifest(message)) if message.contains("ownership does not match"))
+        );
+        assert!(store.revision(second_revision).is_ok());
     }
 
     #[test]
