@@ -911,7 +911,8 @@ mod tests {
                 });
             }
             store.save(&persistent, &source, 123, Some("Saved")).expect("save revision");
-            store.verify_integrity().expect("verify persisted revision");
+            store.append_journal([9; 16], 2, 1, b"durable edit before process exit").expect("append durable edit");
+            store.verify_integrity().expect("verify persisted revision and journal");
             store.checkpoint_wal().expect("checkpoint WAL");
         }
         {
@@ -929,6 +930,13 @@ mod tests {
             let mut stored_payload = Vec::new();
             store.read_object_to(payload, &mut stored_payload).expect("read stroke payload");
             assert_eq!(stored_payload, stroke_payload);
+            let recovery = store.recovery_report().expect("recovery report after reopen");
+            assert_eq!(recovery.confidence, RecoveryConfidence::PendingEdits);
+            assert_eq!(recovery.pending_transactions, 1);
+            let pending = store.pending_journal_batch(0, 1).expect("bounded pending journal after reopen");
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].transaction_id, [9; 16]);
+            assert_eq!(pending[0].payload, b"durable edit before process exit");
         }
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
