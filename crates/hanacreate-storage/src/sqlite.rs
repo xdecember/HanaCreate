@@ -76,6 +76,17 @@ pub enum RecoveryConfidence {
     Complete,
     PendingEdits,
     NoCheckpoint,
+    Unrecoverable,
+}
+
+/// A concrete reason an artwork cannot currently be declared fully recoverable.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RecoveryIssue {
+    MissingDependency(ContentId),
+    CorruptObject(ContentId),
+    InvalidOwnership(String),
+    DamagedDatabase(String),
+    StorageUnavailable(String),
 }
 
 /// A bounded summary of what was verified while opening or diagnosing an artwork.
@@ -88,6 +99,7 @@ pub struct RecoveryReport {
     pub pending_transactions: u64,
     pub oldest_pending_revision: Option<u64>,
     pub newest_pending_revision: Option<u64>,
+    pub issue: Option<RecoveryIssue>,
 }
 
 pub struct SqliteDocumentStore {
@@ -412,18 +424,37 @@ impl SqliteDocumentStore {
     /// Audits persisted state and reports whether recovery has pending committed edits.
     /// A successful report verifies SQLite structure, ownership and every object digest.
     pub fn recovery_report(&self) -> Result<RecoveryReport, StorageError> {
-        self.verify_integrity()?;
-        let current = self.current()?;
+        let issue = match self.verify_integrity() {
+            Ok(()) => None,
+            Err(StorageError::MissingObject(id)) => Some(RecoveryIssue::MissingDependency(id)),
+            Err(StorageError::DigestMismatch(id)) => Some(RecoveryIssue::CorruptObject(id)),
+            Err(StorageError::StreamLengthMismatch { .. }) => {
+                Some(RecoveryIssue::DamagedDatabase("stored object length does not match its recorded length".into()))
+            }
+            Err(StorageError::Manifest(reason)) if reason.contains("ownership") => {
+                Some(RecoveryIssue::InvalidOwnership(reason))
+            }
+            Err(StorageError::Sqlite(error)) => Some(RecoveryIssue::DamagedDatabase(error.to_string())),
+            Err(StorageError::Io(error)) => Some(RecoveryIssue::StorageUnavailable(error.to_string())),
+            Err(error) => Some(RecoveryIssue::DamagedDatabase(error.to_string())),
+        };
+        // Read only the current revision's scalar metadata. A recovery report must remain
+        // available even when deserializing the current document graph itself is what failed.
+        let current: Option<(i64, i64)> = self.connection.query_row(
+            "SELECT r.id, r.document_revision FROM store_meta m JOIN revisions r ON r.id=m.value WHERE m.key='current_revision'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional()?;
         let (pending_transactions, oldest_pending_revision, newest_pending_revision): (i64, Option<i64>, Option<i64>) =
             self.connection.query_row(
                 "SELECT COUNT(*), MIN(document_revision), MAX(document_revision) FROM edit_journal",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?;
-        let (verified_objects, verified_object_bytes) = if let Some(revision) = &current {
+        let (verified_objects, verified_object_bytes) = if let Some((revision_id, _)) = current {
             let (count, bytes): (i64, i64) = self.connection.query_row(
                 "SELECT COUNT(*), COALESCE(SUM(o.byte_length), 0) FROM revision_objects ro JOIN objects o ON o.object_id=ro.object_id WHERE ro.revision_id=?1",
-                params![revision.id], |row| Ok((row.get(0)?, row.get(1)?)),
+                params![revision_id], |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
             (u64::try_from(count).unwrap_or(0), u64::try_from(bytes).unwrap_or(0))
         } else {
@@ -431,19 +462,22 @@ impl SqliteDocumentStore {
         };
         let pending_transactions = u64::try_from(pending_transactions).unwrap_or(0);
         Ok(RecoveryReport {
-            confidence: if current.is_none() {
+            confidence: if issue.is_some() {
+                RecoveryConfidence::Unrecoverable
+            } else if current.is_none() {
                 RecoveryConfidence::NoCheckpoint
             } else if pending_transactions > 0 {
                 RecoveryConfidence::PendingEdits
             } else {
                 RecoveryConfidence::Complete
             },
-            checkpoint_revision: current.map(|revision| revision.document_revision),
+            checkpoint_revision: current.and_then(|(_, revision)| u64::try_from(revision).ok()),
             verified_objects,
             verified_object_bytes,
             pending_transactions,
             oldest_pending_revision: oldest_pending_revision.and_then(|value| u64::try_from(value).ok()),
             newest_pending_revision: newest_pending_revision.and_then(|value| u64::try_from(value).ok()),
+            issue,
         })
     }
 
@@ -511,9 +545,67 @@ impl SqliteDocumentStore {
         rows.collect::<Result<Vec<_>, _>>().map_err(StorageError::from)
     }
 
+    /// Pages a revision's content IDs without loading any object payloads. The digest cursor is
+    /// exclusive; callers can enumerate arbitrarily large revisions with bounded memory.
+    pub fn revision_object_ids_batch(
+        &self,
+        revision_id: i64,
+        after: Option<[u8; 32]>,
+        limit: u32,
+    ) -> Result<Vec<ContentId>, StorageError> {
+        let exists: bool = self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM revisions WHERE id=?1)",
+            params![revision_id],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Err(StorageError::Manifest(format!("revision {revision_id} does not exist")));
+        }
+        let mut statement = self.connection.prepare(
+            "SELECT object_id FROM revision_objects WHERE revision_id=?1 AND (?2 IS NULL OR object_id>?2) ORDER BY object_id LIMIT ?3",
+        )?;
+        let rows = statement.query_map(
+            params![revision_id, after.as_ref().map(|digest| digest.as_slice()), i64::from(limit)],
+            |row| {
+                let bytes: Vec<u8> = row.get(0)?;
+                if bytes.len() != 32 {
+                    return Err(rusqlite::Error::FromSqlConversionFailure(
+                        0,
+                        rusqlite::types::Type::Blob,
+                        Box::new(std::io::Error::other(format!("invalid content digest length: {}", bytes.len()))),
+                    ));
+                }
+                let mut digest = [0u8; 32];
+                digest.copy_from_slice(&bytes);
+                Ok(ContentId::new(DigestAlgorithm::Sha256, digest))
+            },
+        )?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(StorageError::from)
+    }
+
+    /// Streams one object only if the selected revision explicitly owns it. This is the storage
+    /// boundary required by a lazy engine object provider; payload memory is bounded by the caller.
+    pub fn read_revision_object_to(
+        &self,
+        revision_id: i64,
+        id: ContentId,
+        output: &mut dyn Write,
+    ) -> Result<u64, StorageError> {
+        let owned: bool = self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM revision_objects WHERE revision_id=?1 AND object_id=?2)",
+            params![revision_id, id.digest().as_slice()],
+            |row| row.get(0),
+        )?;
+        if !owned {
+            return Err(StorageError::MissingObject(id));
+        }
+        self.read_object_to(id, output)
+    }
+
     /// Reads and verifies every immutable object referenced by a revision. The returned map is
-    /// suitable for constructing an engine session; large-document runtimes should instead add a
-    /// lazy object reader so opening a document does not retain every payload in memory.
+    /// suitable for small-document engine sessions. Large-document runtimes should enumerate
+    /// `revision_object_ids_batch` and stream selected payloads with `read_revision_object_to`;
+    /// the current engine/session still materializes this map and has not adopted that provider.
     pub fn read_revision_objects(
         &self,
         revision_id: i64,
@@ -640,11 +732,15 @@ impl SqliteDocumentStore {
         if id.algorithm() != DigestAlgorithm::Sha256 {
             return Err(StorageError::UnsupportedDigest(id.algorithm()));
         }
-        let (row_id, expected_length): (i64, i64) = self.connection.query_row(
-            "SELECT row_id, byte_length FROM objects WHERE object_id=?1",
-            params![id.digest().as_slice()],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
+        let object: Option<(i64, i64)> = self
+            .connection
+            .query_row(
+                "SELECT row_id, byte_length FROM objects WHERE object_id=?1",
+                params![id.digest().as_slice()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let (row_id, expected_length) = object.ok_or(StorageError::MissingObject(id))?;
         let mut blob = self.connection.blob_open("main", "objects", "payload", row_id, true)?;
         let mut hasher = Sha256::new();
         let mut buffer = [0u8; COPY_BUFFER_BYTES];
@@ -759,9 +855,13 @@ impl SqliteDocumentStore {
                 })?;
                 actual.insert(digest);
             }
-            if actual != expected {
+            if let Some(missing) = expected.difference(&actual).next() {
+                return Err(StorageError::MissingObject(ContentId::new(DigestAlgorithm::Sha256, *missing)));
+            }
+            if let Some(unexpected) = actual.difference(&expected).next() {
                 return Err(StorageError::Manifest(format!(
-                    "revision {revision_id} object ownership does not match its document dependencies"
+                    "revision {revision_id} ownership contains unreferenced object {:?}",
+                    ContentId::new(DigestAlgorithm::Sha256, *unexpected)
                 )));
             }
         }
@@ -1041,10 +1141,104 @@ mod tests {
                 params![first_revision, id.digest().as_slice()],
             )
             .expect("corrupt first revision ownership");
-        assert!(
-            matches!(store.verify_integrity(), Err(StorageError::Manifest(message)) if message.contains("ownership does not match"))
-        );
+        assert!(matches!(store.verify_integrity(), Err(StorageError::MissingObject(found)) if found == id));
         assert!(store.revision(second_revision).is_ok());
+    }
+
+    #[test]
+    fn revision_object_cursor_and_reader_are_payload_lazy_and_revision_scoped() {
+        let mut store = SqliteDocumentStore::open_in_memory().expect("open store");
+        let first_bytes = b"first lazy object".to_vec();
+        let second_bytes = b"second lazy object".to_vec();
+        let first_id = ContentId::new(DigestAlgorithm::Sha256, Sha256::digest(&first_bytes).into());
+        let second_id = ContentId::new(DigestAlgorithm::Sha256, Sha256::digest(&second_bytes).into());
+        let source = MemoryObjects(BTreeMap::from([
+            (*first_id.digest(), first_bytes.clone()),
+            (*second_id.digest(), second_bytes.clone()),
+        ]));
+        let mut doc = document(1, "Lazy object reader");
+        doc.color_profile = ColorProfile::Icc(first_id);
+        let revision = store.save(&doc, &source, 1, None).expect("save first dependency");
+        let first_page = store.revision_object_ids_batch(revision.revision_id, None, 1).expect("first ID page");
+        assert_eq!(first_page, vec![first_id]);
+        assert!(
+            store
+                .revision_object_ids_batch(revision.revision_id, Some(*first_id.digest()), 10)
+                .expect("next ID page")
+                .is_empty()
+        );
+        let mut output = Vec::new();
+        store.read_revision_object_to(revision.revision_id, first_id, &mut output).expect("stream owned object");
+        assert_eq!(output, first_bytes);
+        assert!(
+            matches!(store.read_revision_object_to(revision.revision_id, second_id, &mut Vec::new()), Err(StorageError::MissingObject(id)) if id == second_id)
+        );
+    }
+
+    #[test]
+    fn recovery_report_survives_an_unreadable_current_document_manifest() {
+        let mut store = SqliteDocumentStore::open_in_memory().expect("open store");
+        let source = MemoryObjects(BTreeMap::new());
+        let saved = store.save(&document(1, "Malformed manifest"), &source, 1, None).expect("save");
+        store
+            .connection
+            .execute(
+                "UPDATE revisions SET document_json=?1 WHERE id=?2",
+                params![b"{not valid json".as_slice(), saved.revision_id],
+            )
+            .expect("corrupt manifest fixture");
+        let report = store.recovery_report().expect("report remains available");
+        assert_eq!(report.confidence, RecoveryConfidence::Unrecoverable);
+        assert!(
+            matches!(report.issue, Some(RecoveryIssue::DamagedDatabase(reason)) if reason.contains("invalid document data"))
+        );
+        assert_eq!(report.checkpoint_revision, Some(1));
+    }
+
+    #[test]
+    fn recovery_report_identifies_corrupt_object_content() {
+        let mut store = SqliteDocumentStore::open_in_memory().expect("open store");
+        let bytes = b"recovery diagnostic object".to_vec();
+        let id = ContentId::new(DigestAlgorithm::Sha256, Sha256::digest(&bytes).into());
+        let source = MemoryObjects(BTreeMap::from([(*id.digest(), bytes)]));
+        let mut doc = document(1, "Recovery diagnostic");
+        doc.color_profile = ColorProfile::Icc(id);
+        store.save(&doc, &source, 1, None).expect("save");
+        store
+            .connection
+            .execute(
+                "UPDATE objects SET payload=?1 WHERE object_id=?2",
+                params![b"corrupted payload".as_slice(), id.digest().as_slice()],
+            )
+            .expect("corrupt fixture");
+        let report = store.recovery_report().expect("report classifies corruption");
+        assert_eq!(report.confidence, RecoveryConfidence::Unrecoverable);
+        assert_eq!(report.issue, Some(RecoveryIssue::CorruptObject(id)));
+    }
+
+    #[test]
+    fn recovery_report_identifies_missing_dependencies() {
+        let mut store = SqliteDocumentStore::open_in_memory().expect("open store");
+        let bytes = b"missing dependency object".to_vec();
+        let id = ContentId::new(DigestAlgorithm::Sha256, Sha256::digest(&bytes).into());
+        let source = MemoryObjects(BTreeMap::from([(*id.digest(), bytes)]));
+        let mut doc = document(1, "Missing dependency");
+        doc.color_profile = ColorProfile::Icc(id);
+        let saved = store.save(&doc, &source, 1, None).expect("save");
+        store
+            .connection
+            .execute(
+                "DELETE FROM revision_objects WHERE revision_id=?1 AND object_id=?2",
+                params![saved.revision_id, id.digest().as_slice()],
+            )
+            .expect("remove dependency ownership fixture");
+        store
+            .connection
+            .execute("DELETE FROM objects WHERE object_id=?1", params![id.digest().as_slice()])
+            .expect("remove now-unowned dependency fixture");
+        let report = store.recovery_report().expect("report classifies missing dependency");
+        assert_eq!(report.confidence, RecoveryConfidence::Unrecoverable);
+        assert_eq!(report.issue, Some(RecoveryIssue::MissingDependency(id)));
     }
 
     #[test]
