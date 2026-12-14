@@ -69,6 +69,26 @@ pub struct JournalEntry {
     pub payload: Vec<u8>,
 }
 
+/// Recovery classification derived from persisted evidence, never from a manifest alone.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RecoveryConfidence {
+    Complete,
+    PendingEdits,
+    NoCheckpoint,
+}
+
+/// A bounded summary of what was verified while opening or diagnosing an artwork.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecoveryReport {
+    pub confidence: RecoveryConfidence,
+    pub checkpoint_revision: Option<u64>,
+    pub verified_objects: u64,
+    pub verified_object_bytes: u64,
+    pub pending_transactions: u64,
+    pub oldest_pending_revision: Option<u64>,
+    pub newest_pending_revision: Option<u64>,
+}
+
 pub struct SqliteDocumentStore {
     connection: Connection,
 }
@@ -249,9 +269,8 @@ impl SqliteDocumentStore {
              ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             params![revision_id],
         )?;
-        // The new immutable checkpoint now contains every edit through this document revision.
-        // Retire covered journal rows atomically with publishing that checkpoint.
-        transaction.execute("DELETE FROM edit_journal WHERE document_revision <= ?1", params![document_revision])?;
+        // Journal retirement is deliberately explicit. Storage cannot infer that an arbitrary
+        // snapshot actually contains every journal operation merely from its revision number.
         transaction.commit()?;
         Ok(SqliteSaveReport { revision_id, objects_inserted: inserted, objects_reused: reused, streamed_bytes })
     }
@@ -315,13 +334,48 @@ impl SqliteDocumentStore {
         Ok(sequence)
     }
 
-    /// Returns pending transactions in durable commit order. Payload decoding and replay belong
-    /// to the engine/session, which can reject unsupported versions without corrupting the journal.
-    pub fn pending_journal(&self) -> Result<Vec<JournalEntry>, StorageError> {
-        let mut statement = self.connection.prepare(
-            "SELECT sequence, transaction_id, document_revision, payload_version, payload FROM edit_journal ORDER BY sequence",
+    /// Acknowledges journal entries only after the caller has replayed them into a checkpoint.
+    /// The current saved revision must exactly match the checkpoint revision; entries beyond the
+    /// acknowledged sequence or newer than the checkpoint remain pending.
+    pub fn acknowledge_journal_checkpoint(
+        &mut self,
+        through_sequence: i64,
+        checkpoint_revision: u64,
+    ) -> Result<u64, StorageError> {
+        let checkpoint_revision = i64::try_from(checkpoint_revision)
+            .map_err(|_| StorageError::Manifest("checkpoint revision exceeds SQLite integer range".into()))?;
+        let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current_revision: Option<i64> = transaction.query_row(
+            "SELECT r.document_revision FROM store_meta m JOIN revisions r ON r.id=m.value WHERE m.key='current_revision'",
+            [], |row| row.get(0)
+        ).optional()?;
+        if current_revision != Some(checkpoint_revision) {
+            return Err(StorageError::Manifest(
+                "journal acknowledgement does not match the current durable checkpoint".into(),
+            ));
+        }
+        let invalid: i64 = transaction.query_row(
+            "SELECT COUNT(*) FROM edit_journal WHERE sequence <= ?1 AND document_revision > ?2",
+            params![through_sequence, checkpoint_revision],
+            |row| row.get(0),
         )?;
-        let rows = statement.query_map([], |row| {
+        if invalid != 0 {
+            return Err(StorageError::Manifest(
+                "journal acknowledgement would retire edits newer than the checkpoint".into(),
+            ));
+        }
+        let deleted =
+            transaction.execute("DELETE FROM edit_journal WHERE sequence <= ?1", params![through_sequence])?;
+        transaction.commit()?;
+        Ok(u64::try_from(deleted).unwrap_or(0))
+    }
+
+    /// Reads a bounded page of pending transactions after a durable sequence cursor.
+    pub fn pending_journal_batch(&self, after_sequence: i64, limit: u32) -> Result<Vec<JournalEntry>, StorageError> {
+        let mut statement = self.connection.prepare(
+            "SELECT sequence, transaction_id, document_revision, payload_version, payload FROM edit_journal WHERE sequence > ?1 ORDER BY sequence LIMIT ?2",
+        )?;
+        let rows = statement.query_map(params![after_sequence, i64::from(limit)], |row| {
             let id: Vec<u8> = row.get(1)?;
             let transaction_id: [u8; 16] = id.try_into().map_err(|_| {
                 rusqlite::Error::FromSqlConversionFailure(
@@ -332,15 +386,64 @@ impl SqliteDocumentStore {
             })?;
             let revision: i64 = row.get(2)?;
             let version: i64 = row.get(3)?;
+            let document_revision = u64::try_from(revision).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Integer, Box::new(error))
+            })?;
+            let payload_version = u16::try_from(version).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Integer, Box::new(error))
+            })?;
             Ok(JournalEntry {
                 sequence: row.get(0)?,
                 transaction_id,
-                document_revision: u64::try_from(revision).unwrap_or(0),
-                payload_version: u16::try_from(version).unwrap_or(0),
+                document_revision,
+                payload_version,
                 payload: row.get(4)?,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(StorageError::from)
+    }
+
+    /// Convenience API for small journals. Recovery code should use `pending_journal_batch`.
+    pub fn pending_journal(&self) -> Result<Vec<JournalEntry>, StorageError> {
+        self.pending_journal_batch(0, u32::MAX)
+    }
+
+    /// Audits persisted state and reports whether recovery has pending committed edits.
+    /// A successful report verifies SQLite structure, ownership and every object digest.
+    pub fn recovery_report(&self) -> Result<RecoveryReport, StorageError> {
+        self.verify_integrity()?;
+        let current = self.current()?;
+        let (pending_transactions, oldest_pending_revision, newest_pending_revision): (i64, Option<i64>, Option<i64>) =
+            self.connection.query_row(
+                "SELECT COUNT(*), MIN(document_revision), MAX(document_revision) FROM edit_journal",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+        let (verified_objects, verified_object_bytes) = if let Some(revision) = &current {
+            let (count, bytes): (i64, i64) = self.connection.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(o.byte_length), 0) FROM revision_objects ro JOIN objects o ON o.object_id=ro.object_id WHERE ro.revision_id=?1",
+                params![revision.id], |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            (u64::try_from(count).unwrap_or(0), u64::try_from(bytes).unwrap_or(0))
+        } else {
+            (0, 0)
+        };
+        let pending_transactions = u64::try_from(pending_transactions).unwrap_or(0);
+        Ok(RecoveryReport {
+            confidence: if current.is_none() {
+                RecoveryConfidence::NoCheckpoint
+            } else if pending_transactions > 0 {
+                RecoveryConfidence::PendingEdits
+            } else {
+                RecoveryConfidence::Complete
+            },
+            checkpoint_revision: current.map(|revision| revision.document_revision),
+            verified_objects,
+            verified_object_bytes,
+            pending_transactions,
+            oldest_pending_revision: oldest_pending_revision.and_then(|value| u64::try_from(value).ok()),
+            newest_pending_revision: newest_pending_revision.and_then(|value| u64::try_from(value).ok()),
+        })
     }
 
     pub fn current(&self) -> Result<Option<SqliteRevision>, StorageError> {
@@ -630,6 +733,29 @@ impl SqliteDocumentStore {
         if has_current && !current_exists {
             return Err(StorageError::Manifest("current revision pointer references a missing revision".into()));
         }
+        let journal_count: i64 = self.connection.query_row(
+            "SELECT COUNT(*) FROM edit_journal j LEFT JOIN journal_receipts r ON r.transaction_id=j.transaction_id WHERE r.transaction_id IS NULL OR r.sequence != j.sequence OR r.document_revision != j.document_revision OR r.payload_version != j.payload_version", [], |row| row.get(0)
+        )?;
+        if journal_count != 0 {
+            return Err(StorageError::Manifest(format!(
+                "{journal_count} journal entries have missing or inconsistent receipts"
+            )));
+        }
+        let mut journal =
+            self.connection.prepare("SELECT transaction_id, payload FROM edit_journal ORDER BY sequence")?;
+        let journal_rows = journal.query_map([], |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?)))?;
+        for row in journal_rows {
+            let (transaction_id, payload) = row?;
+            let expected: Vec<u8> = self.connection.query_row(
+                "SELECT payload_hash FROM journal_receipts WHERE transaction_id=?1",
+                params![transaction_id],
+                |row| row.get(0),
+            )?;
+            let actual: [u8; 32] = Sha256::digest(&payload).into();
+            if expected.as_slice() != actual {
+                return Err(StorageError::Manifest("edit journal payload hash mismatch".into()));
+            }
+        }
         let mut statement = self.connection.prepare("SELECT object_id FROM objects ORDER BY object_id")?;
         let digests = statement.query_map([], |row| row.get::<_, Vec<u8>>(0))?;
         // Keep verification memory bounded to one digest and the fixed-size BLOB copy buffer,
@@ -828,9 +954,30 @@ mod tests {
         let source = MemoryObjects(BTreeMap::new());
         store.save(&document, &source, 10, None).expect("publish checkpoint");
         assert_eq!(store.append_journal([1; 16], 1, 1, b"edit-one").expect("retry after checkpoint"), first);
-        let pending = store.pending_journal().expect("read journal after checkpoint");
+        let pending = store.pending_journal().expect("save does not implicitly retire journal entries");
+        assert_eq!(pending.len(), 2);
+        assert_eq!(store.acknowledge_journal_checkpoint(first, 1).expect("acknowledge replayed edit"), 1);
+        let pending = store.pending_journal().expect("read journal after explicit acknowledgement");
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].transaction_id, [2; 16]);
+    }
+
+    #[test]
+    fn recovery_report_distinguishes_checkpoint_and_pending_edits() {
+        let mut store = SqliteDocumentStore::open_in_memory().expect("open store");
+        let empty = store.recovery_report().expect("empty store report");
+        assert_eq!(empty.confidence, RecoveryConfidence::NoCheckpoint);
+        let source = MemoryObjects(BTreeMap::new());
+        store.save(&document(1, "Checkpoint"), &source, 1, None).expect("save checkpoint");
+        let clean = store.recovery_report().expect("clean checkpoint report");
+        assert_eq!(clean.confidence, RecoveryConfidence::Complete);
+        store.append_journal([7; 16], 2, 1, b"committed edit").expect("append journal");
+        let pending = store.recovery_report().expect("pending recovery report");
+        assert_eq!(pending.confidence, RecoveryConfidence::PendingEdits);
+        assert_eq!(pending.pending_transactions, 1);
+        assert_eq!(pending.oldest_pending_revision, Some(2));
+        let page = store.pending_journal_batch(0, 1).expect("bounded journal page");
+        assert_eq!(page.len(), 1);
     }
 
     #[test]

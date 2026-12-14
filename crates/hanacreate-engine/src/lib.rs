@@ -613,7 +613,12 @@ fn crop_streamed_tiles(
                     let source_pixel = source
                         .get(source_offset..source_offset + bytes_per_pixel)
                         .ok_or(EditError::CropUnsupportedContent(layer_id))?;
-                    output[destination_offset..destination_offset + bytes_per_pixel].copy_from_slice(source_pixel);
+                    let destination_end =
+                        destination_offset.checked_add(bytes_per_pixel).ok_or(EditError::InvalidCropRect)?;
+                    output
+                        .get_mut(destination_offset..destination_end)
+                        .ok_or(EditError::CropUnsupportedContent(layer_id))?
+                        .copy_from_slice(source_pixel);
                 }
             }
             if output.iter().any(|byte| *byte != 0) {

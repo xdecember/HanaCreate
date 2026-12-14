@@ -13,7 +13,8 @@ use hanacreate_renderer::{
     standard_paint_tile_dependency,
 };
 use hanacreate_storage::{
-    SqliteDocumentStore, SqliteRevision, SqliteRevisionSummary, SqliteSaveReport, StorageError, StreamObjectSource,
+    RecoveryReport, SqliteDocumentStore, SqliteRevision, SqliteRevisionSummary, SqliteSaveReport, StorageError,
+    StreamObjectSource,
 };
 use std::collections::HashMap;
 use std::io::Write;
@@ -404,6 +405,12 @@ impl HanaCreateSession {
         self.input_sender = sender;
         self.input_receiver = receiver;
         Ok(report)
+    }
+
+    /// Audits the saved document and reports verified objects and pending durable edits.
+    /// This does not replay the journal; callers must not treat PendingEdits as fully recovered.
+    pub fn recovery_report(path: impl AsRef<Path>) -> Result<RecoveryReport, SessionError> {
+        Ok(SqliteDocumentStore::open(path)?.recovery_report()?)
     }
 
     pub fn history(path: impl AsRef<Path>) -> Result<Vec<SqliteRevision>, SessionError> {

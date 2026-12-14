@@ -380,15 +380,9 @@ pub fn next_gpu_chunk_bytes(
 /// Linux `/proc` sampler. It reports only portable kernel counters; GPU and thermal telemetry
 /// remain unknown unless a backend-specific adapter supplies them.
 #[cfg(target_os = "linux")]
+#[derive(Default)]
 pub struct LinuxTelemetrySampler {
     previous: Option<(std::time::Instant, u64, u64, u64, u64, u64)>,
-}
-
-#[cfg(target_os = "linux")]
-impl Default for LinuxTelemetrySampler {
-    fn default() -> Self {
-        Self { previous: None }
-    }
 }
 
 #[cfg(target_os = "linux")]
@@ -471,11 +465,10 @@ fn proc_counter(contents: &str, key: &str) -> Option<u64> {
 fn proc_cpu(contents: &str) -> Option<(u64, u64)> {
     let line = contents.lines().find(|line| line.starts_with("cpu "))?;
     let values = line.split_whitespace().skip(1).map(str::parse::<u64>).collect::<Result<Vec<_>, _>>().ok()?;
-    if values.len() < 4 {
-        return None;
-    }
+    let idle = *values.get(3)?;
+    let iowait = values.get(4).copied().unwrap_or(0);
     let total = values.iter().copied().fold(0u64, u64::saturating_add);
-    Some((total, values[3].saturating_add(values.get(4).copied().unwrap_or(0))))
+    Some((total, idle.saturating_add(iowait)))
 }
 
 #[cfg(test)]
