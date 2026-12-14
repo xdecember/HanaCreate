@@ -59,6 +59,34 @@ pub struct SqliteMetrics {
     pub page_size: u64,
 }
 
+/// Durable-work state for scheduling checkpoints from actual outstanding work, rather than a
+/// fixed autosave interval. Throughput is supplied by the platform's measured storage telemetry.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DurabilityProgress {
+    pub latest_accepted_revision: Option<u64>,
+    pub latest_durable_revision: Option<u64>,
+    pub oldest_undurable_revision: Option<u64>,
+    pub pending_transactions: u64,
+    pub pending_journal_bytes: u64,
+    pub oldest_pending_sequence: Option<i64>,
+    pub newest_pending_sequence: Option<i64>,
+}
+
+impl DurabilityProgress {
+    /// Estimates journal write time using caller-supplied measured throughput. Returns `None`
+    /// when there is no pending work or no valid throughput measurement. This is a lower-bound
+    /// estimate; checkpoint serialization and object writes are additional measured costs.
+    pub fn estimated_journal_write_ns(self, measured_bytes_per_second: u64) -> Option<u64> {
+        if self.pending_journal_bytes == 0 || measured_bytes_per_second == 0 {
+            return None;
+        }
+        let numerator = u128::from(self.pending_journal_bytes) * 1_000_000_000;
+        let denominator = u128::from(measured_bytes_per_second);
+        let rounded = numerator.saturating_add(denominator - 1) / denominator;
+        Some(u64::try_from(rounded).unwrap_or(u64::MAX))
+    }
+}
+
 /// One accepted editing transaction waiting to be covered by a durable document checkpoint.
 /// The payload is versioned and opaque to storage; the engine/session owns its encoding.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -419,6 +447,32 @@ impl SqliteDocumentStore {
     /// Convenience API for small journals. Recovery code should use `pending_journal_batch`.
     pub fn pending_journal(&self) -> Result<Vec<JournalEntry>, StorageError> {
         self.pending_journal_batch(0, u32::MAX)
+    }
+
+    /// Returns the amount and revision range of work not yet covered by a durable checkpoint.
+    /// The query reads only SQLite aggregates; it never loads journal payloads into memory.
+    pub fn durability_progress(&self) -> Result<DurabilityProgress, StorageError> {
+        let durable: Option<i64> = self.connection.query_row(
+            "SELECT r.document_revision FROM store_meta m JOIN revisions r ON r.id=m.value WHERE m.key='current_revision'",
+            [], |row| row.get(0),
+        ).optional()?;
+        let (count, bytes, oldest_revision, newest_revision, oldest_sequence, newest_sequence):
+            (i64, i64, Option<i64>, Option<i64>, Option<i64>, Option<i64>) = self.connection.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(length(payload)), 0), MIN(document_revision), MAX(document_revision), MIN(sequence), MAX(sequence) FROM edit_journal",
+                [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+            )?;
+        let latest_durable_revision = durable.and_then(|value| u64::try_from(value).ok());
+        let latest_pending_revision = newest_revision.and_then(|value| u64::try_from(value).ok());
+        let latest_accepted_revision = latest_durable_revision.into_iter().chain(latest_pending_revision).max();
+        Ok(DurabilityProgress {
+            latest_accepted_revision,
+            latest_durable_revision,
+            oldest_undurable_revision: oldest_revision.and_then(|value| u64::try_from(value).ok()),
+            pending_transactions: u64::try_from(count).unwrap_or(0),
+            pending_journal_bytes: u64::try_from(bytes).unwrap_or(0),
+            oldest_pending_sequence: oldest_sequence,
+            newest_pending_sequence: newest_sequence,
+        })
     }
 
     /// Audits persisted state and reports whether recovery has pending committed edits.
@@ -1084,6 +1138,16 @@ mod tests {
         assert!(store.append_journal([1; 16], 1, 1, b"different").is_err());
         assert!(store.append_journal([1; 16], 2, 1, b"edit-one").is_err());
         let second = store.append_journal([2; 16], 2, 1, b"edit-two").expect("append second");
+        let progress = store.durability_progress().expect("durability progress");
+        assert_eq!(progress.latest_accepted_revision, Some(2));
+        assert_eq!(progress.latest_durable_revision, None);
+        assert_eq!(progress.oldest_undurable_revision, Some(1));
+        assert_eq!(progress.pending_transactions, 2);
+        assert_eq!(progress.pending_journal_bytes, u64::try_from(b"edit-one".len() + b"edit-two".len()).unwrap());
+        assert_eq!(progress.oldest_pending_sequence, Some(first));
+        assert_eq!(progress.newest_pending_sequence, Some(second));
+        assert_eq!(progress.estimated_journal_write_ns(8), Some(2_000_000_000));
+        assert_eq!(progress.estimated_journal_write_ns(0), None);
         assert!(store.append_journal([3; 16], 2, 1, b"stale-order").is_err());
         assert!(second > first);
         let pending = store.pending_journal().expect("read pending journal");
