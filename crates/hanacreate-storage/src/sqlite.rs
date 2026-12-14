@@ -58,6 +58,17 @@ pub struct SqliteMetrics {
     pub page_size: u64,
 }
 
+/// One accepted editing transaction waiting to be covered by a durable document checkpoint.
+/// The payload is versioned and opaque to storage; the engine/session owns its encoding.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct JournalEntry {
+    pub sequence: i64,
+    pub transaction_id: [u8; 16],
+    pub document_revision: u64,
+    pub payload_version: u16,
+    pub payload: Vec<u8>,
+}
+
 pub struct SqliteDocumentStore {
     connection: Connection,
 }
@@ -104,6 +115,21 @@ impl SqliteDocumentStore {
                  revision_id INTEGER NOT NULL REFERENCES revisions(id) ON DELETE CASCADE,
                  object_id BLOB NOT NULL REFERENCES objects(object_id) ON DELETE RESTRICT,
                  PRIMARY KEY(revision_id, object_id)
+             );
+             CREATE TABLE IF NOT EXISTS edit_journal (
+                 sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                 transaction_id BLOB NOT NULL UNIQUE CHECK(length(transaction_id) = 16),
+                 document_revision INTEGER NOT NULL CHECK(document_revision > 0),
+                 payload_version INTEGER NOT NULL CHECK(payload_version > 0),
+                 payload BLOB NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS edit_journal_revision_idx ON edit_journal(document_revision);
+             CREATE TABLE IF NOT EXISTS journal_receipts (
+                 transaction_id BLOB PRIMARY KEY NOT NULL CHECK(length(transaction_id) = 16),
+                 sequence INTEGER NOT NULL,
+                 document_revision INTEGER NOT NULL,
+                 payload_version INTEGER NOT NULL,
+                 payload_hash BLOB NOT NULL CHECK(length(payload_hash) = 32)
              );
              CREATE INDEX IF NOT EXISTS revisions_parent_idx ON revisions(parent_id);
              INSERT OR IGNORE INTO store_meta(key, value) VALUES('schema_version', 1);
@@ -223,8 +249,98 @@ impl SqliteDocumentStore {
              ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             params![revision_id],
         )?;
+        // The new immutable checkpoint now contains every edit through this document revision.
+        // Retire covered journal rows atomically with publishing that checkpoint.
+        transaction.execute("DELETE FROM edit_journal WHERE document_revision <= ?1", params![document_revision])?;
         transaction.commit()?;
         Ok(SqliteSaveReport { revision_id, objects_inserted: inserted, objects_reused: reused, streamed_bytes })
+    }
+
+    /// Durably appends an accepted transaction before its caller acknowledges it. Repeating
+    /// the same transaction ID and bytes is idempotent; reusing an ID for different content fails.
+    pub fn append_journal(
+        &mut self,
+        transaction_id: [u8; 16],
+        document_revision: u64,
+        payload_version: u16,
+        payload: &[u8],
+    ) -> Result<i64, StorageError> {
+        if document_revision == 0 || payload_version == 0 {
+            return Err(StorageError::Manifest("journal revision and payload version must be non-zero".into()));
+        }
+        let revision = i64::try_from(document_revision)
+            .map_err(|_| StorageError::Manifest("journal revision exceeds SQLite integer range".into()))?;
+        let version = i64::from(payload_version);
+        let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let payload_hash: [u8; 32] = Sha256::digest(payload).into();
+        let existing: Option<(i64, i64, i64, Vec<u8>)> = transaction
+            .query_row(
+                "SELECT sequence, document_revision, payload_version, payload_hash FROM journal_receipts WHERE transaction_id=?1",
+                params![transaction_id.as_slice()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+        if let Some((sequence, stored_revision, stored_version, stored_hash)) = existing {
+            if stored_revision != revision || stored_version != version || stored_hash != payload_hash {
+                return Err(StorageError::Manifest("journal transaction ID was reused with different content".into()));
+            }
+            transaction.commit()?;
+            return Ok(sequence);
+        }
+        let latest_journal_revision: Option<i64> =
+            transaction.query_row("SELECT MAX(document_revision) FROM edit_journal", [], |row| row.get(0))?;
+        let checkpoint_revision: Option<i64> = transaction
+            .query_row(
+                "SELECT r.document_revision FROM store_meta m JOIN revisions r ON r.id=m.value WHERE m.key='current_revision'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let latest_revision = latest_journal_revision.into_iter().chain(checkpoint_revision).max();
+        if latest_revision.is_some_and(|latest| revision <= latest) {
+            return Err(StorageError::Manifest(
+                "journal document revisions must increase beyond the latest durable revision".into(),
+            ));
+        }
+        transaction.execute(
+            "INSERT INTO edit_journal(transaction_id, document_revision, payload_version, payload) VALUES(?1, ?2, ?3, ?4)",
+            params![transaction_id.as_slice(), revision, version, payload],
+        )?;
+        let sequence = transaction.last_insert_rowid();
+        transaction.execute(
+            "INSERT INTO journal_receipts(transaction_id, sequence, document_revision, payload_version, payload_hash) VALUES(?1, ?2, ?3, ?4, ?5)",
+            params![transaction_id.as_slice(), sequence, revision, version, payload_hash.as_slice()],
+        )?;
+        transaction.commit()?;
+        Ok(sequence)
+    }
+
+    /// Returns pending transactions in durable commit order. Payload decoding and replay belong
+    /// to the engine/session, which can reject unsupported versions without corrupting the journal.
+    pub fn pending_journal(&self) -> Result<Vec<JournalEntry>, StorageError> {
+        let mut statement = self.connection.prepare(
+            "SELECT sequence, transaction_id, document_revision, payload_version, payload FROM edit_journal ORDER BY sequence",
+        )?;
+        let rows = statement.query_map([], |row| {
+            let id: Vec<u8> = row.get(1)?;
+            let transaction_id: [u8; 16] = id.try_into().map_err(|_| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    1,
+                    rusqlite::types::Type::Blob,
+                    Box::new(std::io::Error::other("invalid journal transaction ID")),
+                )
+            })?;
+            let revision: i64 = row.get(2)?;
+            let version: i64 = row.get(3)?;
+            Ok(JournalEntry {
+                sequence: row.get(0)?,
+                transaction_id,
+                document_revision: u64::try_from(revision).unwrap_or(0),
+                payload_version: u16::try_from(version).unwrap_or(0),
+                payload: row.get(4)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(StorageError::from)
     }
 
     pub fn current(&self) -> Result<Option<SqliteRevision>, StorageError> {
@@ -691,6 +807,30 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn journal_append_is_idempotent_ordered_and_checkpointed_atomically() {
+        let mut store = SqliteDocumentStore::open_in_memory().expect("open store");
+        let first = store.append_journal([1; 16], 1, 1, b"edit-one").expect("append first");
+        assert_eq!(store.append_journal([1; 16], 1, 1, b"edit-one").expect("idempotent retry"), first);
+        assert!(store.append_journal([1; 16], 1, 1, b"different").is_err());
+        assert!(store.append_journal([1; 16], 2, 1, b"edit-one").is_err());
+        let second = store.append_journal([2; 16], 2, 1, b"edit-two").expect("append second");
+        assert!(store.append_journal([3; 16], 2, 1, b"stale-order").is_err());
+        assert!(second > first);
+        let pending = store.pending_journal().expect("read pending journal");
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending[0].transaction_id, [1; 16]);
+        assert_eq!(pending[1].transaction_id, [2; 16]);
+
+        let document = document(1, "Checkpoint");
+        let source = MemoryObjects(BTreeMap::new());
+        store.save(&document, &source, 10, None).expect("publish checkpoint");
+        assert_eq!(store.append_journal([1; 16], 1, 1, b"edit-one").expect("retry after checkpoint"), first);
+        let pending = store.pending_journal().expect("read journal after checkpoint");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].transaction_id, [2; 16]);
     }
 
     #[test]

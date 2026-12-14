@@ -1107,5 +1107,6 @@ mod tests {
 
 mod sqlite;
 pub use sqlite::{
-    SqliteDocumentStore, SqliteMetrics, SqliteRevision, SqliteRevisionSummary, SqliteSaveReport, StreamObjectSource,
+    JournalEntry, SqliteDocumentStore, SqliteMetrics, SqliteRevision, SqliteRevisionSummary, SqliteSaveReport,
+    StreamObjectSource,
 };
