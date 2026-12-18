@@ -4,8 +4,8 @@
 use hanacreate_document::{ContentId, DigestAlgorithm, Document, LinearRgba16};
 pub use hanacreate_engine::{CropRect, InputQueueError, PendingInput, StrokeId, StrokeInputSender, StrokeTemplate};
 use hanacreate_engine::{
-    DocumentObjectStore, DocumentSession, Edit, EditError, RenderSnapshot, StrokeInputReceiver, Transaction,
-    stroke_input_channel,
+    DocumentObjectStore, DocumentSession, Edit, EditError, JournalCommand, RenderSnapshot, StrokeInputReceiver,
+    Transaction, stroke_input_channel,
 };
 use hanacreate_renderer::{
     BudgetError, CpuRenderError, DeviceMemory, LogicalTileSpec, MemoryBudgets, RenderAdmission,
@@ -129,7 +129,13 @@ impl HanaCreateSession {
             &mut self.input_receiver,
             max_commands,
             |transaction, objects, revision| {
-                committed_sequence = persist_journal_transaction(&path, document_id, revision, transaction, objects)?;
+                committed_sequence = persist_journal_transaction(
+                    &path,
+                    document_id,
+                    revision,
+                    &JournalCommand::Apply(transaction.clone()),
+                    objects,
+                )?;
                 Ok(())
             },
         )?;
@@ -153,7 +159,13 @@ impl HanaCreateSession {
         let document_id = *self.engine.document().id.as_bytes();
         let mut committed_sequence = self.journal_sequence;
         self.engine.crop_with_commit(rect, |transaction, objects, revision| {
-            committed_sequence = persist_journal_transaction(&path, document_id, revision, transaction, objects)?;
+            committed_sequence = persist_journal_transaction(
+                &path,
+                document_id,
+                revision,
+                &JournalCommand::Apply(transaction.clone()),
+                objects,
+            )?;
             Ok(())
         })?;
         self.journal_sequence = committed_sequence;
@@ -179,7 +191,7 @@ impl HanaCreateSession {
                 path,
                 *self.engine.document().id.as_bytes(),
                 self.engine.document().revision.saturating_add(1),
-                &transaction,
+                &JournalCommand::Apply(transaction.clone()),
                 self.engine.objects().as_ref(),
             )
             .map_err(SessionError::JournalCodec)?;
@@ -197,7 +209,7 @@ impl HanaCreateSession {
                 path,
                 *self.engine.document().id.as_bytes(),
                 self.engine.document().revision.saturating_add(1),
-                &transaction,
+                &JournalCommand::Undo(transaction.clone()),
                 self.engine.objects().as_ref(),
             )
             .map_err(SessionError::JournalCodec)?;
@@ -215,7 +227,7 @@ impl HanaCreateSession {
                 path,
                 *self.engine.document().id.as_bytes(),
                 self.engine.document().revision.saturating_add(1),
-                &transaction,
+                &JournalCommand::Redo(transaction.clone()),
                 self.engine.objects().as_ref(),
             )
             .map_err(SessionError::JournalCodec)?;
@@ -461,7 +473,7 @@ impl HanaCreateSession {
         saved_at_unix_ms: u64,
         label: Option<&str>,
     ) -> Result<SqliteSaveReport, SessionError> {
-        let source = SessionObjectSource { objects: Arc::clone(&snapshot.objects) };
+        let source = SessionObjectSource { objects: snapshot.objects.as_ref() };
         let path = path.as_ref();
         let mut store = SqliteDocumentStore::open(path)?;
         let report = store.save(&snapshot.document, &source, saved_at_unix_ms, label)?;
@@ -491,13 +503,20 @@ impl HanaCreateSession {
                 break;
             }
             for entry in entries {
-                if entry.payload_version != 1
+                if !matches!(entry.payload_version, 1 | 2)
                     || entry.document_revision != session.document().revision.saturating_add(1)
                 {
                     return Err(SessionError::RecoveryRequired(report));
                 }
-                let transaction = Transaction::decode_journal(&entry.payload)
-                    .map_err(|error| SessionError::JournalCodec(error.to_string()))?;
+                let command = if entry.payload_version == 1 {
+                    JournalCommand::Apply(
+                        Transaction::decode_journal(&entry.payload)
+                            .map_err(|error| SessionError::JournalCodec(error.to_string()))?,
+                    )
+                } else {
+                    JournalCommand::decode(&entry.payload)
+                        .map_err(|error| SessionError::JournalCodec(error.to_string()))?
+                };
                 for id in store.journal_object_ids(entry.sequence)? {
                     if session.engine.object_bytes(id).is_none() {
                         let mut bytes = Vec::new();
@@ -508,9 +527,23 @@ impl HanaCreateSession {
                         }
                     }
                 }
-                // Keep one engine for the entire replay. Reconstructing it per entry silently
-                // discarded all but the newest undo record and made recovered history unusable.
-                session.engine.apply(transaction)?;
+                // Replay the original command, not merely its inverse edit. This reconstructs
+                // the same undo/redo stacks that existed before the process stopped.
+                match command {
+                    JournalCommand::Apply(transaction) => session.engine.apply(transaction)?,
+                    JournalCommand::Undo(expected) => {
+                        if session.engine.pending_undo_transaction().as_ref() != Some(&expected) {
+                            return Err(SessionError::RecoveryRequired(report));
+                        }
+                        session.engine.undo()?;
+                    }
+                    JournalCommand::Redo(expected) => {
+                        if session.engine.pending_redo_transaction().as_ref() != Some(&expected) {
+                            return Err(SessionError::RecoveryRequired(report));
+                        }
+                        session.engine.redo()?;
+                    }
+                }
                 after_sequence = entry.sequence;
                 session.recovered_transactions = session.recovered_transactions.saturating_add(1);
             }
@@ -588,19 +621,19 @@ fn persist_journal_transaction(
     path: &Path,
     document_id: [u8; 16],
     revision: u64,
-    transaction: &Transaction,
+    command: &JournalCommand,
     objects: &DocumentObjectStore,
 ) -> Result<i64, String> {
-    let payload = transaction.encode_journal().map_err(|error| error.to_string())?;
+    let payload = command.encode().map_err(|error| error.to_string())?;
     let mut dependencies = Vec::new();
-    for edit in transaction.edits() {
+    for edit in command.transaction().edits() {
         collect_edit_dependencies(edit, &mut dependencies);
     }
-    let source = SessionObjectSource { objects: Arc::new(objects.clone()) };
+    let source = SessionObjectSource { objects };
     let transaction_id = journal_transaction_id(&document_id, revision, &payload);
     let mut store = SqliteDocumentStore::open(path).map_err(|error| error.to_string())?;
     store
-        .append_journal_with_objects(transaction_id, revision, 1, &payload, &source, &dependencies)
+        .append_journal_with_objects(transaction_id, revision, 2, &payload, &source, &dependencies)
         .map_err(|error| error.to_string())
 }
 
@@ -679,11 +712,11 @@ fn collect_edit_dependencies(edit: &Edit, ids: &mut Vec<ContentId>) {
     }
 }
 
-struct SessionObjectSource {
-    objects: Arc<DocumentObjectStore>,
+struct SessionObjectSource<'a> {
+    objects: &'a DocumentObjectStore,
 }
 
-impl StreamObjectSource for SessionObjectSource {
+impl StreamObjectSource for SessionObjectSource<'_> {
     fn object_len(&self, id: ContentId) -> Result<u64, StorageError> {
         if id.algorithm() != DigestAlgorithm::Sha256 {
             return Err(StorageError::UnsupportedDigest(id.algorithm()));
@@ -789,7 +822,12 @@ mod tests {
         assert_eq!(report.pending_transactions, 1);
         let store = SqliteDocumentStore::open(&path).expect("open journal store");
         let entry = store.pending_journal_batch(0, 8).expect("read journal").remove(0);
-        let transaction = Transaction::decode_journal(&entry.payload).expect("decode transaction");
+        assert_eq!(entry.payload_version, 2);
+        let JournalCommand::Apply(transaction) =
+            JournalCommand::decode(&entry.payload).expect("decode journal command")
+        else {
+            panic!("expected apply command");
+        };
         assert_eq!(transaction.edits().len(), 1);
         let snapshot = session.render_snapshot();
         let payload = match transaction.edits()[0].clone() {
@@ -861,10 +899,21 @@ mod tests {
         session.redo().expect("journal redo");
         assert_eq!(session.document().revision, 3);
         let expected = session.document().clone();
-        let reopened = HanaCreateSession::open_sqlite(&path).expect("replay apply, undo and redo");
+        let mut reopened = HanaCreateSession::open_sqlite(&path).expect("replay apply, undo and redo");
         assert_eq!(reopened.recovered_transactions(), 3);
         assert_eq!(reopened.document(), &expected);
-        assert!(reopened.can_undo(), "replay must retain a usable transaction history");
+        assert!(reopened.can_undo());
+        assert!(!reopened.can_redo());
+        reopened.undo().expect("undo remains available after restart");
+        assert!(
+            reopened.document().layers[0].content
+                == hanacreate_document::LayerContent::StandardPaint(
+                    hanacreate_document::StandardPaintContent::default()
+                )
+        );
+        assert!(reopened.can_redo());
+        reopened.redo().expect("redo remains available after restart");
+        assert_eq!(reopened.document().layers[0].content, expected.layers[0].content);
     }
 
     #[test]

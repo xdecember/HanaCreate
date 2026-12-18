@@ -39,6 +39,45 @@ pub struct Transaction {
     edits: Vec<Edit>,
 }
 
+/// The durable user intent represented by one journal entry. Undo and redo are commands, not
+/// ordinary inverse edits: replaying them as Apply would corrupt the user's undo/redo history.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum JournalCommand {
+    Apply(Transaction),
+    Undo(Transaction),
+    Redo(Transaction),
+}
+
+impl JournalCommand {
+    pub fn transaction(&self) -> &Transaction {
+        match self {
+            Self::Apply(transaction) | Self::Undo(transaction) | Self::Redo(transaction) => transaction,
+        }
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, serde_json::Error> {
+        #[derive(Serialize)]
+        struct JournalRecord<'a> {
+            version: u16,
+            command: &'a JournalCommand,
+        }
+        serde_json::to_vec(&JournalRecord { version: 2, command: self })
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, serde_json::Error> {
+        #[derive(Deserialize)]
+        struct JournalRecord {
+            version: u16,
+            command: JournalCommand,
+        }
+        let record: JournalRecord = serde_json::from_slice(bytes)?;
+        if record.version != 2 {
+            return Err(<serde_json::Error as serde::de::Error>::custom("unsupported journal command version"));
+        }
+        Ok(record.command)
+    }
+}
+
 impl Transaction {
     pub fn new() -> Self {
         Self::default()
