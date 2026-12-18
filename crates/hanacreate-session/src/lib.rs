@@ -16,7 +16,7 @@ use hanacreate_storage::{
     RecoveryConfidence, RecoveryReport, SqliteDocumentStore, SqliteRevision, SqliteRevisionSummary, SqliteSaveReport,
     StorageError, StreamObjectSource,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -498,16 +498,18 @@ impl HanaCreateSession {
                 }
                 let transaction = Transaction::decode_journal(&entry.payload)
                     .map_err(|error| SessionError::JournalCodec(error.to_string()))?;
-                let mut object_map: BTreeMap<[u8; 32], Vec<u8>> =
-                    session.engine.objects().iter().map(|(digest, bytes)| (*digest, bytes.as_ref().to_vec())).collect();
                 for id in store.journal_object_ids(entry.sequence)? {
-                    if !object_map.contains_key(id.digest()) {
+                    if session.engine.object_bytes(id).is_none() {
                         let mut bytes = Vec::new();
                         store.read_object_to(id, &mut bytes)?;
-                        object_map.insert(*id.digest(), bytes);
+                        let inserted = session.engine.insert_object(bytes);
+                        if inserted != id {
+                            return Err(SessionError::Storage(StorageError::DigestMismatch(id)));
+                        }
                     }
                 }
-                session.engine = DocumentSession::new_with_objects(session.document().clone(), object_map)?;
+                // Keep one engine for the entire replay. Reconstructing it per entry silently
+                // discarded all but the newest undo record and made recovered history unusable.
                 session.engine.apply(transaction)?;
                 after_sequence = entry.sequence;
                 session.recovered_transactions = session.recovered_transactions.saturating_add(1);
@@ -862,6 +864,7 @@ mod tests {
         let reopened = HanaCreateSession::open_sqlite(&path).expect("replay apply, undo and redo");
         assert_eq!(reopened.recovered_transactions(), 3);
         assert_eq!(reopened.document(), &expected);
+        assert!(reopened.can_undo(), "replay must retain a usable transaction history");
     }
 
     #[test]
