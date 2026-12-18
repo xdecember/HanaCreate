@@ -11,8 +11,10 @@ use hanacreate_document::{
 };
 use hanacreate_renderer::{DeviceMemory, TilePriority};
 use hanacreate_session::{
-    CropRect, HanaCreateSession, InputQueueError, PendingInput, StrokeId, StrokeInputSender, StrokeTemplate,
+    CropRect, HanaCreateSession, InputQueueError, PendingInput, SessionError, StrokeId, StrokeInputSender,
+    StrokeTemplate,
 };
+use hanacreate_storage::{RecoveryConfidence, RecoveryIssue};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -59,6 +61,36 @@ pub struct NativeBrushSettings {
     /// Stable BlendMode code from hanacreate-document::BlendMode.
     pub blend_mode: u8,
     pub deterministic_seed: u64,
+}
+
+#[derive(uniffi::Enum, Clone, Debug)]
+pub enum NativeRecoveryConfidence {
+    Complete,
+    PendingEdits,
+    NoCheckpoint,
+    Unrecoverable,
+}
+
+#[derive(uniffi::Enum, Clone, Debug)]
+pub enum NativeRecoveryIssueKind {
+    MissingDependency,
+    CorruptObject,
+    InvalidOwnership,
+    DamagedDatabase,
+    StorageUnavailable,
+}
+
+#[derive(uniffi::Record, Clone, Debug)]
+pub struct NativeRecoveryReport {
+    pub confidence: NativeRecoveryConfidence,
+    pub checkpoint_revision: Option<u64>,
+    pub verified_objects: u64,
+    pub verified_object_bytes: u64,
+    pub pending_transactions: u64,
+    pub oldest_pending_revision: Option<u64>,
+    pub newest_pending_revision: Option<u64>,
+    pub issue: Option<NativeRecoveryIssueKind>,
+    pub issue_description: Option<String>,
 }
 
 #[derive(uniffi::Record, Clone, Debug)]
@@ -166,6 +198,48 @@ impl NativeStandardPaintSession {
 
 #[uniffi::export]
 impl NativeStandardPaintSession {
+    /// Inspects durable recovery before enabling an editable UI. Pending or damaged documents
+    /// must be presented to the user as recovery states, not as fully recovered artwork.
+    pub fn inspect_recovery(path: String) -> Result<NativeRecoveryReport, NativeSessionBridgeError> {
+        let report = HanaCreateSession::inspect_recovery(&path).map_err(NativeSessionBridgeError::failure)?;
+        let (issue, issue_description) = match report.issue {
+            Some(RecoveryIssue::MissingDependency(id)) => {
+                (Some(NativeRecoveryIssueKind::MissingDependency), Some(format!("Missing content object {id:?}")))
+            }
+            Some(RecoveryIssue::CorruptObject(id)) => (
+                Some(NativeRecoveryIssueKind::CorruptObject),
+                Some(format!("Content object {id:?} failed SHA-256 verification")),
+            ),
+            Some(RecoveryIssue::InvalidOwnership(reason)) => {
+                (Some(NativeRecoveryIssueKind::InvalidOwnership), Some(reason))
+            }
+            Some(RecoveryIssue::DamagedDatabase(reason)) => {
+                (Some(NativeRecoveryIssueKind::DamagedDatabase), Some(reason))
+            }
+            Some(RecoveryIssue::StorageUnavailable(reason)) => {
+                (Some(NativeRecoveryIssueKind::StorageUnavailable), Some(reason))
+            }
+            None => (None, None),
+        };
+        let confidence = match report.confidence {
+            RecoveryConfidence::Complete => NativeRecoveryConfidence::Complete,
+            RecoveryConfidence::PendingEdits => NativeRecoveryConfidence::PendingEdits,
+            RecoveryConfidence::NoCheckpoint => NativeRecoveryConfidence::NoCheckpoint,
+            RecoveryConfidence::Unrecoverable => NativeRecoveryConfidence::Unrecoverable,
+        };
+        Ok(NativeRecoveryReport {
+            confidence,
+            checkpoint_revision: report.checkpoint_revision,
+            verified_objects: report.verified_objects,
+            verified_object_bytes: report.verified_object_bytes,
+            pending_transactions: report.pending_transactions,
+            oldest_pending_revision: report.oldest_pending_revision,
+            newest_pending_revision: report.newest_pending_revision,
+            issue,
+            issue_description,
+        })
+    }
+
     /// Creates an independent Standard Paint document in the given SQLite file.
     #[uniffi::constructor]
     pub fn create(
@@ -436,6 +510,10 @@ impl NativeStandardPaintSession {
             )
             .map(|bytes| bytes.to_vec())
             .map_err(NativeSessionBridgeError::failure)
+    }
+
+    pub fn recovery_report(&self) -> Result<NativeRecoveryReport, NativeSessionBridgeError> {
+        Self::inspect_recovery(self.path.to_string_lossy().into_owned())
     }
 
     pub fn history(&self) -> Result<Vec<NativeHistoryEntry>, NativeSessionBridgeError> {

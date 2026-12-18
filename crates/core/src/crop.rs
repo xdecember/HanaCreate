@@ -12,8 +12,7 @@ use crate::{CanvasSession, State};
 const CROP_SHRINK_SECONDS: f32 = 0.3;
 
 /// What the apps tell when the GPU's device is lost (see [`CanvasSession::take_failure`]).
-const LOST_SAID: &str =
-    "The graphics stopped working. Go back to the gallery and open the artwork again: it comes back as last saved.";
+const LOST_SAID: &str = "The graphics device was lost. Return to the Gallery and reopen this artwork to continue from its last saved version.";
 
 /// What the apps tell when a smudge stroke couldn't be begun, or couldn't go on.
 const SMUDGE_SAID: &str = "There isn't enough graphics memory to smudge on this canvas.";
@@ -785,7 +784,7 @@ mod tests {
         // resampled (whose bindings wgpu panicked making on a lost device) and by whole pixels
         assert!(!s.crop_canvas(5.0, 5.0, 40.5, 30.0, 0.2, false, 0, 0));
         assert!(!s.crop_canvas(5.0, 5.0, 40.0, 30.0, 0.0, false, 0, 0));
-        assert!(s.take_failure().is_some_and(|why| why.contains("open the artwork again")));
+        assert!(s.take_failure().is_some_and(|why| why.contains("reopen this artwork")));
         assert_eq!((s.info().width, s.info().height), (80, 80));
     }
 }

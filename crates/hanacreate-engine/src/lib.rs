@@ -9,13 +9,14 @@ use hanacreate_document::{
     LayerId, Opacity, OperationRef, PixelFormat, RasterContent, Rational, StandardPaintContent, StandardPaintOperation,
     StandardPaintOperationKind, TileCoord,
 };
+use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, mpsc};
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Edit {
     InsertLayer { parent: Option<LayerId>, index: usize, layer: Layer },
     RemoveLayer { id: LayerId },
@@ -33,7 +34,7 @@ pub enum Edit {
     SetExtent { extent: CanvasExtent },
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Default)]
+#[derive(Clone, Debug, Eq, PartialEq, Default, Serialize, Deserialize)]
 pub struct Transaction {
     edits: Vec<Edit>,
 }
@@ -53,6 +54,32 @@ impl Transaction {
 
     pub fn is_empty(&self) -> bool {
         self.edits.is_empty()
+    }
+
+    /// Deterministic, versioned journal representation of this transaction. Object payloads are
+    /// encoded separately by the session so replay never depends on process-local addresses.
+    pub fn encode_journal(&self) -> Result<Vec<u8>, serde_json::Error> {
+        #[derive(Serialize)]
+        struct JournalTransaction<'a> {
+            version: u16,
+            edits: &'a [Edit],
+        }
+        serde_json::to_vec(&JournalTransaction { version: 1, edits: &self.edits })
+    }
+
+    pub fn decode_journal(bytes: &[u8]) -> Result<Self, serde_json::Error> {
+        #[derive(Deserialize)]
+        struct JournalTransaction {
+            version: u16,
+            edits: Vec<Edit>,
+        }
+        let journal: JournalTransaction = serde_json::from_slice(bytes)?;
+        if journal.version != 1 {
+            return Err(<serde_json::Error as serde::de::Error>::custom(
+                "unsupported edit journal transaction version",
+            ));
+        }
+        Ok(Self { edits: journal.edits })
     }
 }
 
@@ -84,6 +111,7 @@ pub enum EditError {
     InvalidCropRect,
     CropAllocationFailed(usize),
     CropUnsupportedContent(LayerId),
+    JournalCommit(String),
 }
 
 impl fmt::Display for EditError {
@@ -130,6 +158,7 @@ impl fmt::Display for EditError {
                 formatter,
                 "layer {id:?} contains content that the current crop operation cannot transform losslessly"
             ),
+            Self::JournalCommit(message) => write!(formatter, "could not durably journal stroke: {message}"),
         }
     }
 }
@@ -816,6 +845,17 @@ impl DocumentSession {
         receiver: &mut StrokeInputReceiver,
         max_commands: usize,
     ) -> Result<usize, EditError> {
+        self.process_input_with_limit_and_commit(receiver, max_commands, |_, _, _| Ok(()))
+    }
+
+    /// Runs the input actor while allowing the session to durably record a completed stroke
+    /// before the document transaction becomes visible. The hook runs only for committed edits.
+    pub fn process_input_with_limit_and_commit(
+        &mut self,
+        receiver: &mut StrokeInputReceiver,
+        max_commands: usize,
+        mut before_commit: impl FnMut(&Transaction, &DocumentObjectStore, u64) -> Result<(), String>,
+    ) -> Result<usize, EditError> {
         let mut processed = 0usize;
         while processed < max_commands {
             let command = receiver.pending.pop_front().or_else(|| receiver.receiver.try_recv().ok());
@@ -823,7 +863,7 @@ impl DocumentSession {
                 break;
             };
             let retry = command.clone();
-            if let Err(error) = self.process_input_command(command) {
+            if let Err(error) = self.process_input_command(command, &mut before_commit) {
                 receiver.pending.push_front(retry);
                 return Err(error);
             }
@@ -832,7 +872,11 @@ impl DocumentSession {
         Ok(processed)
     }
 
-    fn process_input_command(&mut self, command: StrokeInputCommand) -> Result<(), EditError> {
+    fn process_input_command(
+        &mut self,
+        command: StrokeInputCommand,
+        before_commit: &mut impl FnMut(&Transaction, &DocumentObjectStore, u64) -> Result<(), String>,
+    ) -> Result<(), EditError> {
         match command {
             StrokeInputCommand::Begin { id, layer, template, first_sample } => {
                 if template.brush_version == 0
@@ -912,6 +956,14 @@ impl DocumentSession {
                 };
                 let mut transaction = Transaction::new();
                 transaction.push(Edit::AppendPaintOperation { id: active.layer, operation });
+                if let Err(message) =
+                    before_commit(&transaction, &self.objects, self.document.revision.saturating_add(1))
+                {
+                    if !object_preexisted && !self.document_references_object(payload) {
+                        Arc::make_mut(&mut self.objects).remove(payload.digest());
+                    }
+                    return Err(EditError::JournalCommit(message));
+                }
                 if let Err(error) = self.apply(transaction) {
                     if !object_preexisted && !self.document_references_object(payload) {
                         Arc::make_mut(&mut self.objects).remove(payload.digest());
@@ -967,6 +1019,16 @@ impl DocumentSession {
     /// transform. The transaction is one undo/redo step; unsupported pixel-native layers fail
     /// before the document revision changes.
     pub fn crop(&mut self, rect: CropRect) -> Result<(), EditError> {
+        self.crop_with_commit(rect, |_, _, _| Ok(()))
+    }
+
+    /// Prepares a crop and lets persistent sessions durably record the resulting transaction and
+    /// replacement objects before publishing the new document revision.
+    pub fn crop_with_commit(
+        &mut self,
+        rect: CropRect,
+        mut before_commit: impl FnMut(&Transaction, &DocumentObjectStore, u64) -> Result<(), String>,
+    ) -> Result<(), EditError> {
         let (canvas_width, canvas_height) = self.document.extent.pixel_size().map_err(DocumentError::InvalidExtent)?;
         let right = rect.x.checked_add(rect.width).ok_or(EditError::InvalidCropRect)?;
         let bottom = rect.y.checked_add(rect.height).ok_or(EditError::InvalidCropRect)?;
@@ -1132,7 +1194,12 @@ impl DocumentSession {
             prepared_objects.entry(digest).or_insert_with(|| Arc::<[u8]>::from(bytes));
         }
         self.objects = Arc::new(prepared_objects);
-        match self.apply(Transaction { edits }) {
+        let transaction = Transaction { edits };
+        if let Err(message) = before_commit(&transaction, &self.objects, self.document.revision.saturating_add(1)) {
+            self.objects = previous_objects;
+            return Err(EditError::JournalCommit(message));
+        }
+        match self.apply(transaction) {
             Ok(()) => Ok(()),
             Err(error) => {
                 self.objects = previous_objects;
@@ -1147,6 +1214,31 @@ impl DocumentSession {
 
     pub fn can_redo(&self) -> bool {
         !self.redo.is_empty()
+    }
+
+    /// Returns the deterministic document transaction that the next undo would apply.
+    pub fn pending_undo_transaction(&self) -> Option<Transaction> {
+        self.undo.last().map(|entry| Transaction { edits: entry.inverse.clone() })
+    }
+
+    /// Returns the deterministic document transaction that the next redo would apply.
+    pub fn pending_redo_transaction(&self) -> Option<Transaction> {
+        self.redo.last().map(|entry| Transaction { edits: entry.forward.clone() })
+    }
+
+    /// Validates a transaction against an isolated document state while sharing immutable
+    /// content objects. This avoids copying large paint payload maps merely to preflight a journal.
+    pub fn validate_transaction(&self, transaction: &Transaction) -> Result<(), EditError> {
+        let mut candidate = Self {
+            document: Arc::new(self.document.as_ref().clone()),
+            undo: Vec::new(),
+            redo: Vec::new(),
+            active_strokes: HashMap::new(),
+            objects: Arc::clone(&self.objects),
+            next_stroke_order: self.next_stroke_order,
+            render_revision: self.render_revision,
+        };
+        candidate.apply(transaction.clone())
     }
 
     pub fn apply(&mut self, transaction: Transaction) -> Result<(), EditError> {

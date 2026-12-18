@@ -4769,6 +4769,53 @@ fn nothing_is_saved_from_a_lost_graphics_device() {
 }
 
 #[test]
+fn leaving_after_graphics_loss_uses_the_last_saved_artwork_without_a_second_prompt() {
+    let Some(s) = session(64, 64) else { return };
+    let dir = std::env::temp_dir().join(format!("procraft-lost-leave-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let dir_text = dir.to_string_lossy().into_owned();
+    s.stroke_begin(PointerKind::Finger, vec![sample(30.0, 30.0, 0.0)]);
+    s.stroke_end(vec![]);
+    s.save(dir_text.clone()).expect("initial durable save");
+    let files = || {
+        let mut paths = vec![dir.join("artwork.json"), dir.join("thumbnail.png")];
+        paths.extend(std::fs::read_dir(dir.join("layers")).expect("layers").flatten().map(|entry| entry.path()));
+        paths.sort();
+        paths.into_iter().map(|path| (path.clone(), std::fs::read(path).expect("saved file"))).collect::<Vec<_>>()
+    };
+    let saved = files();
+
+    s.stroke_begin(PointerKind::Finger, vec![sample(10.0, 50.0, 0.0)]);
+    s.stroke_end(vec![]);
+    let gpu = s.shared.lock().gpu.clone().expect("GPU");
+    gpu.device.destroy();
+    let _ = gpu.device.poll(procraft_gpu::wgpu::PollType::wait_indefinitely());
+    assert!(gpu.is_lost());
+
+    assert_eq!(std::sync::Arc::clone(&s).save_to_leave(dir_text), crate::Leaving::Left);
+    assert_eq!(files(), saved, "the durable artwork remains byte-for-byte unchanged");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn leaving_after_graphics_loss_does_not_trust_a_corrupt_saved_manifest() {
+    let Some(s) = session(64, 64) else { return };
+    let dir = std::env::temp_dir().join(format!("procraft-lost-corrupt-leave-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("artwork.json"), b"not a saved artwork").unwrap();
+    let gpu = s.shared.lock().gpu.clone().expect("GPU");
+    gpu.device.destroy();
+    let _ = gpu.device.poll(procraft_gpu::wgpu::PollType::wait_indefinitely());
+    assert!(gpu.is_lost());
+    assert!(matches!(
+        std::sync::Arc::clone(&s).save_to_leave(dir.to_string_lossy().into_owned()),
+        crate::Leaving::Stays { .. }
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_stroke_on_a_canvas_whose_graphics_stopped_tells_so_again() {
     let Some(s) = session(64, 64) else { return };
     let gpu = s.shared.lock().gpu.clone().unwrap();

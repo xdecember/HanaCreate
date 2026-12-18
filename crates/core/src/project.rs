@@ -379,6 +379,14 @@ pub(crate) fn pixels_hash(rgba: &[u8]) -> u64 {
     h
 }
 
+/// Whether `dir` contains a structurally readable, supported durable artwork revision.
+/// `write_artwork` commits the document last, so its valid document is the commit marker.
+fn has_reopenable_saved_artwork(dir: &Path) -> bool {
+    let Ok(file) = fs::File::open(dir.join("artwork.json")) else { return false };
+    let Ok(file) = serde_json::from_reader::<_, ArtworkFile>(BufReader::new(file)) else { return false };
+    file.format == FORMAT && file.version <= VERSION && file.document.width() > 0 && file.document.height() > 0
+}
+
 impl crate::State {
     /// The time counted since tracking last started goes into the artwork's (at most a day at
     /// once), and counts on from now.
@@ -1426,6 +1434,19 @@ impl CanvasSession {
     /// The apps all leave so; only the system ending the app can lose it.
     pub fn save_to_leave(self: Arc<Self>, dir: String) -> Leaving {
         self.stop_autosave();
+        // A lost graphics device makes the live canvas permanently unreadable. Saving it cannot
+        // recover anything and the atomic save path correctly refuses to overwrite the last good
+        // files. If a durable artwork already exists, leave using that revision directly: asking
+        // the person to confirm discarding pixels we have already told them are unrecoverable is
+        // a duplicate, contradictory prompt. A never-saved artwork still needs an explicit choice.
+        let graphics_lost = self.shared.lock().gpu.as_ref().is_some_and(procraft_gpu::Gpu::is_lost);
+        if graphics_lost {
+            if has_reopenable_saved_artwork(Path::new(&dir)) {
+                return Leaving::Left;
+            }
+            let (title, message) = crate::storage::leave_unsaved_said("the graphics device was lost", false);
+            return Leaving::Stays { title, message };
+        }
         let mut failed = None;
         for _ in 0..LEAVE_SAVES {
             match self.save(dir.clone()) {
@@ -1440,7 +1461,7 @@ impl CanvasSession {
         // (painted on through every round: what the last saved stands, the rest is the next save's)
         let Some(reason) = failed else { return Leaving::Left };
         let saved = self.shared.edits_saved.load(std::sync::atomic::Ordering::Relaxed);
-        let ever_saved = Path::new(&dir).join("artwork.json").is_file();
+        let ever_saved = has_reopenable_saved_artwork(Path::new(&dir));
         let (title, message) = crate::storage::leave_unsaved_said(&reason, ever_saved);
         Arc::clone(&self).keep_saved_since(dir, AUTOSAVE_EVERY, AUTOSAVE_AGAIN, saved);
         self.shared.nudge.nudge();

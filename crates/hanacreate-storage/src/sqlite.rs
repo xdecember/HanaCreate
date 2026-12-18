@@ -185,6 +185,11 @@ impl SqliteDocumentStore {
                  payload BLOB NOT NULL
              );
              CREATE INDEX IF NOT EXISTS edit_journal_revision_idx ON edit_journal(document_revision);
+             CREATE TABLE IF NOT EXISTS journal_objects (
+                 sequence INTEGER NOT NULL REFERENCES edit_journal(sequence) ON DELETE CASCADE,
+                 object_id BLOB NOT NULL REFERENCES objects(object_id) ON DELETE RESTRICT,
+                 PRIMARY KEY(sequence, object_id)
+             );
              CREATE TABLE IF NOT EXISTS journal_receipts (
                  transaction_id BLOB PRIMARY KEY NOT NULL CHECK(length(transaction_id) = 16),
                  sequence INTEGER NOT NULL,
@@ -196,12 +201,132 @@ impl SqliteDocumentStore {
              INSERT OR IGNORE INTO store_meta(key, value) VALUES('schema_version', 1);
              COMMIT;",
         )?;
+        connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS journal_objects (
+                sequence INTEGER NOT NULL REFERENCES edit_journal(sequence) ON DELETE CASCADE,
+                object_id BLOB NOT NULL REFERENCES objects(object_id) ON DELETE RESTRICT,
+                PRIMARY KEY(sequence, object_id)
+            );",
+        )?;
         let schema: i64 =
             connection.query_row("SELECT value FROM store_meta WHERE key='schema_version'", [], |row| row.get(0))?;
         if schema != SCHEMA_VERSION {
             return Err(StorageError::Manifest(format!("unsupported SQLite document schema {schema}")));
         }
         Ok(Self { connection })
+    }
+
+    /// Appends an edit transaction and all of its newly referenced content objects in one
+    /// SQLite transaction. The journal receipt is not visible until every dependency is hashed
+    /// and durable, so recovery can never observe an edit whose payload was not committed.
+    pub fn append_journal_with_objects(
+        &mut self,
+        transaction_id: [u8; 16],
+        document_revision: u64,
+        payload_version: u16,
+        payload: &[u8],
+        source: &dyn StreamObjectSource,
+        dependencies: &[ContentId],
+    ) -> Result<i64, StorageError> {
+        if document_revision == 0 || payload_version == 0 {
+            return Err(StorageError::Manifest("journal revision and payload version must be non-zero".into()));
+        }
+        let revision = i64::try_from(document_revision)
+            .map_err(|_| StorageError::Manifest("journal revision exceeds SQLite integer range".into()))?;
+        let version = i64::from(payload_version);
+        let mut unique = BTreeSet::new();
+        for id in dependencies {
+            if id.algorithm() != DigestAlgorithm::Sha256 {
+                return Err(StorageError::Manifest("journal dependencies must use SHA-256".into()));
+            }
+            unique.insert(*id.digest());
+        }
+        let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let payload_hash: [u8; 32] = Sha256::digest(payload).into();
+        let existing: Option<(i64, i64, i64, Vec<u8>)> = transaction.query_row(
+            "SELECT sequence, document_revision, payload_version, payload_hash FROM journal_receipts WHERE transaction_id=?1",
+            params![transaction_id.as_slice()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        ).optional()?;
+        if let Some((sequence, stored_revision, stored_version, stored_hash)) = existing {
+            if stored_revision != revision || stored_version != version || stored_hash != payload_hash {
+                return Err(StorageError::Manifest("journal transaction ID was reused with different content".into()));
+            }
+            transaction.commit()?;
+            return Ok(sequence);
+        }
+        let latest_journal: Option<i64> =
+            transaction.query_row("SELECT MAX(document_revision) FROM edit_journal", [], |row| row.get(0))?;
+        let checkpoint: Option<i64> = transaction.query_row(
+            "SELECT r.document_revision FROM store_meta m JOIN revisions r ON r.id=m.value WHERE m.key='current_revision'",
+            [], |row| row.get(0),
+        ).optional()?;
+        if latest_journal.into_iter().chain(checkpoint).max().is_some_and(|latest| revision <= latest) {
+            return Err(StorageError::Manifest(
+                "journal document revisions must increase beyond the latest durable revision".into(),
+            ));
+        }
+        let mut streamed = 0u64;
+        for digest in &unique {
+            let id = ContentId::new(DigestAlgorithm::Sha256, *digest);
+            let exists: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM objects WHERE object_id=?1)",
+                params![digest.as_slice()],
+                |row| row.get(0),
+            )?;
+            if exists {
+                continue;
+            }
+            let length = source.object_len(id)?;
+            if length > MAX_SQLITE_BLOB_BYTES {
+                return Err(StorageError::Manifest(
+                    "journal dependency exceeds SQLite's configured 1 GB BLOB limit".into(),
+                ));
+            }
+            let sqlite_length = i64::try_from(length)
+                .map_err(|_| StorageError::Manifest("journal dependency exceeds SQLite BLOB size limit".into()))?;
+            transaction.execute(
+                "INSERT INTO objects(object_id, payload, byte_length) VALUES(?1, zeroblob(?2), ?2)",
+                params![digest.as_slice(), sqlite_length],
+            )?;
+            let row_id = transaction.last_insert_rowid();
+            if length == 0 {
+                let hash: [u8; 32] = Sha256::digest([]).into();
+                if hash != *digest {
+                    return Err(StorageError::DigestMismatch(id));
+                }
+            } else {
+                let blob = transaction.blob_open("main", "objects", "payload", row_id, false)?;
+                let mut writer = HashingBlobWriter::new(blob);
+                source.write_object(id, &mut writer)?;
+                if writer.bytes_written != length {
+                    return Err(StorageError::StreamLengthMismatch { expected: length, written: writer.bytes_written });
+                }
+                let hash: [u8; 32] = writer.hasher.finalize().into();
+                if hash != *digest {
+                    return Err(StorageError::DigestMismatch(id));
+                }
+                streamed = streamed.saturating_add(length);
+            }
+        }
+        transaction.execute(
+            "INSERT INTO edit_journal(transaction_id, document_revision, payload_version, payload) VALUES(?1, ?2, ?3, ?4)",
+            params![transaction_id.as_slice(), revision, version, payload],
+        )?;
+        let sequence = transaction.last_insert_rowid();
+        for digest in unique {
+            transaction.execute(
+                "INSERT INTO journal_objects(sequence, object_id) VALUES(?1, ?2)",
+                params![sequence, digest.as_slice()],
+            )?;
+        }
+        transaction.execute(
+            "INSERT INTO journal_receipts(transaction_id, sequence, document_revision, payload_version, payload_hash) VALUES(?1, ?2, ?3, ?4, ?5)",
+            params![transaction_id.as_slice(), sequence, revision, version, payload_hash.as_slice()],
+        )?;
+        let _ = streamed;
+        transaction.commit()?;
+        Ok(sequence)
     }
 
     pub fn save(
@@ -386,11 +511,13 @@ impl SqliteDocumentStore {
         let checkpoint_revision = i64::try_from(checkpoint_revision)
             .map_err(|_| StorageError::Manifest("checkpoint revision exceeds SQLite integer range".into()))?;
         let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let current_revision: Option<i64> = transaction.query_row(
-            "SELECT r.document_revision FROM store_meta m JOIN revisions r ON r.id=m.value WHERE m.key='current_revision'",
-            [], |row| row.get(0)
+        let current: Option<(i64, i64)> = transaction.query_row(
+            "SELECT r.id, r.document_revision FROM store_meta m JOIN revisions r ON r.id=m.value WHERE m.key='current_revision'",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
         ).optional()?;
-        if current_revision != Some(checkpoint_revision) {
+        let (revision_id, revision) =
+            current.ok_or_else(|| StorageError::Manifest("cannot acknowledge journal without a checkpoint".into()))?;
+        if revision != checkpoint_revision {
             return Err(StorageError::Manifest(
                 "journal acknowledgement does not match the current durable checkpoint".into(),
             ));
@@ -405,10 +532,44 @@ impl SqliteDocumentStore {
                 "journal acknowledgement would retire edits newer than the checkpoint".into(),
             ));
         }
+        // Before retiring journal roots, prove the checkpoint itself owns every object that
+        // those journal records pinned. This prevents a malformed checkpoint from dropping the
+        // only durable owner of a newly created tile or brush payload.
+        let unowned: i64 = transaction.query_row(
+            "SELECT COUNT(*) FROM journal_objects jo JOIN edit_journal j ON j.sequence=jo.sequence
+             WHERE j.sequence <= ?1 AND j.document_revision <= ?2
+               AND NOT EXISTS (SELECT 1 FROM revision_objects ro WHERE ro.revision_id=?3 AND ro.object_id=jo.object_id)",
+            params![through_sequence, checkpoint_revision, revision_id], |row| row.get(0),
+        )?;
+        if unowned != 0 {
+            return Err(StorageError::Manifest(format!("checkpoint does not own {unowned} journal dependencies")));
+        }
         let deleted =
             transaction.execute("DELETE FROM edit_journal WHERE sequence <= ?1", params![through_sequence])?;
+        transaction.execute(
+            "DELETE FROM objects WHERE NOT EXISTS (SELECT 1 FROM revision_objects ro WHERE ro.object_id=objects.object_id)
+             AND NOT EXISTS (SELECT 1 FROM journal_objects jo WHERE jo.object_id=objects.object_id)", [],
+        )?;
         transaction.commit()?;
         Ok(u64::try_from(deleted).unwrap_or(0))
+    }
+
+    /// Returns the immutable content dependencies pinned by one pending journal transaction.
+    pub fn journal_object_ids(&self, sequence: i64) -> Result<Vec<ContentId>, StorageError> {
+        let mut statement =
+            self.connection.prepare("SELECT object_id FROM journal_objects WHERE sequence=?1 ORDER BY object_id")?;
+        let rows = statement.query_map(params![sequence], |row| {
+            let bytes: Vec<u8> = row.get(0)?;
+            let digest: [u8; 32] = bytes.try_into().map_err(|_| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Blob,
+                    Box::new(std::io::Error::other("invalid journal dependency digest")),
+                )
+            })?;
+            Ok(ContentId::new(DigestAlgorithm::Sha256, digest))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(StorageError::from)
     }
 
     /// Reads a bounded page of pending transactions after a durable sequence cursor.
@@ -639,6 +800,21 @@ impl SqliteDocumentStore {
 
     /// Streams one object only if the selected revision explicitly owns it. This is the storage
     /// boundary required by a lazy engine object provider; payload memory is bounded by the caller.
+    /// Number of durable revision roots and pending journal roots that own this immutable object.
+    pub fn object_owner_counts(&self, id: ContentId) -> Result<(u64, u64), StorageError> {
+        if id.algorithm() != DigestAlgorithm::Sha256 {
+            return Err(StorageError::UnsupportedDigest(id.algorithm()));
+        }
+        let (revisions, journal): (i64, i64) = self.connection.query_row(
+            "SELECT
+                (SELECT COUNT(*) FROM revision_objects WHERE object_id=?1),
+                (SELECT COUNT(*) FROM journal_objects WHERE object_id=?1)",
+            params![id.digest().as_slice()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok((u64::try_from(revisions).unwrap_or(0), u64::try_from(journal).unwrap_or(0)))
+    }
+
     pub fn read_revision_object_to(
         &self,
         revision_id: i64,
@@ -864,7 +1040,7 @@ impl SqliteDocumentStore {
             return Err(StorageError::Manifest(format!("SQLite foreign-key check failed: {failure}")));
         }
         let orphan_count: i64 = self.connection.query_row(
-            "SELECT COUNT(*) FROM objects o WHERE NOT EXISTS (SELECT 1 FROM revision_objects ro WHERE ro.object_id=o.object_id)",
+            "SELECT COUNT(*) FROM objects o WHERE NOT EXISTS (SELECT 1 FROM revision_objects ro WHERE ro.object_id=o.object_id) AND NOT EXISTS (SELECT 1 FROM journal_objects jo WHERE jo.object_id=o.object_id)",
             [],
             |row| row.get(0),
         )?;
@@ -927,6 +1103,15 @@ impl SqliteDocumentStore {
             return Err(StorageError::Manifest(format!(
                 "{journal_count} journal entries have missing or inconsistent receipts"
             )));
+        }
+        let missing_journal_objects: Option<Vec<u8>> = self.connection.query_row(
+            "SELECT jo.object_id FROM journal_objects jo LEFT JOIN objects o ON o.object_id=jo.object_id WHERE o.object_id IS NULL LIMIT 1",
+            [], |row| row.get(0),
+        ).optional()?;
+        if let Some(digest) = missing_journal_objects {
+            let digest: [u8; 32] =
+                digest.try_into().map_err(|_| StorageError::Manifest("journal object has an invalid digest".into()))?;
+            return Err(StorageError::MissingObject(ContentId::new(DigestAlgorithm::Sha256, digest)));
         }
         let mut journal =
             self.connection.prepare("SELECT transaction_id, payload FROM edit_journal ORDER BY sequence")?;
@@ -1128,6 +1313,23 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn journal_transaction_and_dependency_objects_commit_with_explicit_ownership() {
+        let mut store = SqliteDocumentStore::open_in_memory().expect("store");
+        let bytes = b"journal-owned payload".to_vec();
+        let id = ContentId::new(DigestAlgorithm::Sha256, Sha256::digest(&bytes).into());
+        let source = MemoryObjects(BTreeMap::from([(*id.digest(), bytes.clone())]));
+        store
+            .append_journal_with_objects([55; 16], 1, 1, b"edit uses payload", &source, &[id])
+            .expect("atomic journal append");
+        store.verify_integrity().expect("journal object is a valid owner");
+        let mut read = Vec::new();
+        store.read_object_to(id, &mut read).expect("journal dependency survived");
+        assert_eq!(read, bytes);
+        let deleted = store.pending_journal_batch(0, 4).expect("pending").remove(0);
+        let _ = deleted;
     }
 
     #[test]

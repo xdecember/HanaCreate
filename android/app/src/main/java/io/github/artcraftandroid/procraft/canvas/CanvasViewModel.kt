@@ -3685,8 +3685,9 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             if (session !== s) return@launch
             when (outcome) {
                 is io.github.artcraftandroid.procraft.core.Leaving.Left -> {
+                    val fullySaved = s.editsSaved() == s.edits()
                     told(Result.success(true))
-                    leave(s, dir, saved = true, then)
+                    leave(s, dir, saved = fullySaved, then)
                 }
                 is io.github.artcraftandroid.procraft.core.Leaving.Stays -> {
                     // still open: its time counts again, and the person chooses

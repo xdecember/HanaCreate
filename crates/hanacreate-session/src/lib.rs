@@ -4,7 +4,7 @@
 use hanacreate_document::{ContentId, DigestAlgorithm, Document, LinearRgba16};
 pub use hanacreate_engine::{CropRect, InputQueueError, PendingInput, StrokeId, StrokeInputSender, StrokeTemplate};
 use hanacreate_engine::{
-    DocumentObjectStore, DocumentSession, EditError, RenderSnapshot, StrokeInputReceiver, Transaction,
+    DocumentObjectStore, DocumentSession, Edit, EditError, RenderSnapshot, StrokeInputReceiver, Transaction,
     stroke_input_channel,
 };
 use hanacreate_renderer::{
@@ -13,10 +13,10 @@ use hanacreate_renderer::{
     standard_paint_tile_dependency,
 };
 use hanacreate_storage::{
-    RecoveryReport, SqliteDocumentStore, SqliteRevision, SqliteRevisionSummary, SqliteSaveReport, StorageError,
-    StreamObjectSource,
+    RecoveryConfidence, RecoveryReport, SqliteDocumentStore, SqliteRevision, SqliteRevisionSummary, SqliteSaveReport,
+    StorageError, StreamObjectSource,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -36,6 +36,12 @@ pub enum SessionError {
     NoStandardPaintLayer,
     #[error("renderer resource budget could not be applied: {0:?}")]
     ResourceBudget(BudgetError),
+    #[error("document recovery is not complete: {0:?}")]
+    RecoveryRequired(RecoveryReport),
+    #[error("unsupported or invalid edit journal transaction: {0}")]
+    JournalCodec(String),
+    #[error("session has no persistent journal target")]
+    NoJournalTarget,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -58,6 +64,9 @@ struct TileResidency {
 /// The independently testable native editing session used before any Android bridge is switched.
 pub struct HanaCreateSession {
     engine: DocumentSession,
+    journal_path: Option<std::path::PathBuf>,
+    journal_sequence: i64,
+    recovered_transactions: u64,
     input_sender: StrokeInputSender,
     input_receiver: StrokeInputReceiver,
     tile_residency: Mutex<TileResidency>,
@@ -77,11 +86,24 @@ impl HanaCreateSession {
 
     fn from_engine(engine: DocumentSession) -> Self {
         let (input_sender, input_receiver) = stroke_input_channel();
-        Self { engine, input_sender, input_receiver, tile_residency: Mutex::new(TileResidency::default()) }
+        Self {
+            engine,
+            input_sender,
+            input_receiver,
+            journal_path: None,
+            journal_sequence: 0,
+            recovered_transactions: 0,
+            tile_residency: Mutex::new(TileResidency::default()),
+        }
     }
 
     pub fn document(&self) -> &Document {
         self.engine.document()
+    }
+
+    /// Number of durable edit-journal transactions replayed while opening this session.
+    pub fn recovered_transactions(&self) -> u64 {
+        self.recovered_transactions
     }
 
     pub fn render_snapshot(&self) -> RenderSnapshot {
@@ -94,11 +116,25 @@ impl HanaCreateSession {
     }
 
     pub fn process_input(&mut self) -> Result<usize, SessionError> {
-        Ok(self.engine.process_input(&mut self.input_receiver)?)
+        self.process_input_with_limit(4_096)
     }
 
     pub fn process_input_with_limit(&mut self, max_commands: usize) -> Result<usize, SessionError> {
-        Ok(self.engine.process_input_with_limit(&mut self.input_receiver, max_commands)?)
+        let Some(path) = self.journal_path.clone() else {
+            return Ok(self.engine.process_input_with_limit(&mut self.input_receiver, max_commands)?);
+        };
+        let document_id = *self.engine.document().id.as_bytes();
+        let mut committed_sequence = self.journal_sequence;
+        let processed = self.engine.process_input_with_limit_and_commit(
+            &mut self.input_receiver,
+            max_commands,
+            |transaction, objects, revision| {
+                committed_sequence = persist_journal_transaction(&path, document_id, revision, transaction, objects)?;
+                Ok(())
+            },
+        )?;
+        self.journal_sequence = committed_sequence;
+        Ok(processed)
     }
 
     /// Acknowledges and removes the rejected input command at the front of the actor queue.
@@ -110,21 +146,80 @@ impl HanaCreateSession {
     /// Applies an axis-aligned crop to procedural Standard Paint content as one native undo step.
     /// Pixel-native layers currently return a typed unsupported-content error without mutation.
     pub fn crop(&mut self, rect: CropRect) -> Result<(), SessionError> {
-        self.engine.crop(rect)?;
+        let Some(path) = self.journal_path.clone() else {
+            self.engine.crop(rect)?;
+            return Ok(());
+        };
+        let document_id = *self.engine.document().id.as_bytes();
+        let mut committed_sequence = self.journal_sequence;
+        self.engine.crop_with_commit(rect, |transaction, objects, revision| {
+            committed_sequence = persist_journal_transaction(&path, document_id, revision, transaction, objects)?;
+            Ok(())
+        })?;
+        self.journal_sequence = committed_sequence;
         Ok(())
     }
 
     pub fn apply(&mut self, transaction: Transaction) -> Result<(), SessionError> {
+        self.apply_durable_transaction(transaction)
+    }
+
+    /// Journals a serializable transaction and its complete newly referenced object set before
+    /// mutating the live document. On journal failure the engine remains unchanged.
+    fn apply_durable_transaction(&mut self, transaction: Transaction) -> Result<(), SessionError> {
+        if transaction.is_empty() {
+            return Ok(());
+        }
+        if let Some(path) = self.journal_path.as_deref() {
+            // Validate against an isolated engine before making the journal durable. Otherwise an
+            // invalid edit could survive a process crash even though the live engine rejected it.
+            self.engine.validate_transaction(&transaction)?;
+
+            self.journal_sequence = persist_journal_transaction(
+                path,
+                *self.engine.document().id.as_bytes(),
+                self.engine.document().revision.saturating_add(1),
+                &transaction,
+                self.engine.objects().as_ref(),
+            )
+            .map_err(SessionError::JournalCodec)?;
+        }
         self.engine.apply(transaction)?;
         Ok(())
     }
 
     pub fn undo(&mut self) -> Result<(), SessionError> {
+        if let Some(path) = self.journal_path.as_deref() {
+            let transaction =
+                self.engine.pending_undo_transaction().ok_or(hanacreate_engine::EditError::HistoryEmpty)?;
+            self.engine.validate_transaction(&transaction)?;
+            self.journal_sequence = persist_journal_transaction(
+                path,
+                *self.engine.document().id.as_bytes(),
+                self.engine.document().revision.saturating_add(1),
+                &transaction,
+                self.engine.objects().as_ref(),
+            )
+            .map_err(SessionError::JournalCodec)?;
+        }
         self.engine.undo()?;
         Ok(())
     }
 
     pub fn redo(&mut self) -> Result<(), SessionError> {
+        if let Some(path) = self.journal_path.as_deref() {
+            let transaction =
+                self.engine.pending_redo_transaction().ok_or(hanacreate_engine::EditError::HistoryEmpty)?;
+            self.engine.validate_transaction(&transaction)?;
+            self.journal_sequence = persist_journal_transaction(
+                path,
+                *self.engine.document().id.as_bytes(),
+                self.engine.document().revision.saturating_add(1),
+                &transaction,
+                self.engine.objects().as_ref(),
+            )
+            .map_err(SessionError::JournalCodec)?;
+        }
         self.engine.redo()?;
         Ok(())
     }
@@ -347,13 +442,15 @@ impl HanaCreateSession {
     }
 
     pub fn save_sqlite(
-        &self,
+        &mut self,
         path: impl AsRef<Path>,
         saved_at_unix_ms: u64,
         label: Option<&str>,
     ) -> Result<SqliteSaveReport, SessionError> {
         let snapshot = self.engine.render_snapshot();
-        Self::save_snapshot_sqlite(path, &snapshot, saved_at_unix_ms, label)
+        let report = Self::save_snapshot_sqlite(path.as_ref(), &snapshot, saved_at_unix_ms, label)?;
+        self.journal_path = Some(path.as_ref().to_path_buf());
+        Ok(report)
     }
 
     /// Persists an already-captured immutable revision. Callers can take the snapshot while
@@ -365,15 +462,60 @@ impl HanaCreateSession {
         label: Option<&str>,
     ) -> Result<SqliteSaveReport, SessionError> {
         let source = SessionObjectSource { objects: Arc::clone(&snapshot.objects) };
+        let path = path.as_ref();
         let mut store = SqliteDocumentStore::open(path)?;
-        Ok(store.save(&snapshot.document, &source, saved_at_unix_ms, label)?)
+        let report = store.save(&snapshot.document, &source, saved_at_unix_ms, label)?;
+        let progress = store.durability_progress()?;
+        if let Some(sequence) = progress.newest_pending_sequence {
+            store.acknowledge_journal_checkpoint(sequence, snapshot.document.revision)?;
+        }
+        Ok(report)
     }
 
     pub fn open_sqlite(path: impl AsRef<Path>) -> Result<Self, SessionError> {
-        let store = SqliteDocumentStore::open(path)?;
+        let path = path.as_ref().to_path_buf();
+        let store = SqliteDocumentStore::open(&path)?;
         let revision = store.current()?.ok_or(SessionError::NoSavedRevision)?;
+        let report = store.recovery_report()?;
+        if !matches!(report.confidence, RecoveryConfidence::Complete | RecoveryConfidence::PendingEdits)
+            || report.issue.is_some()
+        {
+            return Err(SessionError::RecoveryRequired(report));
+        }
         let objects = store.read_revision_objects(revision.id)?;
-        Self::new_with_objects(revision.document, objects)
+        let mut session = Self::new_with_objects(revision.document, objects)?;
+        let mut after_sequence = 0i64;
+        loop {
+            let entries = store.pending_journal_batch(after_sequence, 128)?;
+            if entries.is_empty() {
+                break;
+            }
+            for entry in entries {
+                if entry.payload_version != 1
+                    || entry.document_revision != session.document().revision.saturating_add(1)
+                {
+                    return Err(SessionError::RecoveryRequired(report));
+                }
+                let transaction = Transaction::decode_journal(&entry.payload)
+                    .map_err(|error| SessionError::JournalCodec(error.to_string()))?;
+                let mut object_map: BTreeMap<[u8; 32], Vec<u8>> =
+                    session.engine.objects().iter().map(|(digest, bytes)| (*digest, bytes.as_ref().to_vec())).collect();
+                for id in store.journal_object_ids(entry.sequence)? {
+                    if !object_map.contains_key(id.digest()) {
+                        let mut bytes = Vec::new();
+                        store.read_object_to(id, &mut bytes)?;
+                        object_map.insert(*id.digest(), bytes);
+                    }
+                }
+                session.engine = DocumentSession::new_with_objects(session.document().clone(), object_map)?;
+                session.engine.apply(transaction)?;
+                after_sequence = entry.sequence;
+                session.recovered_transactions = session.recovered_transactions.saturating_add(1);
+            }
+        }
+        session.journal_path = Some(path);
+        session.journal_sequence = after_sequence;
+        Ok(session)
     }
 
     /// Restoring a revision creates a new current revision, then replaces the in-memory document
@@ -413,6 +555,12 @@ impl HanaCreateSession {
         Ok(SqliteDocumentStore::open(path)?.recovery_report()?)
     }
 
+    /// Returns the current recovery state without constructing an editable session. Android and
+    /// desktop launch flows should call this before enabling painting controls.
+    pub fn inspect_recovery(path: impl AsRef<Path>) -> Result<RecoveryReport, SessionError> {
+        Self::recovery_report(path)
+    }
+
     pub fn history(path: impl AsRef<Path>) -> Result<Vec<SqliteRevision>, SessionError> {
         Ok(SqliteDocumentStore::open(path)?.revisions()?)
     }
@@ -431,6 +579,101 @@ impl HanaCreateSession {
         let mut store = SqliteDocumentStore::open(path)?;
         store.delete_revision(revision_id)?;
         Ok(())
+    }
+}
+
+fn persist_journal_transaction(
+    path: &Path,
+    document_id: [u8; 16],
+    revision: u64,
+    transaction: &Transaction,
+    objects: &DocumentObjectStore,
+) -> Result<i64, String> {
+    let payload = transaction.encode_journal().map_err(|error| error.to_string())?;
+    let mut dependencies = Vec::new();
+    for edit in transaction.edits() {
+        collect_edit_dependencies(edit, &mut dependencies);
+    }
+    let source = SessionObjectSource { objects: Arc::new(objects.clone()) };
+    let transaction_id = journal_transaction_id(&document_id, revision, &payload);
+    let mut store = SqliteDocumentStore::open(path).map_err(|error| error.to_string())?;
+    store
+        .append_journal_with_objects(transaction_id, revision, 1, &payload, &source, &dependencies)
+        .map_err(|error| error.to_string())
+}
+
+fn journal_transaction_id(document_id: &[u8; 16], revision: u64, payload: &[u8]) -> [u8; 16] {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(b"HanaCreate-edit-journal-v1");
+    hash.update(document_id);
+    hash.update(revision.to_le_bytes());
+    hash.update(payload);
+    let digest = hash.finalize();
+    let mut id = [0u8; 16];
+    for (target, source) in id.iter_mut().zip(digest.iter()) {
+        *target = *source;
+    }
+    id
+}
+
+fn collect_layer_object_ids(layer: &hanacreate_document::Layer, ids: &mut Vec<ContentId>) {
+    if let Some(mask) = &layer.mask {
+        ids.extend(mask.content.tiles.values().copied());
+    }
+    match &layer.content {
+        hanacreate_document::LayerContent::Raster(content) => ids.extend(content.tiles.values().copied()),
+        hanacreate_document::LayerContent::Vector(content) => ids.extend(content.scene),
+        hanacreate_document::LayerContent::StandardPaint(content) => {
+            for operation in &content.operations {
+                match operation.kind {
+                    hanacreate_document::StandardPaintOperationKind::ProceduralStroke { payload } => ids.push(payload),
+                    hanacreate_document::StandardPaintOperationKind::PixelEffect(effect) => {
+                        ids.push(effect.source_checkpoint);
+                        ids.push(effect.output_checkpoint);
+                    }
+                }
+            }
+            ids.extend(content.checkpoints.values().copied());
+            ids.extend(content.rasterization_boundaries.iter().map(|boundary| boundary.checkpoint));
+        }
+        hanacreate_document::LayerContent::Hybrid(content) => {
+            ids.extend(content.operations.iter().map(|operation| operation.object));
+            ids.extend(content.checkpoints.values().copied());
+            ids.extend(content.rasterization_boundaries.iter().map(|boundary| boundary.checkpoint));
+        }
+        hanacreate_document::LayerContent::Adjustment(content) => ids.push(content.parameters),
+        hanacreate_document::LayerContent::Group(group) => {
+            for child in &group.children {
+                collect_layer_object_ids(child, ids);
+            }
+        }
+    }
+}
+
+fn collect_edit_dependencies(edit: &Edit, ids: &mut Vec<ContentId>) {
+    match edit {
+        Edit::InsertLayer { layer, .. } => collect_layer_object_ids(layer, ids),
+        Edit::AppendOperation { operation, .. } | Edit::InsertOperation { operation, .. } => ids.push(operation.object),
+        Edit::AppendPaintOperation { operation, .. } | Edit::InsertPaintOperation { operation, .. } => {
+            match operation.kind {
+                hanacreate_document::StandardPaintOperationKind::ProceduralStroke { payload } => ids.push(payload),
+                hanacreate_document::StandardPaintOperationKind::PixelEffect(effect) => {
+                    ids.push(effect.source_checkpoint);
+                    ids.push(effect.output_checkpoint);
+                }
+            }
+        }
+        Edit::SetTile { content: Some(id), .. } | Edit::SetMaskTile { content: Some(id), .. } => ids.push(*id),
+        Edit::SetExtent { .. }
+        | Edit::RemoveLayer { .. }
+        | Edit::SetVisibility { .. }
+        | Edit::SetOpacity { .. }
+        | Edit::SetBlendMode { .. }
+        | Edit::RemoveOperation { .. }
+        | Edit::RemovePaintOperation { .. }
+        | Edit::SetTile { content: None, .. }
+        | Edit::SetMaskTile { content: None, .. } => {}
     }
 }
 
@@ -465,7 +708,7 @@ mod tests {
         LayerContent, LayerId, LinearRgba16, Opacity, PixelFormat, RasterContent, Rational, StampShape,
         StandardPaintOperation, StandardPaintOperationKind, TileCoord,
     };
-    use hanacreate_engine::{CropRect, Edit};
+    use hanacreate_engine::{CropRect, Edit, StrokeId, StrokeTemplate};
 
     fn document() -> Document {
         Document {
@@ -530,6 +773,143 @@ mod tests {
             operation: StandardPaintOperation { kind: StandardPaintOperationKind::ProceduralStroke { payload } },
         });
         session.apply(transaction).expect("append Standard Paint stroke");
+    }
+
+    #[test]
+    fn persistent_apply_writes_dependency_and_transaction_before_mutation() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("journal-session.sqlite");
+        let mut session = HanaCreateSession::new(document()).expect("new session");
+        session.save_sqlite(&path, 1_000, None).expect("initial durable checkpoint");
+        append_stroke(&mut session);
+        let report = HanaCreateSession::recovery_report(&path).expect("recovery report");
+        assert_eq!(report.confidence, RecoveryConfidence::PendingEdits);
+        assert_eq!(report.pending_transactions, 1);
+        let store = SqliteDocumentStore::open(&path).expect("open journal store");
+        let entry = store.pending_journal_batch(0, 8).expect("read journal").remove(0);
+        let transaction = Transaction::decode_journal(&entry.payload).expect("decode transaction");
+        assert_eq!(transaction.edits().len(), 1);
+        let snapshot = session.render_snapshot();
+        let payload = match transaction.edits()[0].clone() {
+            Edit::AppendPaintOperation { operation, .. } => match operation.kind {
+                StandardPaintOperationKind::ProceduralStroke { payload } => payload,
+                _ => panic!("expected procedural stroke"),
+            },
+            _ => panic!("expected append paint operation"),
+        };
+        assert!(snapshot.objects.contains_key(payload.digest()));
+        let mut stored = Vec::new();
+        store.read_object_to(payload, &mut stored).expect("journal dependency is durable");
+        assert_eq!(stored.as_slice(), snapshot.objects[payload.digest()].as_ref());
+    }
+
+    #[test]
+    fn rejected_persistent_transaction_is_never_written_to_the_journal() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("rejected-journal-edit.sqlite");
+        let mut session = HanaCreateSession::new(document()).expect("new session");
+        session.save_sqlite(&path, 1_000, None).expect("initial checkpoint");
+        let mut invalid = Transaction::new();
+        invalid.push(Edit::SetVisibility { id: LayerId::from_bytes([0xEE; 16]), visible: false });
+        assert!(session.apply(invalid).is_err());
+        let report = HanaCreateSession::recovery_report(&path).expect("recovery report");
+        assert_eq!(report.confidence, RecoveryConfidence::Complete);
+        assert_eq!(report.pending_transactions, 0);
+        assert_eq!(session.document().revision, 0);
+    }
+
+    #[test]
+    fn opening_replays_pending_edits_and_keeps_them_durable_until_checkpoint() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("pending-open.sqlite");
+        let mut session = HanaCreateSession::new(document()).expect("new session");
+        session.save_sqlite(&path, 1_000, None).expect("initial checkpoint");
+        append_stroke(&mut session);
+        let expected = session.document().clone();
+        let mut reopened = HanaCreateSession::open_sqlite(&path).expect("replay pending edit");
+        assert_eq!(reopened.recovered_transactions(), 1);
+        assert_eq!(reopened.document(), &expected);
+        assert_eq!(HanaCreateSession::recovery_report(&path).expect("journal remains").pending_transactions, 1);
+        reopened.save_sqlite(&path, 2_000, Some("Recovered checkpoint")).expect("checkpoint replayed edit");
+        assert_eq!(HanaCreateSession::recovery_report(&path).expect("checkpoint report").pending_transactions, 0);
+    }
+
+    #[test]
+    fn persistent_crop_is_journaled_and_replays_without_losing_extent() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("persistent-crop.sqlite");
+        let mut session = HanaCreateSession::new(document()).expect("new session");
+        session.save_sqlite(&path, 1_000, None).expect("initial checkpoint");
+        session.crop(CropRect { x: 0, y: 0, width: 32, height: 32 }).expect("journal crop");
+        let expected = session.document().clone();
+        let reopened = HanaCreateSession::open_sqlite(&path).expect("replay crop");
+        assert_eq!(reopened.recovered_transactions(), 1);
+        assert_eq!(reopened.document(), &expected);
+    }
+
+    #[test]
+    fn persistent_undo_and_redo_are_journaled_and_replay_to_the_same_state() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("persistent-history.sqlite");
+        let mut session = HanaCreateSession::new(document()).expect("new session");
+        session.save_sqlite(&path, 1_000, None).expect("initial checkpoint");
+        append_stroke(&mut session);
+        session.undo().expect("journal undo");
+        assert_eq!(session.document().revision, 2);
+        session.redo().expect("journal redo");
+        assert_eq!(session.document().revision, 3);
+        let expected = session.document().clone();
+        let reopened = HanaCreateSession::open_sqlite(&path).expect("replay apply, undo and redo");
+        assert_eq!(reopened.recovered_transactions(), 3);
+        assert_eq!(reopened.document(), &expected);
+    }
+
+    #[test]
+    fn persistent_stylus_stroke_is_journaled_before_document_commit_and_replays() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("persistent-stylus.sqlite");
+        let mut session = HanaCreateSession::new(document()).expect("new session");
+        session.save_sqlite(&path, 1_000, None).expect("initial checkpoint");
+        let stroke = hanacreate_document::ProceduralStroke::decode_payload(&stroke_payload_at(18, 20))
+            .expect("decode test stroke");
+        let template = StrokeTemplate {
+            brush_id: stroke.brush_id,
+            brush_version: stroke.brush_version,
+            program: stroke.program,
+            base_diameter: stroke.base_diameter,
+            color: stroke.color,
+            blend_mode: stroke.blend_mode,
+            deterministic_seed: stroke.deterministic_seed,
+            transform: stroke.transform,
+        };
+        let sender = session.input_sender();
+        let id = StrokeId::from_bytes([0x31; 16]);
+        sender
+            .begin_stroke(id, LayerId::from_bytes([8; 16]), template, stroke.samples[0].clone())
+            .expect("begin stroke");
+        sender.end_stroke(id).expect("end stroke");
+        assert_eq!(session.process_input().expect("process durable stroke"), 2);
+        assert_eq!(HanaCreateSession::recovery_report(&path).expect("journal report").pending_transactions, 1);
+        let expected = session.document().clone();
+        let reopened = HanaCreateSession::open_sqlite(&path).expect("replay durable stylus stroke");
+        assert_eq!(reopened.recovered_transactions(), 1);
+        assert_eq!(reopened.document(), &expected);
+    }
+
+    #[test]
+    fn persistent_checkpoint_acknowledges_only_after_revision_commit() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("checkpoint-ack.sqlite");
+        let mut session = HanaCreateSession::new(document()).expect("new session");
+        session.save_sqlite(&path, 1_000, None).expect("initial checkpoint");
+        append_stroke(&mut session);
+        assert_eq!(HanaCreateSession::recovery_report(&path).expect("pending report").pending_transactions, 1);
+        session.save_sqlite(&path, 2_000, Some("Journal checkpoint")).expect("checkpoint and acknowledge");
+        let report = HanaCreateSession::recovery_report(&path).expect("clean report");
+        assert_eq!(report.confidence, RecoveryConfidence::Complete);
+        assert_eq!(report.pending_transactions, 0);
+        let reopened = HanaCreateSession::open_sqlite(&path).expect("open fully recovered session");
+        assert_eq!(reopened.document(), session.document());
     }
 
     #[test]

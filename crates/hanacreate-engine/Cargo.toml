@@ -10,6 +10,8 @@ description = "HanaCreate-owned document editing transactions and undo history"
 [dependencies]
 hanacreate-document = { path = "../hanacreate-document" }
 sha2 = "0.10.9"
+serde.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true
