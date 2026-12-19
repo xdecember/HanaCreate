@@ -40,18 +40,39 @@ pub struct Transaction {
 }
 
 /// The durable user intent represented by one journal entry. Undo and redo are commands, not
-/// ordinary inverse edits: replaying them as Apply would corrupt the user's undo/redo history.
+/// ordinary inverse edits. Stroke input is journaled as ordered begin/sample/end/cancel events so
+/// a restart can reconstruct an unfinished stroke without publishing a partial document edit.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum JournalCommand {
     Apply(Transaction),
     Undo(Transaction),
     Redo(Transaction),
+    StrokeBegin {
+        id: StrokeId,
+        layer: LayerId,
+        template: StrokeTemplate,
+        first_sample: hanacreate_document::StrokeSample,
+    },
+    StrokeSamples {
+        id: StrokeId,
+        first_sequence: u64,
+        samples: Vec<hanacreate_document::StrokeSample>,
+    },
+    StrokeEnd {
+        id: StrokeId,
+        transaction: Transaction,
+    },
+    StrokeCancel {
+        id: StrokeId,
+    },
 }
 
 impl JournalCommand {
-    pub fn transaction(&self) -> &Transaction {
+    pub fn edits(&self) -> &[Edit] {
         match self {
-            Self::Apply(transaction) | Self::Undo(transaction) | Self::Redo(transaction) => transaction,
+            Self::Apply(transaction) | Self::Undo(transaction) | Self::Redo(transaction) => transaction.edits(),
+            Self::StrokeEnd { transaction, .. } => transaction.edits(),
+            Self::StrokeBegin { .. } | Self::StrokeSamples { .. } | Self::StrokeCancel { .. } => &[],
         }
     }
 
@@ -61,7 +82,7 @@ impl JournalCommand {
             version: u16,
             command: &'a JournalCommand,
         }
-        serde_json::to_vec(&JournalRecord { version: 2, command: self })
+        serde_json::to_vec(&JournalRecord { version: 3, command: self })
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, serde_json::Error> {
@@ -71,8 +92,21 @@ impl JournalCommand {
             command: JournalCommand,
         }
         let record: JournalRecord = serde_json::from_slice(bytes)?;
-        if record.version != 2 {
+        if !matches!(record.version, 2..=3) {
             return Err(<serde_json::Error as serde::de::Error>::custom("unsupported journal command version"));
+        }
+        if record.version == 2
+            && matches!(
+                &record.command,
+                Self::StrokeBegin { .. }
+                    | Self::StrokeSamples { .. }
+                    | Self::StrokeEnd { .. }
+                    | Self::StrokeCancel { .. }
+            )
+        {
+            return Err(<serde_json::Error as serde::de::Error>::custom(
+                "active-stroke journal commands require version 3",
+            ));
         }
         Ok(record.command)
     }
@@ -404,7 +438,7 @@ fn validate_paint_payloads(document: &Document, objects: &DocumentObjectStore) -
     visit(&document.layers, objects)
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub struct StrokeId([u8; 16]);
 
 impl StrokeId {
@@ -413,7 +447,7 @@ impl StrokeId {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct StrokeTemplate {
     pub brush_id: hanacreate_document::BrushId,
     pub brush_version: u32,
@@ -1047,13 +1081,13 @@ impl DocumentSession {
         self.process_input_with_limit_and_commit(receiver, max_commands, |_, _, _| Ok(()))
     }
 
-    /// Runs the input actor while allowing the session to durably record a completed stroke
-    /// before the document transaction becomes visible. The hook runs only for committed edits.
+    /// Runs the input actor while allowing the session to durably record each accepted input
+    /// event before active-stroke state or the document transaction becomes visible.
     pub fn process_input_with_limit_and_commit(
         &mut self,
         receiver: &mut StrokeInputReceiver,
         max_commands: usize,
-        mut before_commit: impl FnMut(&Transaction, &DocumentObjectStore, u64) -> Result<(), String>,
+        mut before_commit: impl FnMut(&JournalCommand, &DocumentObjectStore, u64) -> Result<(), String>,
     ) -> Result<usize, EditError> {
         let mut processed = 0usize;
         while processed < max_commands {
@@ -1074,7 +1108,7 @@ impl DocumentSession {
     fn process_input_command(
         &mut self,
         command: StrokeInputCommand,
-        before_commit: &mut impl FnMut(&Transaction, &DocumentObjectStore, u64) -> Result<(), String>,
+        before_commit: &mut impl FnMut(&JournalCommand, &DocumentObjectStore, u64) -> Result<(), String>,
     ) -> Result<(), EditError> {
         match command {
             StrokeInputCommand::Begin { id, layer, template, first_sample } => {
@@ -1091,6 +1125,12 @@ impl DocumentSession {
                 if !matches!(target.content, LayerContent::StandardPaint(_)) {
                     return Err(EditError::StrokeLayerNotStandard(layer));
                 }
+                before_commit(
+                    &JournalCommand::StrokeBegin { id, layer, template: template.clone(), first_sample },
+                    &self.objects,
+                    self.document.revision.saturating_add(1),
+                )
+                .map_err(EditError::JournalCommit)?;
                 self.active_strokes.insert(
                     id,
                     ActiveStroke {
@@ -1115,6 +1155,7 @@ impl DocumentSession {
                         received,
                     });
                 }
+                let first_sequence = active.next_input_sequence;
                 let next_input_sequence = active
                     .next_input_sequence
                     .checked_add(u64::try_from(samples.len()).map_err(|_| EditError::InputSequenceExhausted(id))?)
@@ -1135,6 +1176,12 @@ impl DocumentSession {
                 {
                     return Err(EditError::InvalidStrokeSamples(id));
                 }
+                before_commit(
+                    &JournalCommand::StrokeSamples { id, first_sequence, samples: samples.clone() },
+                    &self.objects,
+                    self.document.revision.saturating_add(1),
+                )
+                .map_err(EditError::JournalCommit)?;
                 active.samples.extend(samples);
                 active.next_input_sequence = next_input_sequence;
                 self.render_revision = self.render_revision.saturating_add(1);
@@ -1155,9 +1202,17 @@ impl DocumentSession {
                 };
                 let mut transaction = Transaction::new();
                 transaction.push(Edit::AppendPaintOperation { id: active.layer, operation });
-                if let Err(message) =
-                    before_commit(&transaction, &self.objects, self.document.revision.saturating_add(1))
-                {
+                if let Err(error) = self.validate_transaction(&transaction) {
+                    if !object_preexisted && !self.document_references_object(payload) {
+                        Arc::make_mut(&mut self.objects).remove(payload.digest());
+                    }
+                    return Err(error);
+                }
+                if let Err(message) = before_commit(
+                    &JournalCommand::StrokeEnd { id, transaction: transaction.clone() },
+                    &self.objects,
+                    self.document.revision.saturating_add(1),
+                ) {
                     if !object_preexisted && !self.document_references_object(payload) {
                         Arc::make_mut(&mut self.objects).remove(payload.digest());
                     }
@@ -1172,13 +1227,48 @@ impl DocumentSession {
                 self.active_strokes.remove(&id);
             }
             StrokeInputCommand::Cancel { id } => {
-                if self.active_strokes.remove(&id).is_none() {
+                if !self.active_strokes.contains_key(&id) {
                     return Err(EditError::StrokeNotActive(id));
                 }
+                before_commit(
+                    &JournalCommand::StrokeCancel { id },
+                    &self.objects,
+                    self.document.revision.saturating_add(1),
+                )
+                .map_err(EditError::JournalCommit)?;
+                self.active_strokes.remove(&id);
                 self.render_revision = self.render_revision.saturating_add(1);
             }
         }
         Ok(())
+    }
+
+    /// Replays a durable active-stroke input event and verifies that it produces the exact
+    /// journaled transition. This is used only while reconstructing a session after restart.
+    pub fn replay_stroke_command(&mut self, expected: &JournalCommand) -> Result<(), EditError> {
+        let input = match expected {
+            JournalCommand::StrokeBegin { id, layer, template, first_sample } => StrokeInputCommand::Begin {
+                id: *id,
+                layer: *layer,
+                template: template.clone(),
+                first_sample: *first_sample,
+            },
+            JournalCommand::StrokeSamples { id, first_sequence, samples } => {
+                StrokeInputCommand::Samples { id: *id, first_sequence: Some(*first_sequence), samples: samples.clone() }
+            }
+            JournalCommand::StrokeEnd { id, .. } => StrokeInputCommand::End { id: *id },
+            JournalCommand::StrokeCancel { id } => StrokeInputCommand::Cancel { id: *id },
+            JournalCommand::Apply(_) | JournalCommand::Undo(_) | JournalCommand::Redo(_) => {
+                return Err(EditError::Serialization("journal command is not a stroke input event".into()));
+            }
+        };
+        self.process_input_command(input, &mut |actual, _, _| {
+            if actual == expected {
+                Ok(())
+            } else {
+                Err("replayed stroke event differs from its durable journal record".into())
+            }
+        })
     }
 
     fn document_references_object(&self, target: ContentId) -> bool {
@@ -1708,6 +1798,22 @@ mod tests {
         CanvasUnit, ColorProfile, DigestAlgorithm, DocumentId, Fixed, LinearRgba16, Rational, ResolutionCapability,
         StampShape, StrokeSample,
     };
+
+    #[test]
+    fn journal_command_decoder_keeps_version_two_compatibility_and_gates_stroke_events_to_v3() {
+        let legacy = br#"{"version":2,"command":{"Apply":{"edits":[]}}}"#;
+        assert_eq!(
+            JournalCommand::decode(legacy).expect("decode legacy v2 command"),
+            JournalCommand::Apply(Transaction::new())
+        );
+
+        let invalid_legacy = br#"{"version":2,"command":{"StrokeCancel":{"id":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}}}"#;
+        assert!(JournalCommand::decode(invalid_legacy).is_err());
+
+        let current = JournalCommand::StrokeCancel { id: StrokeId::from_bytes([1; 16]) };
+        let encoded = current.encode().expect("encode v3 command");
+        assert_eq!(JournalCommand::decode(&encoded).expect("decode v3 command"), current);
+    }
 
     fn rational(numerator: u64, denominator: u64) -> Rational {
         Rational::new(numerator, denominator).expect("valid rational")

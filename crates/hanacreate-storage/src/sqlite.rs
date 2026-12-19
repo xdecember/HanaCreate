@@ -484,9 +484,10 @@ impl SqliteDocumentStore {
         Ok(Self { connection })
     }
 
-    /// Appends an edit transaction and all of its newly referenced content objects in one
-    /// SQLite transaction. The journal receipt is not visible until every dependency is hashed
-    /// and durable, so recovery can never observe an edit whose payload was not committed.
+    /// Appends one durable edit or input command and all of its newly referenced content objects
+    /// in one SQLite transaction. Several ordered input commands may target the same next
+    /// document revision while a stroke is active; sequence is the event order. The journal
+    /// receipt is not visible until every dependency is hashed and durable.
     pub fn append_journal_with_objects(
         &mut self,
         transaction_id: [u8; 16],
@@ -529,9 +530,9 @@ impl SqliteDocumentStore {
             "SELECT r.document_revision FROM store_meta m JOIN revisions r ON r.id=m.value WHERE m.key='current_revision'",
             [], |row| row.get(0),
         ).optional()?;
-        if latest_journal.into_iter().chain(checkpoint).max().is_some_and(|latest| revision <= latest) {
+        if latest_journal.into_iter().chain(checkpoint).max().is_some_and(|latest| revision < latest) {
             return Err(StorageError::Manifest(
-                "journal document revisions must increase beyond the latest durable revision".into(),
+                "journal document revisions must not precede the latest accepted revision".into(),
             ));
         }
         let mut streamed = 0u64;
@@ -724,8 +725,8 @@ impl SqliteDocumentStore {
         Ok(SqliteSaveReport { revision_id, objects_inserted: inserted, objects_reused: reused, streamed_bytes })
     }
 
-    /// Durably appends an accepted transaction before its caller acknowledges it. Repeating
-    /// the same transaction ID and bytes is idempotent; reusing an ID for different content fails.
+    /// Durably appends an accepted journal command before its caller acknowledges it. Repeating
+    /// the same command ID and bytes is idempotent; reusing an ID for different content fails.
     pub fn append_journal(
         &mut self,
         transaction_id: [u8; 16],
@@ -765,9 +766,9 @@ impl SqliteDocumentStore {
             )
             .optional()?;
         let latest_revision = latest_journal_revision.into_iter().chain(checkpoint_revision).max();
-        if latest_revision.is_some_and(|latest| revision <= latest) {
+        if latest_revision.is_some_and(|latest| revision < latest) {
             return Err(StorageError::Manifest(
-                "journal document revisions must increase beyond the latest durable revision".into(),
+                "journal document revisions must not precede the latest accepted revision".into(),
             ));
         }
         transaction.execute(
@@ -1713,33 +1714,41 @@ mod tests {
         assert!(store.append_journal([1; 16], 1, 1, b"different").is_err());
         assert!(store.append_journal([1; 16], 2, 1, b"edit-one").is_err());
         let second = store.append_journal([2; 16], 2, 1, b"edit-two").expect("append second");
+        // Several durable input events can target the same next document revision while a
+        // stylus stroke is in progress. Sequence, not document revision, orders those events.
+        let third = store.append_journal([3; 16], 2, 1, b"edit-three").expect("append same-revision event");
         let progress = store.durability_progress().expect("durability progress");
         assert_eq!(progress.latest_accepted_revision, Some(2));
         assert_eq!(progress.latest_durable_revision, None);
         assert_eq!(progress.oldest_undurable_revision, Some(1));
-        assert_eq!(progress.pending_transactions, 2);
-        assert_eq!(progress.pending_journal_bytes, u64::try_from(b"edit-one".len() + b"edit-two".len()).unwrap());
+        assert_eq!(progress.pending_transactions, 3);
+        assert_eq!(
+            progress.pending_journal_bytes,
+            u64::try_from(b"edit-one".len() + b"edit-two".len() + b"edit-three".len()).unwrap()
+        );
         assert_eq!(progress.oldest_pending_sequence, Some(first));
-        assert_eq!(progress.newest_pending_sequence, Some(second));
-        assert_eq!(progress.estimated_journal_write_ns(8), Some(2_000_000_000));
+        assert_eq!(progress.newest_pending_sequence, Some(third));
+        assert_eq!(progress.estimated_journal_write_ns(8), Some(3_250_000_000));
         assert_eq!(progress.estimated_journal_write_ns(0), None);
-        assert!(store.append_journal([3; 16], 2, 1, b"stale-order").is_err());
-        assert!(second > first);
+        assert!(store.append_journal([4; 16], 1, 1, b"stale-order").is_err());
+        assert!(second > first && third > second);
         let pending = store.pending_journal().expect("read pending journal");
-        assert_eq!(pending.len(), 2);
+        assert_eq!(pending.len(), 3);
         assert_eq!(pending[0].transaction_id, [1; 16]);
         assert_eq!(pending[1].transaction_id, [2; 16]);
+        assert_eq!(pending[2].transaction_id, [3; 16]);
 
         let document = document(1, "Checkpoint");
         let source = MemoryObjects(BTreeMap::new());
         store.save(&document, &source, 10, None).expect("publish checkpoint");
         assert_eq!(store.append_journal([1; 16], 1, 1, b"edit-one").expect("retry after checkpoint"), first);
         let pending = store.pending_journal().expect("save does not implicitly retire journal entries");
-        assert_eq!(pending.len(), 2);
+        assert_eq!(pending.len(), 3);
         assert_eq!(store.acknowledge_journal_checkpoint(first, 1).expect("acknowledge replayed edit"), 1);
         let pending = store.pending_journal().expect("read journal after explicit acknowledgement");
-        assert_eq!(pending.len(), 1);
+        assert_eq!(pending.len(), 2);
         assert_eq!(pending[0].transaction_id, [2; 16]);
+        assert_eq!(pending[1].transaction_id, [3; 16]);
     }
 
     #[test]

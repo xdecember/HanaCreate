@@ -103,7 +103,7 @@ impl HanaCreateSession {
         self.engine.document()
     }
 
-    /// Number of durable edit-journal transactions replayed while opening this session.
+    /// Number of durable edit-journal entries replayed while opening this session.
     pub fn recovered_transactions(&self) -> u64 {
         self.recovered_transactions
     }
@@ -130,14 +130,8 @@ impl HanaCreateSession {
         let processed = self.engine.process_input_with_limit_and_commit(
             &mut self.input_receiver,
             max_commands,
-            |transaction, objects, revision| {
-                committed_sequence = persist_journal_transaction(
-                    &path,
-                    document_id,
-                    revision,
-                    &JournalCommand::Apply(transaction.clone()),
-                    objects,
-                )?;
+            |command, objects, revision| {
+                committed_sequence = persist_journal_command(&path, document_id, revision, command, objects)?;
                 Ok(())
             },
         )?;
@@ -161,7 +155,7 @@ impl HanaCreateSession {
         let document_id = *self.engine.document().id.as_bytes();
         let mut committed_sequence = self.journal_sequence;
         self.engine.crop_with_commit(rect, |transaction, objects, revision| {
-            committed_sequence = persist_journal_transaction(
+            committed_sequence = persist_journal_command(
                 &path,
                 document_id,
                 revision,
@@ -189,7 +183,7 @@ impl HanaCreateSession {
             // invalid edit could survive a process crash even though the live engine rejected it.
             self.engine.validate_transaction(&transaction)?;
 
-            self.journal_sequence = persist_journal_transaction(
+            self.journal_sequence = persist_journal_command(
                 path,
                 *self.engine.document().id.as_bytes(),
                 self.engine.document().revision.saturating_add(1),
@@ -207,7 +201,7 @@ impl HanaCreateSession {
             let transaction =
                 self.engine.pending_undo_transaction().ok_or(hanacreate_engine::EditError::HistoryEmpty)?;
             self.engine.validate_transaction(&transaction)?;
-            self.journal_sequence = persist_journal_transaction(
+            self.journal_sequence = persist_journal_command(
                 path,
                 *self.engine.document().id.as_bytes(),
                 self.engine.document().revision.saturating_add(1),
@@ -225,7 +219,7 @@ impl HanaCreateSession {
             let transaction =
                 self.engine.pending_redo_transaction().ok_or(hanacreate_engine::EditError::HistoryEmpty)?;
             self.engine.validate_transaction(&transaction)?;
-            self.journal_sequence = persist_journal_transaction(
+            self.journal_sequence = persist_journal_command(
                 path,
                 *self.engine.document().id.as_bytes(),
                 self.engine.document().revision.saturating_add(1),
@@ -527,7 +521,7 @@ impl HanaCreateSession {
                 break;
             }
             for entry in entries {
-                if !matches!(entry.payload_version, 1 | 2)
+                if !matches!(entry.payload_version, 1..=3)
                     || entry.document_revision != session.document().revision.saturating_add(1)
                 {
                     return Err(SessionError::RecoveryRequired(report));
@@ -566,6 +560,12 @@ impl HanaCreateSession {
                             return Err(SessionError::RecoveryRequired(report));
                         }
                         session.engine.redo()?;
+                    }
+                    stroke @ (JournalCommand::StrokeBegin { .. }
+                    | JournalCommand::StrokeSamples { .. }
+                    | JournalCommand::StrokeEnd { .. }
+                    | JournalCommand::StrokeCancel { .. }) => {
+                        session.engine.replay_stroke_command(&stroke)?;
                     }
                 }
                 after_sequence = entry.sequence;
@@ -643,7 +643,7 @@ impl HanaCreateSession {
     }
 }
 
-fn persist_journal_transaction(
+fn persist_journal_command(
     path: &Path,
     document_id: [u8; 16],
     revision: u64,
@@ -652,14 +652,14 @@ fn persist_journal_transaction(
 ) -> Result<i64, String> {
     let payload = command.encode().map_err(|error| error.to_string())?;
     let mut dependencies = Vec::new();
-    for edit in command.transaction().edits() {
+    for edit in command.edits() {
         collect_edit_dependencies(edit, &mut dependencies);
     }
     let source = SessionObjectSource { objects };
     let transaction_id = journal_transaction_id(&document_id, revision, &payload);
     let mut store = SqliteDocumentStore::open(path).map_err(|error| error.to_string())?;
     store
-        .append_journal_with_objects(transaction_id, revision, 2, &payload, &source, &dependencies)
+        .append_journal_with_objects(transaction_id, revision, 3, &payload, &source, &dependencies)
         .map_err(|error| error.to_string())
 }
 
@@ -852,7 +852,7 @@ mod tests {
         assert_eq!(report.pending_transactions, 1);
         let store = SqliteDocumentStore::open(&path).expect("open journal store");
         let entry = store.pending_journal_batch(0, 8).expect("read journal").remove(0);
-        assert_eq!(entry.payload_version, 2);
+        assert_eq!(entry.payload_version, 3);
         let JournalCommand::Apply(transaction) =
             JournalCommand::decode(&entry.payload).expect("decode journal command")
         else {
@@ -972,11 +972,89 @@ mod tests {
         sender.begin_stroke(id, LayerId::from_bytes([8; 16]), template, stroke.samples[0]).expect("begin stroke");
         sender.end_stroke(id).expect("end stroke");
         assert_eq!(session.process_input().expect("process durable stroke"), 2);
-        assert_eq!(HanaCreateSession::recovery_report(&path).expect("journal report").pending_transactions, 1);
+        assert_eq!(HanaCreateSession::recovery_report(&path).expect("journal report").pending_transactions, 2);
         let expected = session.document().clone();
         let reopened = HanaCreateSession::open_sqlite(&path).expect("replay durable stylus stroke");
-        assert_eq!(reopened.recovered_transactions(), 1);
+        assert_eq!(reopened.recovered_transactions(), 2);
         assert_eq!(reopened.document(), &expected);
+    }
+
+    #[test]
+    fn interrupted_active_stroke_is_recovered_and_can_be_completed_after_restart() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("interrupted-stroke.sqlite");
+        let mut session = HanaCreateSession::new(document()).expect("new session");
+        session.save_sqlite(&path, 1_000, None).expect("initial checkpoint");
+        let stroke = hanacreate_document::ProceduralStroke::decode_payload(&stroke_payload_at(18, 20))
+            .expect("decode test stroke");
+        let template = StrokeTemplate {
+            brush_id: stroke.brush_id,
+            brush_version: stroke.brush_version,
+            program: stroke.program,
+            base_diameter: stroke.base_diameter,
+            color: stroke.color,
+            blend_mode: stroke.blend_mode,
+            deterministic_seed: stroke.deterministic_seed,
+            transform: stroke.transform,
+        };
+        let id = StrokeId::from_bytes([0x42; 16]);
+        let sender = session.input_sender();
+        sender.begin_stroke(id, LayerId::from_bytes([8; 16]), template, stroke.samples[0]).expect("begin stroke");
+        let mut second_sample = stroke.samples[0];
+        second_sample.x = hanacreate_document::Fixed::from_integer(20).expect("second sample x");
+        second_sample.timestamp_ns = 2;
+        sender.append_sequenced_samples(id, 1, vec![second_sample]).expect("append samples");
+        assert_eq!(session.process_input().expect("journal active stroke"), 2);
+        assert_eq!(session.document().revision, 0, "unfinished input does not publish a document edit");
+        assert_eq!(HanaCreateSession::recovery_report(&path).expect("pending report").pending_transactions, 2);
+
+        let mut reopened = HanaCreateSession::open_sqlite(&path).expect("recover unfinished stroke");
+        assert_eq!(reopened.recovered_transactions(), 2);
+        let active = reopened.render_snapshot().active_strokes;
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].id, id);
+        assert_eq!(active[0].stroke.samples, vec![stroke.samples[0], second_sample]);
+
+        let resumed = reopened.input_sender();
+        resumed.end_stroke(id).expect("finish recovered stroke");
+        assert_eq!(reopened.process_input().expect("commit recovered stroke"), 1);
+        assert_eq!(reopened.document().revision, 1);
+        assert!(reopened.document().layers[0].content != session.document().layers[0].content);
+        reopened.save_sqlite(&path, 2_000, Some("Recovered stroke")).expect("checkpoint recovered stroke");
+        let final_open = HanaCreateSession::open_sqlite(&path).expect("reopen completed stroke");
+        assert_eq!(final_open.document(), reopened.document());
+        assert!(final_open.render_snapshot().active_strokes.is_empty());
+    }
+
+    #[test]
+    fn cancelled_active_stroke_does_not_reappear_after_restart() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("cancelled-stroke.sqlite");
+        let mut session = HanaCreateSession::new(document()).expect("new session");
+        session.save_sqlite(&path, 1_000, None).expect("initial checkpoint");
+        let stroke = hanacreate_document::ProceduralStroke::decode_payload(&stroke_payload_at(18, 20))
+            .expect("decode test stroke");
+        let template = StrokeTemplate {
+            brush_id: stroke.brush_id,
+            brush_version: stroke.brush_version,
+            program: stroke.program,
+            base_diameter: stroke.base_diameter,
+            color: stroke.color,
+            blend_mode: stroke.blend_mode,
+            deterministic_seed: stroke.deterministic_seed,
+            transform: stroke.transform,
+        };
+        let id = StrokeId::from_bytes([0x43; 16]);
+        let sender = session.input_sender();
+        sender.begin_stroke(id, LayerId::from_bytes([8; 16]), template, stroke.samples[0]).expect("begin stroke");
+        sender.cancel_stroke(id).expect("cancel stroke");
+        assert_eq!(session.process_input().expect("journal cancellation"), 2);
+        assert!(session.render_snapshot().active_strokes.is_empty());
+
+        let reopened = HanaCreateSession::open_sqlite(&path).expect("replay cancelled stroke");
+        assert_eq!(reopened.recovered_transactions(), 2);
+        assert!(reopened.render_snapshot().active_strokes.is_empty());
+        assert_eq!(reopened.document(), session.document());
     }
 
     #[test]
