@@ -13,6 +13,14 @@ const SCHEMA_VERSION: i64 = 1;
 const COPY_BUFFER_BYTES: usize = 64 * 1024;
 const MAX_SQLITE_BLOB_BYTES: u64 = 1_000_000_000;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SaveBoundary {
+    Objects,
+    Revision,
+    Ownership,
+    CurrentPointer,
+}
+
 /// Supplies immutable object bytes without requiring the storage layer to materialize them.
 pub trait StreamObjectSource {
     fn object_len(&self, id: ContentId) -> Result<u64, StorageError>;
@@ -336,6 +344,17 @@ impl SqliteDocumentStore {
         saved_at_unix_ms: u64,
         label: Option<&str>,
     ) -> Result<SqliteSaveReport, StorageError> {
+        self.save_with_hook(document, source, saved_at_unix_ms, label, |_| Ok(()))
+    }
+
+    fn save_with_hook(
+        &mut self,
+        document: &Document,
+        source: &dyn StreamObjectSource,
+        saved_at_unix_ms: u64,
+        label: Option<&str>,
+        mut at_boundary: impl FnMut(SaveBoundary) -> Result<(), StorageError>,
+    ) -> Result<SqliteSaveReport, StorageError> {
         document.validate()?;
         let mut object_ids = std::collections::BTreeSet::new();
         collect_content_digests(document, &mut object_ids)?;
@@ -395,6 +414,7 @@ impl SqliteDocumentStore {
             streamed_bytes = streamed_bytes.saturating_add(written);
             object_bytes = object_bytes.saturating_add(written);
         }
+        at_boundary(SaveBoundary::Objects)?;
         let parent_document_revision = match parent_id {
             Some(id) => transaction
                 .query_row("SELECT document_revision FROM revisions WHERE id=?1", params![id], |row| {
@@ -423,6 +443,7 @@ impl SqliteDocumentStore {
             params![parent_id, document_revision, saved_at, label, json, object_bytes_sql],
         )?;
         let revision_id = transaction.last_insert_rowid();
+        at_boundary(SaveBoundary::Revision)?;
         {
             let mut statement =
                 transaction.prepare("INSERT INTO revision_objects(revision_id, object_id) VALUES(?1, ?2)")?;
@@ -430,11 +451,13 @@ impl SqliteDocumentStore {
                 statement.execute(params![revision_id, digest.as_slice()])?;
             }
         }
+        at_boundary(SaveBoundary::Ownership)?;
         transaction.execute(
             "INSERT INTO store_meta(key, value) VALUES('current_revision', ?1)
              ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             params![revision_id],
         )?;
+        at_boundary(SaveBoundary::CurrentPointer)?;
         // Journal retirement is deliberately explicit. Storage cannot infer that an arbitrary
         // snapshot actually contains every journal operation merely from its revision number.
         transaction.commit()?;
@@ -1242,6 +1265,117 @@ mod tests {
         let mut read_back = Vec::new();
         store.read_object_to(id, &mut read_back).expect("read object");
         assert_eq!(read_back, bytes);
+    }
+
+    #[test]
+    fn injected_save_failures_at_each_publication_boundary_preserve_previous_revision() {
+        let boundaries =
+            [SaveBoundary::Objects, SaveBoundary::Revision, SaveBoundary::Ownership, SaveBoundary::CurrentPointer];
+        for boundary in boundaries {
+            let mut store = SqliteDocumentStore::open_in_memory().expect("open store");
+            let initial = document(1, "Committed");
+            let empty = MemoryObjects(BTreeMap::new());
+            store.save(&initial, &empty, 1, None).expect("save initial revision");
+
+            let payload = format!("object for {boundary:?}").into_bytes();
+            let id = ContentId::new(DigestAlgorithm::Sha256, Sha256::digest(&payload).into());
+            let source = MemoryObjects(BTreeMap::from([(*id.digest(), payload)]));
+            let mut candidate = document(2, "Uncommitted");
+            candidate.color_profile = hanacreate_document::ColorProfile::Icc(id);
+
+            let result = store.save_with_hook(&candidate, &source, 2, None, |current| {
+                if current == boundary {
+                    return Err(StorageError::Io(std::io::Error::other("injected crash boundary")));
+                }
+                Ok(())
+            });
+            assert!(result.is_err(), "failure at {boundary:?} must abort the save");
+            let current = store.current().expect("read current revision").expect("previous revision remains");
+            assert_eq!(current.document, initial, "failure at {boundary:?} must not publish candidate");
+            assert_eq!(
+                store.revisions().expect("list revisions").len(),
+                1,
+                "failure at {boundary:?} must roll back revision rows"
+            );
+            assert_eq!(
+                store.metrics().expect("metrics").unique_objects,
+                0,
+                "failure at {boundary:?} must roll back new objects"
+            );
+        }
+    }
+
+    #[test]
+    fn sqlite_process_crash_at_each_save_boundary_keeps_previous_revision() {
+        const CHILD_PATH: &str = "HANACREATE_SQLITE_CRASH_TEST_PATH";
+        const CHILD_BOUNDARY: &str = "HANACREATE_SQLITE_CRASH_TEST_BOUNDARY";
+        let boundaries =
+            [SaveBoundary::Objects, SaveBoundary::Revision, SaveBoundary::Ownership, SaveBoundary::CurrentPointer];
+
+        if let (Ok(path), Ok(target)) = (std::env::var(CHILD_PATH), std::env::var(CHILD_BOUNDARY)) {
+            let mut store = SqliteDocumentStore::open(path).expect("child opens store");
+            let payload = format!("process-crash-object-{target}").into_bytes();
+            let id = ContentId::new(DigestAlgorithm::Sha256, Sha256::digest(&payload).into());
+            let source = MemoryObjects(BTreeMap::from([(*id.digest(), payload)]));
+            let mut candidate = document(2, "Candidate");
+            candidate.color_profile = ColorProfile::Icc(id);
+            let _ = store.save_with_hook(&candidate, &source, 2, None, |boundary| {
+                if format!("{boundary:?}") == target {
+                    // Do not unwind or run destructors: the parent must observe SQLite recovery
+                    // after the operating system closes the child's open file descriptors.
+                    std::process::abort();
+                }
+                Ok(())
+            });
+            panic!("child did not reach requested save boundary {target}");
+        }
+
+        for boundary in boundaries {
+            let path = std::env::temp_dir()
+                .join(format!("hanacreate-sqlite-crash-{}-{boundary:?}.sqlite", std::process::id()));
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+            let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+            {
+                let mut store = SqliteDocumentStore::open(&path).expect("open parent store");
+                let initial = document(1, "Committed");
+                store.save(&initial, &MemoryObjects(BTreeMap::new()), 1, None).expect("save initial revision");
+            }
+
+            let status = std::process::Command::new(std::env::current_exe().expect("test executable"))
+                .arg("--exact")
+                .arg("sqlite::tests::sqlite_process_crash_at_each_save_boundary_keeps_previous_revision")
+                .arg("--nocapture")
+                .env(CHILD_PATH, &path)
+                .env(CHILD_BOUNDARY, format!("{boundary:?}"))
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .expect("run crash-injection child");
+            assert!(!status.success(), "child must terminate abruptly at {boundary:?}");
+
+            let store = SqliteDocumentStore::open(&path).expect("reopen after process crash");
+            let current = store.current().expect("recover current pointer").expect("previous revision remains");
+            assert_eq!(
+                current.document,
+                document(1, "Committed"),
+                "crash at {boundary:?} must preserve previous revision"
+            );
+            assert_eq!(
+                store.revisions().expect("list revisions").len(),
+                1,
+                "crash at {boundary:?} must not publish revision rows"
+            );
+            assert_eq!(
+                store.metrics().expect("metrics").unique_objects,
+                0,
+                "crash at {boundary:?} must not leak unowned objects"
+            );
+            drop(store);
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+            let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+        }
     }
 
     #[test]
