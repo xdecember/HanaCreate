@@ -2,12 +2,14 @@
 //! committed atomically. Large objects can be streamed directly into SQLite incremental BLOB I/O.
 
 use super::{StorageError, collect_content_digests};
-use hanacreate_document::{ContentId, DigestAlgorithm, Document};
+use hanacreate_document::{ContentId, ContentObjectProvider, DigestAlgorithm, Document};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{Read, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 const SCHEMA_VERSION: i64 = 1;
 const COPY_BUFFER_BYTES: usize = 64 * 1024;
@@ -140,6 +142,264 @@ pub struct RecoveryReport {
 
 pub struct SqliteDocumentStore {
     connection: Connection,
+}
+
+fn read_object_row_to(
+    connection: &Connection,
+    id: ContentId,
+    row_id: i64,
+    expected_length: i64,
+    output: &mut dyn Write,
+) -> Result<u64, StorageError> {
+    let mut blob = connection.blob_open("main", "objects", "payload", row_id, true)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; COPY_BUFFER_BYTES];
+    let mut copied = 0u64;
+    loop {
+        let read = blob.read(&mut buffer).map_err(StorageError::Io)?;
+        if read == 0 {
+            break;
+        }
+        let chunk = buffer.get(..read).ok_or_else(|| {
+            StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "SQLite returned an invalid BLOB read length",
+            ))
+        })?;
+        hasher.update(chunk);
+        output.write_all(chunk).map_err(StorageError::Io)?;
+        copied = copied.saturating_add(read as u64);
+    }
+    let actual: [u8; 32] = hasher.finalize().into();
+    if actual != *id.digest() {
+        return Err(StorageError::DigestMismatch(id));
+    }
+    let expected = u64::try_from(expected_length).unwrap_or(0);
+    if copied != expected {
+        return Err(StorageError::StreamLengthMismatch { expected, written: copied });
+    }
+    Ok(copied)
+}
+
+/// A revision-scoped, on-demand object source. It verifies ownership and SHA-256 on every
+/// cache miss, then retains only a bounded FIFO working set. The SQLite connection is serialized
+/// behind a mutex; callers can share the provider between render and document workers.
+pub struct SqliteRevisionObjectProvider {
+    store: Mutex<SqliteDocumentStore>,
+    revision_ids: Mutex<BTreeSet<i64>>,
+    max_cache_bytes: AtomicU64,
+    cache: Mutex<RevisionObjectCache>,
+}
+
+#[derive(Default)]
+struct RevisionObjectCache {
+    objects: BTreeMap<[u8; 32], Arc<[u8]>>,
+    order: VecDeque<[u8; 32]>,
+    bytes: u64,
+    loads: u64,
+}
+
+impl SqliteRevisionObjectProvider {
+    pub fn open(path: impl AsRef<Path>, revision_id: i64, max_cache_bytes: u64) -> Result<Self, StorageError> {
+        let store = SqliteDocumentStore::open(path)?;
+        let exists: bool = store.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM revisions WHERE id=?1)",
+            params![revision_id],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Err(StorageError::Manifest(format!("revision {revision_id} does not exist")));
+        }
+        Ok(Self {
+            store: Mutex::new(store),
+            revision_ids: Mutex::new(BTreeSet::from([revision_id])),
+            max_cache_bytes: AtomicU64::new(max_cache_bytes),
+            cache: Mutex::new(RevisionObjectCache::default()),
+        })
+    }
+
+    /// Adds a committed generation as another ownership root for this live session. Keeping
+    /// both roots lets snapshots and the active document resolve shared objects across saves.
+    pub fn add_revision(&self, revision_id: i64) -> Result<(), StorageError> {
+        let store =
+            self.store.lock().map_err(|_| StorageError::Manifest("SQLite object provider lock is poisoned".into()))?;
+        let exists: bool = store.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM revisions WHERE id=?1)",
+            params![revision_id],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Err(StorageError::Manifest(format!(
+                "revision {revision_id} does not exist in the provider database"
+            )));
+        }
+        self.revision_ids
+            .lock()
+            .map_err(|_| StorageError::Manifest("revision ownership lock is poisoned".into()))?
+            .insert(revision_id);
+        Ok(())
+    }
+
+    fn owned_revisions(&self) -> Result<Vec<i64>, String> {
+        self.revision_ids
+            .lock()
+            .map(|revisions| revisions.iter().copied().collect())
+            .map_err(|_| "revision ownership lock is poisoned".to_owned())
+    }
+
+    /// Reconciles cache residency with a newly measured memory budget.
+    pub fn set_cache_budget(&self, max_cache_bytes: u64) {
+        self.max_cache_bytes.store(max_cache_bytes, Ordering::Relaxed);
+        let mut cache = match self.cache.lock() {
+            Ok(cache) => cache,
+            Err(poisoned) => {
+                let mut cache = poisoned.into_inner();
+                cache.objects.clear();
+                cache.order.clear();
+                cache.bytes = 0;
+                cache
+            }
+        };
+        while cache.bytes > max_cache_bytes {
+            let Some(oldest) = cache.order.pop_front() else {
+                break;
+            };
+            if let Some(evicted) = cache.objects.remove(&oldest) {
+                cache.bytes = cache.bytes.saturating_sub(u64::try_from(evicted.len()).unwrap_or(u64::MAX));
+            }
+        }
+    }
+
+    /// Number of cached objects, retained bytes, and cache misses served from SQLite.
+    pub fn cache_stats(&self) -> Result<(usize, u64, u64), StorageError> {
+        let cache = self.cache.lock().map_err(|_| StorageError::Manifest("object cache lock is poisoned".into()))?;
+        Ok((cache.objects.len(), cache.bytes, cache.loads))
+    }
+}
+
+impl ContentObjectProvider for SqliteRevisionObjectProvider {
+    fn contains_object(&self, id: ContentId) -> Result<bool, String> {
+        if id.algorithm() != DigestAlgorithm::Sha256 {
+            return Err(format!("unsupported content digest: {:?}", id.algorithm()));
+        }
+        let revisions = self.owned_revisions()?;
+        let store = self.store.lock().map_err(|_| "SQLite object provider lock is poisoned".to_owned())?;
+        for revision_id in revisions {
+            let owned: bool = store
+                .connection
+                .query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM revision_objects ro
+                        JOIN objects o ON o.object_id=ro.object_id
+                        WHERE ro.revision_id=?1 AND ro.object_id=?2
+                    )",
+                    params![revision_id, id.digest().as_slice()],
+                    |row| row.get(0),
+                )
+                .map_err(|error| error.to_string())?;
+            if owned {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn object_len(&self, id: ContentId) -> Result<Option<u64>, String> {
+        if id.algorithm() != DigestAlgorithm::Sha256 {
+            return Err(format!("unsupported content digest: {:?}", id.algorithm()));
+        }
+        let revisions = self.owned_revisions()?;
+        let store = self.store.lock().map_err(|_| "SQLite object provider lock is poisoned".to_owned())?;
+        for revision_id in revisions {
+            let length: Option<i64> = store
+                .connection
+                .query_row(
+                    "SELECT o.byte_length
+                     FROM revision_objects ro
+                     JOIN objects o ON o.object_id=ro.object_id
+                     WHERE ro.revision_id=?1 AND ro.object_id=?2",
+                    params![revision_id, id.digest().as_slice()],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|error| error.to_string())?;
+            if let Some(length) = length {
+                return u64::try_from(length).map(Some).map_err(|_| "SQLite object length is negative".to_owned());
+            }
+        }
+        Ok(None)
+    }
+
+    fn write_object(&self, id: ContentId, output: &mut dyn Write) -> Result<Option<u64>, String> {
+        if id.algorithm() != DigestAlgorithm::Sha256 {
+            return Err(format!("unsupported content digest: {:?}", id.algorithm()));
+        }
+        let revisions = self.owned_revisions()?;
+        let store = self.store.lock().map_err(|_| "SQLite object provider lock is poisoned".to_owned())?;
+        for revision_id in revisions {
+            match store.read_revision_object_to(revision_id, id, output) {
+                Ok(length) => return Ok(Some(length)),
+                Err(StorageError::MissingObject(_)) => {}
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+        Ok(None)
+    }
+
+    fn load_object(&self, id: ContentId) -> Result<Option<Arc<[u8]>>, String> {
+        if id.algorithm() != DigestAlgorithm::Sha256 {
+            return Err(format!("unsupported content digest: {:?}", id.algorithm()));
+        }
+        {
+            let cache = self.cache.lock().map_err(|_| "object cache lock is poisoned".to_owned())?;
+            if let Some(bytes) = cache.objects.get(id.digest()) {
+                return Ok(Some(Arc::clone(bytes)));
+            }
+        }
+        let revisions = self.owned_revisions()?;
+        let mut bytes = Vec::new();
+        {
+            let store = self.store.lock().map_err(|_| "SQLite object provider lock is poisoned".to_owned())?;
+            let mut found = false;
+            for revision_id in revisions {
+                match store.read_revision_object_to(revision_id, id, &mut bytes) {
+                    Ok(_) => {
+                        found = true;
+                        break;
+                    }
+                    Err(StorageError::MissingObject(_)) => {}
+                    Err(error) => return Err(error.to_string()),
+                }
+            }
+            if !found {
+                return Ok(None);
+            }
+        }
+        let bytes: Arc<[u8]> = Arc::from(bytes);
+        let length = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        let mut cache = self.cache.lock().map_err(|_| "object cache lock is poisoned".to_owned())?;
+        cache.loads = cache.loads.saturating_add(1);
+        // Another worker may have filled this key while SQLite was being read. Reuse its
+        // resident Arc rather than double-counting bytes or inserting duplicate FIFO entries.
+        if let Some(existing) = cache.objects.get(id.digest()) {
+            return Ok(Some(Arc::clone(existing)));
+        }
+        let max_cache_bytes = self.max_cache_bytes.load(Ordering::Relaxed);
+        if length <= max_cache_bytes {
+            while cache.bytes.saturating_add(length) > max_cache_bytes {
+                let Some(oldest) = cache.order.pop_front() else {
+                    break;
+                };
+                if let Some(evicted) = cache.objects.remove(&oldest) {
+                    cache.bytes = cache.bytes.saturating_sub(u64::try_from(evicted.len()).unwrap_or(u64::MAX));
+                }
+            }
+            cache.bytes = cache.bytes.saturating_add(length);
+            cache.order.push_back(*id.digest());
+            cache.objects.insert(*id.digest(), Arc::clone(&bytes));
+        }
+        Ok(Some(bytes))
+    }
 }
 
 impl SqliteDocumentStore {
@@ -844,21 +1104,29 @@ impl SqliteDocumentStore {
         id: ContentId,
         output: &mut dyn Write,
     ) -> Result<u64, StorageError> {
-        let owned: bool = self.connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM revision_objects WHERE revision_id=?1 AND object_id=?2)",
-            params![revision_id, id.digest().as_slice()],
-            |row| row.get(0),
-        )?;
-        if !owned {
-            return Err(StorageError::MissingObject(id));
+        if id.algorithm() != DigestAlgorithm::Sha256 {
+            return Err(StorageError::UnsupportedDigest(id.algorithm()));
         }
-        self.read_object_to(id, output)
+        let transaction = self.connection.unchecked_transaction()?;
+        let object: Option<(i64, i64)> = transaction
+            .query_row(
+                "SELECT o.row_id, o.byte_length
+                 FROM revision_objects ro
+                 JOIN objects o ON o.object_id=ro.object_id
+                 WHERE ro.revision_id=?1 AND ro.object_id=?2",
+                params![revision_id, id.digest().as_slice()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let (row_id, expected_length) = object.ok_or(StorageError::MissingObject(id))?;
+        let copied = read_object_row_to(&transaction, id, row_id, expected_length, output)?;
+        transaction.commit()?;
+        Ok(copied)
     }
 
-    /// Reads and verifies every immutable object referenced by a revision. The returned map is
-    /// suitable for small-document engine sessions. Large-document runtimes should enumerate
-    /// `revision_object_ids_batch` and stream selected payloads with `read_revision_object_to`;
-    /// the current engine/session still materializes this map and has not adopted that provider.
+    /// Reads and verifies every immutable object referenced by a revision into a map.
+    /// This compatibility helper is intended for small-document callers; persistent sessions use
+    /// `SqliteRevisionObjectProvider` to resolve revision-owned objects on demand.
     pub fn read_revision_objects(
         &self,
         revision_id: i64,
@@ -994,36 +1262,7 @@ impl SqliteDocumentStore {
             )
             .optional()?;
         let (row_id, expected_length) = object.ok_or(StorageError::MissingObject(id))?;
-        let mut blob = self.connection.blob_open("main", "objects", "payload", row_id, true)?;
-        let mut hasher = Sha256::new();
-        let mut buffer = [0u8; COPY_BUFFER_BYTES];
-        let mut copied = 0u64;
-        loop {
-            let read = blob.read(&mut buffer).map_err(StorageError::Io)?;
-            if read == 0 {
-                break;
-            }
-            let chunk = buffer.get(..read).ok_or_else(|| {
-                StorageError::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "SQLite returned an invalid BLOB read length",
-                ))
-            })?;
-            hasher.update(chunk);
-            output.write_all(chunk).map_err(StorageError::Io)?;
-            copied = copied.saturating_add(read as u64);
-        }
-        let actual: [u8; 32] = hasher.finalize().into();
-        if actual != *id.digest() {
-            return Err(StorageError::DigestMismatch(id));
-        }
-        if copied != u64::try_from(expected_length).unwrap_or(0) {
-            return Err(StorageError::StreamLengthMismatch {
-                expected: u64::try_from(expected_length).unwrap_or(0),
-                written: copied,
-            });
-        }
-        Ok(copied)
+        read_object_row_to(&self.connection, id, row_id, expected_length, output)
     }
 
     pub fn metrics(&self) -> Result<SqliteMetrics, StorageError> {
@@ -1573,6 +1812,44 @@ mod tests {
         assert!(
             matches!(store.read_revision_object_to(revision.revision_id, second_id, &mut Vec::new()), Err(StorageError::MissingObject(id)) if id == second_id)
         );
+    }
+
+    #[test]
+    fn revision_provider_loads_on_demand_and_keeps_a_bounded_verified_cache() {
+        let path = std::env::temp_dir().join(format!("hanacreate-lazy-provider-{}.sqlite", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+        let bytes = b"content-addressed payload loaded only when requested".to_vec();
+        let id = ContentId::new(DigestAlgorithm::Sha256, Sha256::digest(&bytes).into());
+        let revision_id = {
+            let mut store = SqliteDocumentStore::open(&path).expect("open store");
+            let source = MemoryObjects(BTreeMap::from([(*id.digest(), bytes.clone())]));
+            let mut doc = document(1, "Lazy provider");
+            doc.color_profile = ColorProfile::Icc(id);
+            store.save(&doc, &source, 1, None).expect("save revision").revision_id
+        };
+        let provider = SqliteRevisionObjectProvider::open(&path, revision_id, 64).expect("open provider");
+        assert_eq!(provider.cache_stats().expect("empty cache"), (0, 0, 0));
+        assert_eq!(provider.object_len(id).expect("metadata length"), Some(bytes.len() as u64));
+        let mut streamed = Vec::new();
+        assert_eq!(provider.write_object(id, &mut streamed).expect("stream object"), Some(bytes.len() as u64));
+        assert_eq!(streamed, bytes);
+        assert_eq!(provider.cache_stats().expect("metadata and streaming do not populate cache"), (0, 0, 0));
+        assert_eq!(provider.load_object(id).expect("lazy load").as_deref(), Some(bytes.as_slice()));
+        assert_eq!(provider.cache_stats().expect("one cached object"), (1, bytes.len() as u64, 1));
+        assert_eq!(provider.load_object(id).expect("cache hit").as_deref(), Some(bytes.as_slice()));
+        assert_eq!(provider.cache_stats().expect("cache hit does not reload"), (1, bytes.len() as u64, 1));
+        provider.set_cache_budget(0);
+        assert_eq!(provider.cache_stats().expect("cache evicted"), (0, 0, 1));
+        assert_eq!(provider.load_object(id).expect("reload after eviction").as_deref(), Some(bytes.as_slice()));
+        assert_eq!(provider.cache_stats().expect("zero budget does not retain object"), (0, 0, 2));
+        let missing = ContentId::new(DigestAlgorithm::Sha256, [0xA5; 32]);
+        assert!(provider.load_object(missing).expect("missing object lookup").is_none());
+        drop(provider);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
     }
 
     #[test]

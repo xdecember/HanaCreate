@@ -5,9 +5,9 @@
 //! state and content IDs through separate adapters.
 
 use hanacreate_document::{
-    BlendMode, CanvasExtent, ContentId, DigestAlgorithm, Document, DocumentError, HybridContent, Layer, LayerContent,
-    LayerId, Opacity, OperationRef, PixelFormat, RasterContent, Rational, StandardPaintContent, StandardPaintOperation,
-    StandardPaintOperationKind, TileCoord,
+    BlendMode, CanvasExtent, ContentId, ContentObjectProvider, DigestAlgorithm, Document, DocumentError, HybridContent,
+    Layer, LayerContent, LayerId, Opacity, OperationRef, PixelFormat, RasterContent, Rational, StandardPaintContent,
+    StandardPaintOperation, StandardPaintOperationKind, TileCoord,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -151,6 +151,7 @@ pub enum EditError {
     CropAllocationFailed(usize),
     CropUnsupportedContent(LayerId),
     JournalCommit(String),
+    ObjectProvider(String),
 }
 
 impl fmt::Display for EditError {
@@ -198,6 +199,7 @@ impl fmt::Display for EditError {
                 "layer {id:?} contains content that the current crop operation cannot transform losslessly"
             ),
             Self::JournalCommit(message) => write!(formatter, "could not durably journal stroke: {message}"),
+            Self::ObjectProvider(message) => write!(formatter, "could not load document content object: {message}"),
         }
     }
 }
@@ -210,14 +212,159 @@ impl From<DocumentError> for EditError {
     }
 }
 
-pub type DocumentObjectStore = BTreeMap<[u8; 32], Arc<[u8]>>;
+#[derive(Clone, Default)]
+pub struct DocumentObjectStore {
+    resident: BTreeMap<[u8; 32], Arc<[u8]>>,
+    provider: Option<Arc<dyn ContentObjectProvider>>,
+}
 
-fn validate_paint_payloads(document: &Document, objects: &DocumentObjectStore) -> Result<(), EditError> {
-    fn require_object(id: ContentId, objects: &DocumentObjectStore) -> Result<Arc<[u8]>, EditError> {
+impl fmt::Debug for DocumentObjectStore {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("DocumentObjectStore")
+            .field("resident_objects", &self.resident.len())
+            .field("has_provider", &self.provider.is_some())
+            .finish()
+    }
+}
+
+impl DocumentObjectStore {
+    fn from_map(resident: BTreeMap<[u8; 32], Arc<[u8]>>) -> Self {
+        Self { resident, provider: None }
+    }
+
+    pub fn with_provider(provider: Arc<dyn ContentObjectProvider>) -> Self {
+        Self { resident: BTreeMap::new(), provider: Some(provider) }
+    }
+
+    pub fn get_object(&self, id: ContentId) -> Result<Option<Arc<[u8]>>, EditError> {
         if id.algorithm() != DigestAlgorithm::Sha256 {
             return Err(EditError::UnsupportedContentDigest(id));
         }
-        objects.get(id.digest()).cloned().ok_or(EditError::MissingContentObject(id))
+        if let Some(bytes) = self.resident.get(id.digest()) {
+            return Ok(Some(Arc::clone(bytes)));
+        }
+        self.provider.as_ref().map_or(Ok(None), |provider| provider.load_object(id).map_err(EditError::ObjectProvider))
+    }
+
+    pub fn contains_object(&self, id: ContentId) -> Result<bool, EditError> {
+        if id.algorithm() != DigestAlgorithm::Sha256 {
+            return Err(EditError::UnsupportedContentDigest(id));
+        }
+        if self.resident.contains_key(id.digest()) {
+            return Ok(true);
+        }
+        self.provider
+            .as_ref()
+            .map_or(Ok(false), |provider| provider.contains_object(id).map_err(EditError::ObjectProvider))
+    }
+
+    pub fn object_len(&self, id: ContentId) -> Result<Option<u64>, EditError> {
+        if id.algorithm() != DigestAlgorithm::Sha256 {
+            return Err(EditError::UnsupportedContentDigest(id));
+        }
+        if let Some(bytes) = self.resident.get(id.digest()) {
+            return Ok(Some(u64::try_from(bytes.len()).unwrap_or(u64::MAX)));
+        }
+        self.provider.as_ref().map_or(Ok(None), |provider| provider.object_len(id).map_err(EditError::ObjectProvider))
+    }
+
+    pub fn write_object(&self, id: ContentId, output: &mut dyn std::io::Write) -> Result<Option<u64>, EditError> {
+        if id.algorithm() != DigestAlgorithm::Sha256 {
+            return Err(EditError::UnsupportedContentDigest(id));
+        }
+        if let Some(bytes) = self.resident.get(id.digest()) {
+            output.write_all(bytes).map_err(|error| EditError::ObjectProvider(error.to_string()))?;
+            return Ok(Some(u64::try_from(bytes.len()).unwrap_or(u64::MAX)));
+        }
+        self.provider
+            .as_ref()
+            .map_or(Ok(None), |provider| provider.write_object(id, output).map_err(EditError::ObjectProvider))
+    }
+
+    fn is_lazy(&self) -> bool {
+        self.provider.is_some()
+    }
+
+    fn insert(&mut self, digest: [u8; 32], bytes: Arc<[u8]>) {
+        self.resident.entry(digest).or_insert(bytes);
+    }
+
+    fn remove(&mut self, digest: &[u8; 32]) -> Option<Arc<[u8]>> {
+        self.resident.remove(digest)
+    }
+
+    /// Number of locally resident payloads; provider-backed objects are not materialized here.
+    pub fn len(&self) -> usize {
+        self.resident.len()
+    }
+
+    /// Whether this store has no locally resident payloads, regardless of provider ownership.
+    pub fn is_empty(&self) -> bool {
+        self.resident.is_empty()
+    }
+}
+
+impl ContentObjectProvider for DocumentObjectStore {
+    fn contains_object(&self, id: ContentId) -> Result<bool, String> {
+        DocumentObjectStore::contains_object(self, id).map_err(|error| error.to_string())
+    }
+
+    fn object_len(&self, id: ContentId) -> Result<Option<u64>, String> {
+        DocumentObjectStore::object_len(self, id).map_err(|error| error.to_string())
+    }
+
+    fn write_object(&self, id: ContentId, output: &mut dyn std::io::Write) -> Result<Option<u64>, String> {
+        DocumentObjectStore::write_object(self, id, output).map_err(|error| error.to_string())
+    }
+
+    fn load_object(&self, id: ContentId) -> Result<Option<Arc<[u8]>>, String> {
+        self.get_object(id).map_err(|error| error.to_string())
+    }
+}
+
+fn validate_paint_payload_references(document: &Document, objects: &DocumentObjectStore) -> Result<(), EditError> {
+    fn require_object(id: ContentId, objects: &DocumentObjectStore) -> Result<(), EditError> {
+        if objects.contains_object(id)? { Ok(()) } else { Err(EditError::MissingContentObject(id)) }
+    }
+
+    fn visit(layers: &[Layer], objects: &DocumentObjectStore) -> Result<(), EditError> {
+        for layer in layers {
+            match &layer.content {
+                LayerContent::StandardPaint(content) => {
+                    for operation in &content.operations {
+                        match &operation.kind {
+                            hanacreate_document::StandardPaintOperationKind::ProceduralStroke { payload } => {
+                                if !objects.contains_object(*payload)? {
+                                    return Err(EditError::MissingPaintPayload(*payload));
+                                }
+                            }
+                            hanacreate_document::StandardPaintOperationKind::PixelEffect(effect) => {
+                                require_object(effect.source_checkpoint, objects)?;
+                                require_object(effect.output_checkpoint, objects)?;
+                            }
+                        }
+                    }
+                    for id in content.checkpoints.values() {
+                        require_object(*id, objects)?;
+                    }
+                    for boundary in &content.rasterization_boundaries {
+                        require_object(boundary.checkpoint, objects)?;
+                    }
+                }
+                LayerContent::Group(group) => visit(&group.children, objects)?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    visit(&document.layers, objects)
+}
+
+fn validate_paint_payloads(document: &Document, objects: &DocumentObjectStore) -> Result<(), EditError> {
+    fn require_object(id: ContentId, objects: &DocumentObjectStore) -> Result<Arc<[u8]>, EditError> {
+        objects.get_object(id)?.ok_or(EditError::MissingContentObject(id))
     }
 
     fn visit(layers: &[Layer], objects: &DocumentObjectStore) -> Result<(), EditError> {
@@ -231,8 +378,8 @@ fn validate_paint_payloads(document: &Document, objects: &DocumentObjectStore) -
                                     return Err(EditError::UnsupportedContentDigest(*payload));
                                 }
                                 let bytes =
-                                    objects.get(payload.digest()).ok_or(EditError::MissingPaintPayload(*payload))?;
-                                hanacreate_document::ProceduralStroke::decode_payload(bytes)
+                                    objects.get_object(*payload)?.ok_or(EditError::MissingPaintPayload(*payload))?;
+                                hanacreate_document::ProceduralStroke::decode_payload(&bytes)
                                     .map_err(|_| EditError::InvalidPaintPayload(*payload))?;
                             }
                             hanacreate_document::StandardPaintOperationKind::PixelEffect(effect) => {
@@ -612,7 +759,7 @@ fn crop_streamed_tiles(
                     if id.algorithm() != DigestAlgorithm::Sha256 {
                         return Err(EditError::UnsupportedContentDigest(id));
                     }
-                    let bytes = objects.get(id.digest()).ok_or(EditError::MissingContentObject(id))?;
+                    let bytes = objects.get_object(id)?.ok_or(EditError::MissingContentObject(id))?;
                     let expected = usize::try_from(u64::from(tile_size) * u64::from(tile_size))
                         .map_err(|_| EditError::InvalidCropRect)?
                         .checked_mul(bytes_per_pixel)
@@ -652,7 +799,7 @@ fn crop_streamed_tiles(
                     if id.algorithm() != DigestAlgorithm::Sha256 {
                         return Err(EditError::UnsupportedContentDigest(id));
                     }
-                    let source = objects.get(id.digest()).ok_or(EditError::MissingContentObject(id))?;
+                    let source = objects.get_object(id)?.ok_or(EditError::MissingContentObject(id))?;
                     let source_left = u32::try_from(coordinate.x).map_err(|_| EditError::InvalidCropRect)? * tile_size;
                     let source_top = u32::try_from(coordinate.y).map_err(|_| EditError::InvalidCropRect)? * tile_size;
                     let source_width = (canvas_width - source_left).min(tile_size);
@@ -692,7 +839,7 @@ fn crop_streamed_tiles(
             if output.iter().any(|byte| *byte != 0) {
                 let digest: [u8; 32] = Sha256::digest(&output).into();
                 let id = ContentId::new(DigestAlgorithm::Sha256, digest);
-                prepared_objects.entry(*id.digest()).or_insert_with(|| Arc::<[u8]>::from(output));
+                prepared_objects.insert(*id.digest(), Arc::<[u8]>::from(output));
                 cropped.insert(
                     TileCoord {
                         x: i32::try_from(output_x).map_err(|_| EditError::InvalidCropRect)?,
@@ -767,7 +914,7 @@ fn crop_aligned_tiles(
         if content_id.algorithm() != DigestAlgorithm::Sha256 {
             return Err(EditError::UnsupportedContentDigest(*content_id));
         }
-        let bytes = objects.get(content_id.digest()).ok_or(EditError::MissingContentObject(*content_id))?;
+        let bytes = objects.get_object(*content_id)?.ok_or(EditError::MissingContentObject(*content_id))?;
         let bytes_per_pixel = match content.pixel_format {
             PixelFormat::Rgba8Linear => 4u64,
             PixelFormat::Rgba16FloatLinear => 8u64,
@@ -814,14 +961,30 @@ impl DocumentSession {
             }
             shared_objects.insert(digest, Arc::<[u8]>::from(bytes));
         }
-        let shared_objects = Arc::new(shared_objects);
-        validate_paint_payloads(&document, &shared_objects)?;
+        Self::new_with_object_store(document, DocumentObjectStore::from_map(shared_objects))
+    }
+
+    pub fn new_with_provider<P>(document: Document, provider: Arc<P>) -> Result<Self, EditError>
+    where
+        P: ContentObjectProvider + 'static,
+    {
+        let provider: Arc<dyn ContentObjectProvider> = provider;
+        Self::new_with_object_store(document, DocumentObjectStore::with_provider(provider))
+    }
+
+    fn new_with_object_store(document: Document, objects: DocumentObjectStore) -> Result<Self, EditError> {
+        document.validate()?;
+        if objects.is_lazy() {
+            validate_paint_payload_references(&document, &objects)?;
+        } else {
+            validate_paint_payloads(&document, &objects)?;
+        }
         Ok(Self {
             document: Arc::new(document),
             undo: Vec::new(),
             redo: Vec::new(),
             active_strokes: HashMap::new(),
-            objects: shared_objects,
+            objects: Arc::new(objects),
             next_stroke_order: 0,
             render_revision: 0,
         })
@@ -829,15 +992,12 @@ impl DocumentSession {
 
     pub fn insert_object(&mut self, bytes: Vec<u8>) -> ContentId {
         let digest: [u8; 32] = Sha256::digest(&bytes).into();
-        Arc::make_mut(&mut self.objects).entry(digest).or_insert_with(|| Arc::<[u8]>::from(bytes));
+        Arc::make_mut(&mut self.objects).insert(digest, Arc::<[u8]>::from(bytes));
         ContentId::new(DigestAlgorithm::Sha256, digest)
     }
 
-    pub fn object_bytes(&self, id: ContentId) -> Option<Arc<[u8]>> {
-        if id.algorithm() != DigestAlgorithm::Sha256 {
-            return None;
-        }
-        self.objects.get(id.digest()).cloned()
+    pub fn object_bytes(&self, id: ContentId) -> Result<Option<Arc<[u8]>>, EditError> {
+        self.objects.get_object(id)
     }
 
     pub fn objects(&self) -> Arc<DocumentObjectStore> {
@@ -988,7 +1148,7 @@ impl DocumentSession {
                     hanacreate_document::DigestAlgorithm::Sha256,
                     Sha256::digest(&stroke_bytes).into(),
                 );
-                let object_preexisted = self.objects.contains_key(payload.digest());
+                let object_preexisted = DocumentObjectStore::contains_object(self.objects.as_ref(), payload)?;
                 self.insert_object(stroke_bytes);
                 let operation = StandardPaintOperation {
                     kind: hanacreate_document::StandardPaintOperationKind::ProceduralStroke { payload },
@@ -1152,8 +1312,8 @@ impl DocumentSession {
                             if payload.algorithm() != DigestAlgorithm::Sha256 {
                                 return Err(EditError::UnsupportedContentDigest(payload));
                             }
-                            let bytes = objects.get(payload.digest()).ok_or(EditError::MissingPaintPayload(payload))?;
-                            let mut stroke = hanacreate_document::ProceduralStroke::decode_payload(bytes)
+                            let bytes = objects.get_object(payload)?.ok_or(EditError::MissingPaintPayload(payload))?;
+                            let mut stroke = hanacreate_document::ProceduralStroke::decode_payload(&bytes)
                                 .map_err(|_| EditError::InvalidPaintPayload(payload))?;
                             stroke.transform.tx = hanacreate_document::Fixed::from_raw(
                                 stroke.transform.tx.raw().checked_sub(offset_x).ok_or(EditError::InvalidCropRect)?,
@@ -1230,7 +1390,7 @@ impl DocumentSession {
         let previous_objects = Arc::clone(&self.objects);
         for bytes in replacements {
             let digest: [u8; 32] = Sha256::digest(&bytes).into();
-            prepared_objects.entry(digest).or_insert_with(|| Arc::<[u8]>::from(bytes));
+            prepared_objects.insert(digest, Arc::<[u8]>::from(bytes));
         }
         self.objects = Arc::new(prepared_objects);
         let transaction = Transaction { edits };
@@ -1753,7 +1913,7 @@ mod tests {
         else {
             panic!("expected Standard Paint payload reference");
         };
-        let stored_bytes = session.object_bytes(*payload).expect("stroke payload stored");
+        let stored_bytes = session.object_bytes(*payload).expect("object provider").expect("stroke payload stored");
         let stored_stroke =
             hanacreate_document::ProceduralStroke::decode_payload(&stored_bytes).expect("decode stored stroke");
         assert_eq!(stored_stroke, preview.active_strokes[0].stroke);
@@ -1837,7 +1997,7 @@ mod tests {
         input.end_stroke(stroke_id).expect("enqueue end");
         assert_eq!(session.process_input(&mut receiver), Err(EditError::LayerNotFound(layer_id(1))));
         assert_eq!(session.objects.len(), objects_before);
-        assert!(session.object_bytes(payload).is_some());
+        assert!(session.object_bytes(payload).expect("object provider").is_some());
     }
 
     #[test]
@@ -1869,7 +2029,7 @@ mod tests {
         else {
             panic!("expected procedural stroke");
         };
-        let bytes = session.object_bytes(*payload).expect("retained stroke object");
+        let bytes = session.object_bytes(*payload).expect("object provider").expect("retained stroke object");
         let stroke = hanacreate_document::ProceduralStroke::decode_payload(&bytes).expect("decode stroke");
         assert_eq!(stroke.samples, vec![sample(0, 1), sample(10, 2), sample(20, 3)]);
     }
@@ -2020,7 +2180,7 @@ mod tests {
         else {
             panic!("expected procedural payload");
         };
-        let bytes = session.object_bytes(cropped_payload).expect("cropped payload retained");
+        let bytes = session.object_bytes(cropped_payload).expect("object provider").expect("cropped payload retained");
         let cropped = hanacreate_document::ProceduralStroke::decode_payload(&bytes).expect("decode cropped stroke");
         assert_eq!(cropped.transform.tx.raw(), -10 * hanacreate_document::Fixed::SCALE);
         assert_eq!(cropped.transform.ty.raw(), -5 * hanacreate_document::Fixed::SCALE);
@@ -2072,7 +2232,7 @@ mod tests {
         else {
             panic!("expected procedural payload");
         };
-        let bytes = session.object_bytes(cropped_payload).expect("cropped payload");
+        let bytes = session.object_bytes(cropped_payload).expect("object provider").expect("cropped payload");
         let cropped = hanacreate_document::ProceduralStroke::decode_payload(&bytes).expect("decode");
         assert_eq!(cropped.transform.tx.raw(), -hanacreate_document::Fixed::SCALE);
         assert_eq!(cropped.transform.ty.raw(), -2 * hanacreate_document::Fixed::SCALE);
@@ -2175,7 +2335,7 @@ mod tests {
             panic!("expected raster content")
         };
         let cropped_id = raster.tiles[&TileCoord { x: 0, y: 0 }];
-        let cropped = session.object_bytes(cropped_id).expect("cropped tile payload");
+        let cropped = session.object_bytes(cropped_id).expect("object provider").expect("cropped tile payload");
         assert_eq!(cropped.len(), 100 * 100 * 4);
         assert_eq!(&cropped[..4], &[200, 200, 17, 255]);
         assert_eq!(&cropped[(56 * 100 + 56) * 4..(56 * 100 + 56) * 4 + 4], &[0, 0, 17, 255]);
@@ -2251,7 +2411,10 @@ mod tests {
         let LayerContent::Raster(raster) = &session.document().layers[0].content else {
             panic!("expected raster content")
         };
-        let output = session.object_bytes(raster.tiles[&TileCoord { x: 0, y: 0 }]).expect("cropped payload");
+        let output = session
+            .object_bytes(raster.tiles[&TileCoord { x: 0, y: 0 }])
+            .expect("object provider")
+            .expect("cropped payload");
         assert_eq!(output.len(), 10 * 10 * 8);
         assert_eq!(&output[..8], &[1, 1, 1, 2, 3, 4, 5, 6]);
         assert_eq!(&output[99 * 8..100 * 8], &[10, 10, 1, 2, 3, 4, 5, 6]);

@@ -13,8 +13,8 @@ use hanacreate_renderer::{
     standard_paint_tile_dependency,
 };
 use hanacreate_storage::{
-    RecoveryConfidence, RecoveryReport, SqliteDocumentStore, SqliteRevision, SqliteRevisionSummary, SqliteSaveReport,
-    StorageError, StreamObjectSource,
+    RecoveryConfidence, RecoveryReport, SqliteDocumentStore, SqliteRevision, SqliteRevisionObjectProvider,
+    SqliteRevisionSummary, SqliteSaveReport, StorageError, StreamObjectSource,
 };
 use std::collections::HashMap;
 use std::io::Write;
@@ -67,6 +67,7 @@ pub struct HanaCreateSession {
     journal_path: Option<std::path::PathBuf>,
     journal_sequence: i64,
     recovered_transactions: u64,
+    object_provider: Option<Arc<SqliteRevisionObjectProvider>>,
     input_sender: StrokeInputSender,
     input_receiver: StrokeInputReceiver,
     tile_residency: Mutex<TileResidency>,
@@ -93,6 +94,7 @@ impl HanaCreateSession {
             journal_path: None,
             journal_sequence: 0,
             recovered_transactions: 0,
+            object_provider: None,
             tile_residency: Mutex::new(TileResidency::default()),
         }
     }
@@ -253,19 +255,32 @@ impl HanaCreateSession {
     /// Supplies a platform memory sample. Successful pressure updates evict real decoded tile
     /// buffers from this session before returning; document objects and history are untouched.
     pub fn update_memory(&self, device: DeviceMemory) -> Result<MemoryBudgets, SessionError> {
-        let mut residency = self.tile_residency.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(manager) = residency.manager.as_mut() {
-            let evictions = manager.update_memory(device).map_err(SessionError::ResourceBudget)?;
-            for key in evictions.cpu_decoded {
-                residency.decoded_tiles.remove(&key);
+        let budgets = {
+            let mut residency = self.tile_residency.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(manager) = residency.manager.as_mut() {
+                let evictions = manager.update_memory(device).map_err(SessionError::ResourceBudget)?;
+                for key in evictions.cpu_decoded {
+                    residency.decoded_tiles.remove(&key);
+                }
+                evictions.budgets
+            } else {
+                let manager = RendererResourceManager::new(device).map_err(SessionError::ResourceBudget)?;
+                let budgets = manager.budgets();
+                residency.manager = Some(manager);
+                budgets
             }
-            Ok(evictions.budgets)
-        } else {
-            let manager = RendererResourceManager::new(device).map_err(SessionError::ResourceBudget)?;
-            let budgets = manager.budgets();
-            residency.manager = Some(manager);
-            Ok(budgets)
+        };
+        // Do not evict provider objects until the renderer has accepted the sample. Invalid or
+        // rejected telemetry must leave every residency pool unchanged.
+        if let Some(provider) = &self.object_provider {
+            provider.set_cache_budget(device.available_system_bytes / 16);
         }
+        Ok(budgets)
+    }
+
+    /// Returns the lazy content-provider cache size and load count, if this session is persistent.
+    pub fn object_cache_stats(&self) -> Result<Option<(usize, u64, u64)>, SessionError> {
+        self.object_provider.as_ref().map(|provider| provider.cache_stats()).transpose().map_err(SessionError::Storage)
     }
 
     /// Renders a tile and keeps its decoded RGBA16 bytes only when the shared resource manager
@@ -461,6 +476,11 @@ impl HanaCreateSession {
     ) -> Result<SqliteSaveReport, SessionError> {
         let snapshot = self.engine.render_snapshot();
         let report = Self::save_snapshot_sqlite(path.as_ref(), &snapshot, saved_at_unix_ms, label)?;
+        if self.journal_path.as_deref() == Some(path.as_ref())
+            && let Some(provider) = &self.object_provider
+        {
+            provider.add_revision(report.revision_id)?;
+        }
         self.journal_path = Some(path.as_ref().to_path_buf());
         Ok(report)
     }
@@ -494,8 +514,12 @@ impl HanaCreateSession {
         {
             return Err(SessionError::RecoveryRequired(report));
         }
-        let objects = store.read_revision_objects(revision.id)?;
-        let mut session = Self::new_with_objects(revision.document, objects)?;
+        // The engine checks revision ownership without loading payload bytes. Rendering resolves
+        // payloads on demand; saves stream them from SQLite without populating the render cache.
+        let provider = Arc::new(SqliteRevisionObjectProvider::open(&path, revision.id, 0)?);
+        let engine = DocumentSession::new_with_provider(revision.document, Arc::clone(&provider))?;
+        let mut session = Self::from_engine(engine);
+        session.object_provider = Some(provider);
         let mut after_sequence = 0i64;
         loop {
             let entries = store.pending_journal_batch(after_sequence, 128)?;
@@ -518,7 +542,7 @@ impl HanaCreateSession {
                         .map_err(|error| SessionError::JournalCodec(error.to_string()))?
                 };
                 for id in store.journal_object_ids(entry.sequence)? {
-                    if session.engine.object_bytes(id).is_none() {
+                    if session.engine.object_bytes(id)?.is_none() {
                         let mut bytes = Vec::new();
                         store.read_object_to(id, &mut bytes)?;
                         let inserted = session.engine.insert_object(bytes);
@@ -561,16 +585,17 @@ impl HanaCreateSession {
         revision_id: i64,
         saved_at_unix_ms: u64,
     ) -> Result<SqliteSaveReport, SessionError> {
-        let mut store = SqliteDocumentStore::open(path)?;
+        let mut store = SqliteDocumentStore::open(&path)?;
         let current = store.current()?.ok_or(SessionError::NoSavedRevision)?;
         let historical = store.revision(revision_id)?;
-        let objects = store.read_revision_objects(revision_id)?;
+        let provider = Arc::new(SqliteRevisionObjectProvider::open(path.as_ref(), revision_id, 0)?);
         let next_document_revision = current.document.revision.max(historical.document.revision).saturating_add(1);
         let mut restored_document = historical.document;
         restored_document.revision = next_document_revision;
         // Build and validate the replacement session before committing the restore revision.
-        let restored_engine = DocumentSession::new_with_objects(restored_document, objects)?;
+        let restored_engine = DocumentSession::new_with_provider(restored_document, Arc::clone(&provider))?;
         let report = store.restore(revision_id, saved_at_unix_ms)?;
+        provider.add_revision(report.revision_id)?;
         let committed = store.current()?.ok_or(SessionError::NoSavedRevision)?;
         if committed.document.revision != next_document_revision {
             return Err(SessionError::Storage(StorageError::Manifest(
@@ -578,6 +603,7 @@ impl HanaCreateSession {
             )));
         }
         self.engine = restored_engine;
+        self.object_provider = Some(provider);
         let (sender, receiver) = stroke_input_channel();
         self.input_sender = sender;
         self.input_receiver = receiver;
@@ -721,15 +747,19 @@ impl StreamObjectSource for SessionObjectSource<'_> {
         if id.algorithm() != DigestAlgorithm::Sha256 {
             return Err(StorageError::UnsupportedDigest(id.algorithm()));
         }
-        self.objects.get(id.digest()).map(|bytes| bytes.len() as u64).ok_or(StorageError::MissingObject(id))
+        hanacreate_document::ContentObjectProvider::object_len(self.objects, id)
+            .map_err(StorageError::Manifest)?
+            .ok_or(StorageError::MissingObject(id))
     }
 
     fn write_object(&self, id: ContentId, output: &mut dyn Write) -> Result<(), StorageError> {
         if id.algorithm() != DigestAlgorithm::Sha256 {
             return Err(StorageError::UnsupportedDigest(id.algorithm()));
         }
-        let bytes = self.objects.get(id.digest()).ok_or(StorageError::MissingObject(id))?;
-        output.write_all(bytes).map_err(StorageError::Io)
+        hanacreate_document::ContentObjectProvider::write_object(self.objects, id, output)
+            .map_err(StorageError::Manifest)?
+            .ok_or(StorageError::MissingObject(id))?;
+        Ok(())
     }
 }
 
@@ -837,10 +867,13 @@ mod tests {
             },
             _ => panic!("expected append paint operation"),
         };
-        assert!(snapshot.objects.contains_key(payload.digest()));
+        assert!(snapshot.objects.get_object(payload).expect("object provider").is_some());
         let mut stored = Vec::new();
         store.read_object_to(payload, &mut stored).expect("journal dependency is durable");
-        assert_eq!(stored.as_slice(), snapshot.objects[payload.digest()].as_ref());
+        assert_eq!(
+            stored.as_slice(),
+            snapshot.objects.get_object(payload).expect("object provider").expect("stored object").as_ref()
+        );
     }
 
     #[test]
@@ -936,9 +969,7 @@ mod tests {
         };
         let sender = session.input_sender();
         let id = StrokeId::from_bytes([0x31; 16]);
-        sender
-            .begin_stroke(id, LayerId::from_bytes([8; 16]), template, stroke.samples[0].clone())
-            .expect("begin stroke");
+        sender.begin_stroke(id, LayerId::from_bytes([8; 16]), template, stroke.samples[0]).expect("begin stroke");
         sender.end_stroke(id).expect("end stroke");
         assert_eq!(session.process_input().expect("process durable stroke"), 2);
         assert_eq!(HanaCreateSession::recovery_report(&path).expect("journal report").pending_transactions, 1);
@@ -972,10 +1003,27 @@ mod tests {
         append_stroke(&mut session);
         session.save_sqlite(&path, 1_000, Some("First paint")).expect("save revision");
 
-        let reopened = HanaCreateSession::open_sqlite(&path).expect("reopen native session");
+        let mut reopened = HanaCreateSession::open_sqlite(&path).expect("reopen native session");
         assert_eq!(reopened.document(), session.document());
         let snapshot = reopened.render_snapshot();
-        assert_eq!(snapshot.objects.len(), 1);
+        assert_eq!(snapshot.objects.len(), 0, "reopened revision payloads are not eagerly materialized");
+        assert_eq!(reopened.object_cache_stats().expect("object cache stats"), Some((0, 0, 0)));
+        let previous_revision = SqliteDocumentStore::open(&path)
+            .expect("open saved store")
+            .current()
+            .expect("read current revision")
+            .expect("current revision")
+            .id;
+        reopened.save_sqlite(&path, 1_100, Some("Streamed copy")).expect("save through lazy provider");
+        let mut store = SqliteDocumentStore::open(&path).expect("open saved store");
+        let current_revision = store.current().expect("read current revision").expect("current revision").id;
+        assert_ne!(previous_revision, current_revision);
+        store.delete_revision(previous_revision).expect("delete superseded revision");
+        assert_eq!(
+            reopened.object_cache_stats().expect("object cache stats"),
+            Some((0, 0, 0)),
+            "streaming a save must not materialize the payload in the render cache",
+        );
 
         let mut rows = 0u32;
         let mut saw_paint = false;
@@ -990,6 +1038,32 @@ mod tests {
             .expect("render native session");
         assert_eq!(rows, 64);
         assert!(saw_paint);
+        let (_, _, loads_without_cache) =
+            reopened.object_cache_stats().expect("object cache stats").expect("persistent provider");
+        assert!(loads_without_cache > 0, "rendering resolves payloads from SQLite on demand");
+
+        reopened
+            .update_memory(DeviceMemory {
+                total_system_bytes: 2 << 30,
+                available_system_bytes: 1 << 30,
+                gpu_memory_cap_bytes: Some(256 << 20),
+            })
+            .expect("admit object cache budget");
+        reopened.render_scanlines(64, 64, 64.0, 64.0, |_, _| Ok(())).expect("render with cache enabled");
+        let (cached_objects, cached_bytes, _) =
+            reopened.object_cache_stats().expect("object cache stats").expect("persistent provider");
+        assert!(cached_objects > 0 && cached_bytes > 0, "accepted memory budget retains the resolved payload");
+        let before_invalid_sample = reopened.object_cache_stats().expect("object cache stats");
+        assert!(
+            reopened
+                .update_memory(DeviceMemory {
+                    total_system_bytes: 0,
+                    available_system_bytes: 0,
+                    gpu_memory_cap_bytes: Some(0)
+                })
+                .is_err()
+        );
+        assert_eq!(reopened.object_cache_stats().expect("object cache stats"), before_invalid_sample);
     }
 
     #[test]
@@ -1054,7 +1128,8 @@ mod tests {
         };
         let cropped_id = raster.tiles[&TileCoord { x: 0, y: 0 }];
         let cropped_snapshot = session.render_snapshot();
-        let cropped_bytes = Arc::clone(cropped_snapshot.objects.get(cropped_id.digest()).expect("cropped tile object"));
+        let cropped_bytes =
+            cropped_snapshot.objects.get_object(cropped_id).expect("object provider").expect("cropped tile object");
         assert_eq!(cropped_bytes.len(), 32 * 32 * 4);
         assert_eq!(&cropped_bytes[..4], &[8, 8, 33, 255]);
 
@@ -1065,7 +1140,13 @@ mod tests {
         };
         assert_eq!(reopened_raster.tiles[&TileCoord { x: 0, y: 0 }], cropped_id);
         assert_eq!(
-            reopened.render_snapshot().objects.get(cropped_id.digest()).expect("reopened tile object").as_ref(),
+            reopened
+                .render_snapshot()
+                .objects
+                .get_object(cropped_id)
+                .expect("object provider")
+                .expect("reopened tile object")
+                .as_ref(),
             cropped_bytes.as_ref(),
         );
     }

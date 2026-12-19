@@ -5,9 +5,9 @@
 //! residency, and cache admission failure is a render fallback rather than a paint failure.
 
 use hanacreate_document::{
-    AffineTransform, BlendMode, BrushInput, BrushNodeKind, BrushProgram, BrushProgramError, ContentId, Fixed, Layer,
-    LayerContent, LinearRgba16, Opacity, ProceduralStroke, StampShape, StandardPaintContent,
-    StandardPaintOperationKind, StrokeSample, TileCoord,
+    AffineTransform, BlendMode, BrushInput, BrushNodeKind, BrushProgram, BrushProgramError, ContentId,
+    ContentObjectProvider, Fixed, Layer, LayerContent, LinearRgba16, Opacity, ProceduralStroke, StampShape,
+    StandardPaintContent, StandardPaintOperationKind, StrokeSample, TileCoord,
 };
 use sha2::{Digest, Sha256};
 use std::cmp::Reverse;
@@ -930,7 +930,7 @@ pub struct CpuTile {
     pub pixels: Vec<LinearRgba16>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CpuRenderError {
     InvalidTile,
     TileTooLarge,
@@ -942,6 +942,7 @@ pub enum CpuRenderError {
     InvalidStrokePayload(ContentId),
     PixelEffectRequiresRasterBackend(ContentId),
     UnsupportedLayerContent,
+    ObjectProvider(String),
 }
 
 impl std::fmt::Display for CpuRenderError {
@@ -1075,14 +1076,17 @@ pub fn render_procedural_stroke(stroke: &ProceduralStroke, tile: LogicalTileSpec
 /// Resolves content-addressed Standard Paint strokes from the immutable object store.
 pub fn resolve_standard_paint_strokes(
     content: &StandardPaintContent,
-    objects: &std::collections::BTreeMap<[u8; 32], std::sync::Arc<[u8]>>,
+    objects: &dyn ContentObjectProvider,
 ) -> Result<Vec<ProceduralStroke>, CpuRenderError> {
     let mut strokes = Vec::new();
     for operation in &content.operations {
         match &operation.kind {
             StandardPaintOperationKind::ProceduralStroke { payload } => {
-                let bytes = objects.get(payload.digest()).ok_or(CpuRenderError::MissingStrokePayload(*payload))?;
-                let stroke = ProceduralStroke::decode_payload(bytes)
+                let bytes = objects
+                    .load_object(*payload)
+                    .map_err(CpuRenderError::ObjectProvider)?
+                    .ok_or(CpuRenderError::MissingStrokePayload(*payload))?;
+                let stroke = ProceduralStroke::decode_payload(&bytes)
                     .map_err(|_| CpuRenderError::InvalidStrokePayload(*payload))?;
                 strokes.push(stroke);
             }
@@ -1100,7 +1104,7 @@ pub fn resolve_standard_paint_strokes(
 /// their spatial influence is not yet represented in the document contract.
 pub fn standard_paint_tile_dependency(
     layer: &Layer,
-    objects: &std::collections::BTreeMap<[u8; 32], std::sync::Arc<[u8]>>,
+    objects: &dyn ContentObjectProvider,
     tile: LogicalTileSpec,
 ) -> Result<[u8; 32], CpuRenderError> {
     if tile.width == 0
@@ -1131,8 +1135,11 @@ pub fn standard_paint_tile_dependency(
     for operation in &content.operations {
         match &operation.kind {
             StandardPaintOperationKind::ProceduralStroke { payload } => {
-                let bytes = objects.get(payload.digest()).ok_or(CpuRenderError::MissingStrokePayload(*payload))?;
-                let stroke = ProceduralStroke::decode_payload(bytes)
+                let bytes = objects
+                    .load_object(*payload)
+                    .map_err(CpuRenderError::ObjectProvider)?
+                    .ok_or(CpuRenderError::MissingStrokePayload(*payload))?;
+                let stroke = ProceduralStroke::decode_payload(&bytes)
                     .map_err(|_| CpuRenderError::InvalidStrokePayload(*payload))?;
                 if stroke_intersects_bounds(&stroke, min_x, min_y, max_x, max_y) {
                     hash.update([0u8]);
@@ -1191,7 +1198,7 @@ pub struct TileProvenanceReport {
 /// brush identity, version, seed and sample count alongside the dependency fingerprint.
 pub fn explain_standard_paint_tile(
     layer: &Layer,
-    objects: &std::collections::BTreeMap<[u8; 32], std::sync::Arc<[u8]>>,
+    objects: &dyn ContentObjectProvider,
     tile: LogicalTileSpec,
 ) -> Result<TileProvenanceReport, CpuRenderError> {
     let dependency = standard_paint_tile_dependency(layer, objects, tile)?;
@@ -1203,8 +1210,11 @@ pub fn explain_standard_paint_tile(
     for (operation_index, operation) in content.operations.iter().enumerate() {
         match &operation.kind {
             StandardPaintOperationKind::ProceduralStroke { payload } => {
-                let bytes = objects.get(payload.digest()).ok_or(CpuRenderError::MissingStrokePayload(*payload))?;
-                let stroke = ProceduralStroke::decode_payload(bytes)
+                let bytes = objects
+                    .load_object(*payload)
+                    .map_err(CpuRenderError::ObjectProvider)?
+                    .ok_or(CpuRenderError::MissingStrokePayload(*payload))?;
+                let stroke = ProceduralStroke::decode_payload(&bytes)
                     .map_err(|_| CpuRenderError::InvalidStrokePayload(*payload))?;
                 if stroke_intersects_bounds(&stroke, min_x, min_y, max_x, max_y) {
                     operations.push(TileOperationProvenance::ProceduralStroke(StrokeTileProvenance {
@@ -1254,7 +1264,7 @@ fn tile_logical_bounds(tile: LogicalTileSpec) -> Result<(f64, f64, f64, f64), Cp
 
 fn resolve_standard_paint_strokes_for_tile(
     content: &StandardPaintContent,
-    objects: &std::collections::BTreeMap<[u8; 32], std::sync::Arc<[u8]>>,
+    objects: &dyn ContentObjectProvider,
     tile: LogicalTileSpec,
 ) -> Result<Vec<ProceduralStroke>, CpuRenderError> {
     let (min_x, min_y, max_x, max_y) = tile_logical_bounds(tile)?;
@@ -1262,8 +1272,11 @@ fn resolve_standard_paint_strokes_for_tile(
     for operation in &content.operations {
         match &operation.kind {
             StandardPaintOperationKind::ProceduralStroke { payload } => {
-                let bytes = objects.get(payload.digest()).ok_or(CpuRenderError::MissingStrokePayload(*payload))?;
-                let stroke = ProceduralStroke::decode_payload(bytes)
+                let bytes = objects
+                    .load_object(*payload)
+                    .map_err(CpuRenderError::ObjectProvider)?
+                    .ok_or(CpuRenderError::MissingStrokePayload(*payload))?;
+                let stroke = ProceduralStroke::decode_payload(&bytes)
                     .map_err(|_| CpuRenderError::InvalidStrokePayload(*payload))?;
                 if stroke_intersects_bounds(&stroke, min_x, min_y, max_x, max_y) {
                     strokes.push(stroke);
@@ -1313,7 +1326,7 @@ fn stroke_intersects_bounds(stroke: &ProceduralStroke, min_x: f64, min_y: f64, m
 /// applied later by `composite_layer_tile`, when the layer is composited over its backdrop.
 pub fn render_standard_paint_layer_tile(
     layer: &Layer,
-    objects: &std::collections::BTreeMap<[u8; 32], std::sync::Arc<[u8]>>,
+    objects: &dyn ContentObjectProvider,
     tile: LogicalTileSpec,
 ) -> Result<CpuTile, CpuRenderError> {
     let LayerContent::StandardPaint(content) = &layer.content else {
@@ -1557,7 +1570,7 @@ fn set_sat(color: [f64; 3], target: f64) -> [f64; 3] {
 /// once per output row.
 pub fn render_document_scanlines(
     document: &hanacreate_document::Document,
-    objects: &std::collections::BTreeMap<[u8; 32], std::sync::Arc<[u8]>>,
+    objects: &dyn ContentObjectProvider,
     width: u32,
     height: u32,
     logical_width: f64,
@@ -1680,7 +1693,7 @@ enum PreparedLayerContent {
 
 fn prepare_layer_rows(
     layer: &Layer,
-    objects: &std::collections::BTreeMap<[u8; 32], std::sync::Arc<[u8]>>,
+    objects: &dyn ContentObjectProvider,
     height: u32,
     pixels_per_unit_y: f64,
 ) -> Result<PreparedLayerRows, CpuRenderError> {
@@ -2078,13 +2091,11 @@ pub fn plan_predictive_tile_demands(
         .collect::<Vec<_>>();
     for (index, (x, y)) in predicted_focuses.iter().copied().enumerate() {
         let coordinate = TileCoord { x: x.div_euclid(tile_size), y: y.div_euclid(tile_size) };
-        if let Some(existing) = result.iter().find(|item| item.demand.coordinate == coordinate) {
-            if existing.priority == TileWorkPriority::ActiveEdit || existing.priority == TileWorkPriority::Visible {
-                continue;
-            }
-        }
         if let Some(existing) = result.iter_mut().find(|item| item.demand.coordinate == coordinate) {
-            if index + 1 < existing.trajectory_order {
+            if existing.priority != TileWorkPriority::ActiveEdit
+                && existing.priority != TileWorkPriority::Visible
+                && index + 1 < existing.trajectory_order
+            {
                 existing.trajectory_order = index + 1;
             }
             continue;

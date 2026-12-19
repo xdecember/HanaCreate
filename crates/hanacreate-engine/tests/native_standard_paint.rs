@@ -12,24 +12,36 @@ use hanacreate_storage::{
 use std::collections::BTreeMap;
 use std::io::Write;
 
-struct SessionObjects(BTreeMap<[u8; 32], Vec<u8>>);
+struct SessionObjects(std::sync::Arc<DocumentObjectStore>);
 impl ObjectSource for SessionObjects {
     fn object(&self, id: hanacreate_document::ContentId) -> Result<Vec<u8>, StorageError> {
-        self.0.get(id.digest()).cloned().ok_or(StorageError::MissingObject(id))
+        self.0
+            .get_object(id)
+            .map_err(|error| StorageError::Manifest(error.to_string()))?
+            .map(|bytes| bytes.to_vec())
+            .ok_or(StorageError::MissingObject(id))
     }
 }
 impl StreamObjectSource for SessionObjects {
     fn object_len(&self, id: hanacreate_document::ContentId) -> Result<u64, StorageError> {
-        self.0.get(id.digest()).map(|bytes| bytes.len() as u64).ok_or(StorageError::MissingObject(id))
+        self.0
+            .get_object(id)
+            .map_err(|error| StorageError::Manifest(error.to_string()))?
+            .map(|bytes| bytes.len() as u64)
+            .ok_or(StorageError::MissingObject(id))
     }
     fn write_object(&self, id: hanacreate_document::ContentId, output: &mut dyn Write) -> Result<(), StorageError> {
-        let bytes = self.0.get(id.digest()).ok_or(StorageError::MissingObject(id))?;
-        output.write_all(bytes).map_err(StorageError::Io)
+        let bytes = self
+            .0
+            .get_object(id)
+            .map_err(|error| StorageError::Manifest(error.to_string()))?
+            .ok_or(StorageError::MissingObject(id))?;
+        output.write_all(&bytes).map_err(StorageError::Io)
     }
 }
 
 fn session_objects(objects: &DocumentObjectStore) -> SessionObjects {
-    SessionObjects(objects.iter().map(|(digest, bytes)| (*digest, bytes.to_vec())).collect())
+    SessionObjects(std::sync::Arc::new(objects.clone()))
 }
 
 fn document() -> Result<Document, Box<dyn std::error::Error>> {
@@ -90,8 +102,8 @@ fn stroke_from_document(
     let StandardPaintOperationKind::ProceduralStroke { payload } = &operation.kind else {
         return Err(std::io::Error::other("expected procedural payload reference").into());
     };
-    let bytes = objects.get(payload.digest()).ok_or_else(|| std::io::Error::other("stroke object missing"))?;
-    Ok(ProceduralStroke::decode_payload(bytes)?)
+    let bytes = objects.get_object(*payload)?.ok_or_else(|| std::io::Error::other("stroke object missing"))?;
+    Ok(ProceduralStroke::decode_payload(&bytes)?)
 }
 
 #[test]

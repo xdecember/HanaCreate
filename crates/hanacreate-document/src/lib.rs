@@ -72,6 +72,60 @@ impl ContentId {
     }
 }
 
+/// Resolves immutable content-addressed payloads without exposing their backing storage.
+/// Implementations may load on demand and retain only a bounded working set.
+pub trait ContentObjectProvider: Send + Sync {
+    /// Checks revision ownership without reading the object payload.
+    fn contains_object(&self, id: ContentId) -> Result<bool, String>;
+    /// Reads the payload length from metadata without loading its bytes when supported.
+    fn object_len(&self, id: ContentId) -> Result<Option<u64>, String> {
+        Ok(self.load_object(id)?.map(|bytes| u64::try_from(bytes.len()).unwrap_or(u64::MAX)))
+    }
+    /// Writes a payload to a sink. Storage-backed providers should override this to stream it.
+    fn write_object(&self, id: ContentId, output: &mut dyn std::io::Write) -> Result<Option<u64>, String> {
+        let Some(bytes) = self.load_object(id)? else {
+            return Ok(None);
+        };
+        output.write_all(&bytes).map_err(|error| error.to_string())?;
+        Ok(Some(u64::try_from(bytes.len()).unwrap_or(u64::MAX)))
+    }
+    fn load_object(&self, id: ContentId) -> Result<Option<std::sync::Arc<[u8]>>, String>;
+}
+
+impl ContentObjectProvider for std::collections::BTreeMap<[u8; 32], std::sync::Arc<[u8]>> {
+    fn contains_object(&self, id: ContentId) -> Result<bool, String> {
+        if id.algorithm() != DigestAlgorithm::Sha256 {
+            return Err(format!("unsupported content digest: {:?}", id.algorithm()));
+        }
+        Ok(self.contains_key(id.digest()))
+    }
+
+    fn load_object(&self, id: ContentId) -> Result<Option<std::sync::Arc<[u8]>>, String> {
+        if id.algorithm() != DigestAlgorithm::Sha256 {
+            return Err(format!("unsupported content digest: {:?}", id.algorithm()));
+        }
+        Ok(self.get(id.digest()).cloned())
+    }
+}
+
+impl<T: ContentObjectProvider + ?Sized> ContentObjectProvider for std::sync::Arc<T> {
+    fn contains_object(&self, id: ContentId) -> Result<bool, String> {
+        self.as_ref().contains_object(id)
+    }
+
+    fn object_len(&self, id: ContentId) -> Result<Option<u64>, String> {
+        self.as_ref().object_len(id)
+    }
+
+    fn write_object(&self, id: ContentId, output: &mut dyn std::io::Write) -> Result<Option<u64>, String> {
+        self.as_ref().write_object(id, output)
+    }
+
+    fn load_object(&self, id: ContentId) -> Result<Option<std::sync::Arc<[u8]>>, String> {
+        self.as_ref().load_object(id)
+    }
+}
+
 /// A reduced, positive rational number. Used for physical canvas dimensions and DPI so repeated
 /// unit conversions do not accumulate floating-point drift.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize)]

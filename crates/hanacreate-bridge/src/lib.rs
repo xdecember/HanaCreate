@@ -6,8 +6,9 @@
 //! format, omitted tiles and layer order.
 
 use hanacreate_document::{
-    BlendMode, CanvasExtent, CanvasUnit, ColorProfile, ContentId, Document, DocumentError, DocumentId, ExtentError,
-    GroupContent, Layer, LayerContent, LayerId, LayerMask, Opacity, PixelFormat, RasterContent, Rational, TileCoord,
+    BlendMode, CanvasExtent, CanvasUnit, ColorProfile, ContentId, ContentObjectProvider, Document, DocumentError,
+    DocumentId, ExtentError, GroupContent, Layer, LayerContent, LayerId, LayerMask, Opacity, PixelFormat,
+    RasterContent, Rational, TileCoord,
 };
 use hanacreate_engine::DocumentSession;
 use hanacreate_storage::{ObjectSource, Package, StorageError, StreamObjectSource, content_id};
@@ -30,18 +31,26 @@ impl<'a> SessionObjectSource<'a> {
 
 impl ObjectSource for SessionObjectSource<'_> {
     fn object(&self, id: ContentId) -> Result<Vec<u8>, StorageError> {
-        self.session.object_bytes(id).map(|bytes| bytes.to_vec()).ok_or(StorageError::MissingObject(id))
+        self.session
+            .object_bytes(id)
+            .map_err(|error| StorageError::Manifest(error.to_string()))?
+            .map(|bytes| bytes.to_vec())
+            .ok_or(StorageError::MissingObject(id))
     }
 }
 
 impl StreamObjectSource for SessionObjectSource<'_> {
     fn object_len(&self, id: ContentId) -> Result<u64, StorageError> {
-        self.session.object_bytes(id).map(|bytes| bytes.len() as u64).ok_or(StorageError::MissingObject(id))
+        ContentObjectProvider::object_len(self.session.objects().as_ref(), id)
+            .map_err(StorageError::Manifest)?
+            .ok_or(StorageError::MissingObject(id))
     }
 
     fn write_object(&self, id: ContentId, output: &mut dyn Write) -> Result<(), StorageError> {
-        let bytes = self.session.object_bytes(id).ok_or(StorageError::MissingObject(id))?;
-        output.write_all(&bytes).map_err(StorageError::Io)
+        ContentObjectProvider::write_object(self.session.objects().as_ref(), id, output)
+            .map_err(StorageError::Manifest)?
+            .ok_or(StorageError::MissingObject(id))?;
+        Ok(())
     }
 }
 
