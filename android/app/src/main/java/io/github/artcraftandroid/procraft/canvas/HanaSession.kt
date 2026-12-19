@@ -116,6 +116,9 @@ class HanaSession private constructor(
         while (!session.beginStroke(id, brush(rgb), first)) {
             session.processPendingInput(64u)
         }
+        // Persist the begin event before accepting later samples. The native session can then
+        // reconstruct an unfinished stroke if the sidecar writer is interrupted mid-ingest.
+        session.processPendingInput(64u)
 
         var nextSequence = 1uL
         for (chunk in points.subList(1, points.size).chunked(APPEND_BATCH)) {
@@ -130,6 +133,9 @@ class HanaSession private constructor(
                     check(accepted <= remaining.size.toUInt()) { "native bridge accepted more samples than supplied" }
                     offset += accepted.toInt()
                     nextSequence += accepted.toULong()
+                    // Drain every accepted batch through the durable native journal instead of
+                    // leaving the whole stroke in the in-memory queue until its end event.
+                    session.processPendingInput(64u)
                 }
             }
         }
