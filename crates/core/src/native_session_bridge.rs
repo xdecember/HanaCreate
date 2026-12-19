@@ -11,8 +11,7 @@ use hanacreate_document::{
 };
 use hanacreate_renderer::{DeviceMemory, TilePriority};
 use hanacreate_session::{
-    CropRect, HanaCreateSession, InputQueueError, PendingInput, SessionError, StrokeId, StrokeInputSender,
-    StrokeTemplate,
+    CropRect, HanaCreateSession, InputQueueError, PendingInput, StrokeId, StrokeInputSender, StrokeTemplate,
 };
 use hanacreate_storage::{RecoveryConfidence, RecoveryIssue};
 use std::path::PathBuf;
@@ -196,7 +195,6 @@ impl NativeStandardPaintSession {
     }
 }
 
-#[uniffi::export]
 impl NativeStandardPaintSession {
     /// Inspects durable recovery before enabling an editable UI. Pending or damaged documents
     /// must be presented to the user as recovery states, not as fully recovered artwork.
@@ -239,7 +237,16 @@ impl NativeStandardPaintSession {
             issue_description,
         })
     }
+}
 
+/// Inspects a saved Standard Paint document before the UI enables editing.
+#[uniffi::export]
+pub fn inspect_standard_paint_recovery(path: String) -> Result<NativeRecoveryReport, NativeSessionBridgeError> {
+    NativeStandardPaintSession::inspect_recovery(path)
+}
+
+#[uniffi::export]
+impl NativeStandardPaintSession {
     /// Creates an independent Standard Paint document in the given SQLite file.
     #[uniffi::constructor]
     pub fn create(
