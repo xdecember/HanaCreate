@@ -204,6 +204,13 @@ pub fn content_id(bytes: &[u8]) -> ContentId {
     ContentId::new(DigestAlgorithm::Sha256, sha256(bytes))
 }
 
+fn object_id(id: ContentId) -> Result<ObjectId, StorageError> {
+    if id.algorithm() != DigestAlgorithm::Sha256 {
+        return Err(StorageError::UnsupportedDigest(id.algorithm()));
+    }
+    Ok(ObjectId::from_bytes(*id.digest()))
+}
+
 /// Writes `document` as the newest snapshot of the package at `path`.
 ///
 /// The new package is built in a temporary file beside the target, flushed, synced, and only then
@@ -255,15 +262,18 @@ pub fn save_atomic(
 
     for digest in &digests {
         let content = ContentId::new(DigestAlgorithm::Sha256, *digest);
-        if let Some(package) = existing.as_mut()
-            && let Some(length) = package.object_len(content)?
-        {
+        let reused = existing
+            .as_mut()
+            .map(|package| package.object_len(content))
+            .transpose()?
+            .flatten();
+        let length = if let Some(length) = reused {
             objects_reused += 1;
-            plain_bytes = plain_bytes.saturating_add(length);
-            continue;
-        }
-        let length = source.object_len(content)?;
-        objects_written += 1;
+            length
+        } else {
+            objects_written += 1;
+            source.object_len(content)?
+        };
         plain_bytes = plain_bytes.saturating_add(length);
     }
 
@@ -330,10 +340,7 @@ impl Package {
     }
 
     fn find_object(&mut self, id: ContentId) -> Result<Option<Vec<u8>>, StorageError> {
-        if id.algorithm() != DigestAlgorithm::Sha256 {
-            return Err(StorageError::UnsupportedDigest(id.algorithm()));
-        }
-        match self.reader.read_object(ObjectId::from_bytes(*id.digest())) {
+        match self.reader.read_object(object_id(id)?) {
             Ok(bytes) => Ok(Some(bytes)),
             Err(FormatError::MissingObject(_)) => Ok(None),
             Err(error) => Err(StorageError::Format(error)),
@@ -341,10 +348,7 @@ impl Package {
     }
 
     pub fn object_len(&self, id: ContentId) -> Result<Option<u64>, StorageError> {
-        if id.algorithm() != DigestAlgorithm::Sha256 {
-            return Err(StorageError::UnsupportedDigest(id.algorithm()));
-        }
-        Ok(self.reader.object_plain_len(ObjectId::from_bytes(*id.digest())))
+        Ok(self.reader.object_plain_len(object_id(id)?))
     }
 
     pub fn package_len(&self) -> u64 {

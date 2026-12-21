@@ -2680,24 +2680,24 @@ enum Op {
 }
 
 fn makes_step(op: &Op) -> bool {
-    matches!(op, Op::Commit(stroke) if !stroke.pencil)
-        || matches!(
-            op,
-            Op::Clear(..)
-                | Op::Invert(..)
-                | Op::Fill(..)
-                | Op::Record(_)
-                | Op::OutsideChange(_)
-                | Op::Duplicate { .. }
-                | Op::MergeDown { .. }
-                | Op::MergeMany { .. }
-                | Op::ApplyMask { .. }
-                | Op::Flatten { .. }
-                | Op::TransformEnd { commit: true, .. }
-                | Op::Write { .. }
-                | Op::Flip { .. }
-                | Op::Release { keep: true, .. }
-        )
+    match op {
+        Op::Commit(stroke) => !stroke.pencil,
+        Op::Clear(..)
+        | Op::Invert(..)
+        | Op::Fill(..)
+        | Op::Record(_)
+        | Op::OutsideChange(_)
+        | Op::Duplicate { .. }
+        | Op::MergeDown { .. }
+        | Op::MergeMany { .. }
+        | Op::ApplyMask { .. }
+        | Op::Flatten { .. }
+        | Op::TransformEnd { commit: true, .. }
+        | Op::Write { .. }
+        | Op::Flip { .. }
+        | Op::Release { keep: true, .. } => true,
+        _ => false,
+    }
 }
 
 /// A layer being transformed: its pixels from before, which it is redrawn from.
