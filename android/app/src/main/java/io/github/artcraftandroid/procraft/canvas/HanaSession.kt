@@ -44,8 +44,8 @@ class HanaStrokePoint(
 }
 
 /**
- * The native Standard Paint session Kotlin owns for one artwork, kept in `native.hanacreate` in its
- * folder. It opens an existing revision and saves a new one as the artwork is used. The legacy
+ * The native Standard Paint session Kotlin owns for one artwork, kept in `native.session.sqlite` in
+ * its folder. It opens an existing revision and saves a new one as the artwork is used. The legacy
  * canvas still draws for the user and saves the artwork.
  */
 class HanaSession private constructor(
@@ -93,7 +93,8 @@ class HanaSession private constructor(
      * width that still reads on the card.
      */
     private val diameter = (canvasWidth * 1.5 / PREVIEW_SIDE).coerceIn(1.5, 60.0)
-    private var nextStroke = 1uL
+    private data class ActiveStroke(val id: ULong, var nextSequence: ULong)
+    private var activeStroke: ActiveStroke? = null
 
     /**
      * The bridge may enqueue its retained retry suffix after a drain reports zero processed
@@ -107,46 +108,73 @@ class HanaSession private constructor(
         }
     }
 
-    /** Draws [points] into the session as one stroke in the colour [rgb]. */
+    /** Journals the stroke's first accepted sample before the input callback returns to its caller. */
     @Synchronized
-    fun addStroke(points: List<HanaStrokePoint>, rgb: Int): Boolean = runCatching {
-        if (points.size < 2) return false
-        val id = nextStroke++
-        val first = points.first().penSample()
-        while (!session.beginStroke(id, brush(rgb), first)) {
+    fun beginStroke(id: ULong, first: HanaStrokePoint, rgb: Int): Boolean = runCatching {
+        check(activeStroke == null) { "a native stroke is already active" }
+        while (!session.beginStroke(id, brush(rgb), first.penSample())) {
             session.processPendingInput(64u)
         }
-        // Persist the begin event before accepting later samples. The native session can then
-        // reconstruct an unfinished stroke if the sidecar writer is interrupted mid-ingest.
         session.processPendingInput(64u)
+        activeStroke = ActiveStroke(id, 1uL)
+        true
+    }.getOrElse {
+        AppLog.w("HanaCreate", "the native session did not begin a stroke", it)
+        false
+    }
 
-        var nextSequence = 1uL
-        for (chunk in points.subList(1, points.size).chunked(APPEND_BATCH)) {
+    /** Journals each newly accepted motion batch, retaining exact per-stroke sample ordering. */
+    @Synchronized
+    fun appendStroke(id: ULong, points: List<HanaStrokePoint>): Boolean = runCatching {
+        val active = checkNotNull(activeStroke) { "no native stroke is active" }
+        check(active.id == id) { "native stroke id changed before completion" }
+        for (chunk in points.chunked(APPEND_BATCH)) {
             val samples = chunk.map(HanaStrokePoint::penSample)
             var offset = 0
             while (offset < samples.size) {
                 val remaining = samples.subList(offset, samples.size)
-                val accepted = session.appendSequencedSamples(id, nextSequence, remaining)
+                val accepted = session.appendSequencedSamples(id, active.nextSequence, remaining)
                 if (accepted == 0u) {
                     session.processPendingInput(64u)
                 } else {
                     check(accepted <= remaining.size.toUInt()) { "native bridge accepted more samples than supplied" }
                     offset += accepted.toInt()
-                    nextSequence += accepted.toULong()
-                    // Drain every accepted batch through the durable native journal instead of
-                    // leaving the whole stroke in the in-memory queue until its end event.
+                    active.nextSequence += accepted.toULong()
                     session.processPendingInput(64u)
                 }
             }
         }
-
-        while (!session.endStroke(id)) {
-            session.processPendingInput(64u)
-        }
-        drainPendingInput()
         true
     }.getOrElse {
-        AppLog.w("HanaCreate", "the native session did not take a stroke", it)
+        AppLog.w("HanaCreate", "the native session did not append a stroke batch", it)
+        false
+    }
+
+    /** Completes the stroke only after all previously accepted samples have been journaled. */
+    @Synchronized
+    fun endStroke(id: ULong): Boolean = runCatching {
+        val active = checkNotNull(activeStroke) { "no native stroke is active" }
+        check(active.id == id) { "native stroke id changed before completion" }
+        while (!session.endStroke(id)) session.processPendingInput(64u)
+        drainPendingInput()
+        activeStroke = null
+        true
+    }.getOrElse {
+        AppLog.w("HanaCreate", "the native session did not end a stroke", it)
+        false
+    }
+
+    /** Cancels a gesture when another pointer or the system takes ownership of the input. */
+    @Synchronized
+    fun cancelStroke(id: ULong): Boolean = runCatching {
+        val active = activeStroke ?: return true
+        check(active.id == id) { "native stroke id changed before cancellation" }
+        while (!session.cancelStroke(id)) session.processPendingInput(64u)
+        drainPendingInput()
+        activeStroke = null
+        true
+    }.getOrElse {
+        AppLog.w("HanaCreate", "the native session did not cancel a stroke", it)
         false
     }
 
@@ -189,7 +217,8 @@ class HanaSession private constructor(
     override fun close() = session.close()
 
     companion object {
-        const val FILE_NAME = "native.hanacreate"
+        const val FILE_NAME = "native.session.sqlite"
+        private const val LEGACY_FILE_NAME = "native.hanacreate"
 
         /** The pixels the preview is rendered across; the canvas screen shows it at 110 dp. */
         const val PREVIEW_SIDE = 320
@@ -199,8 +228,10 @@ class HanaSession private constructor(
 
         /** The artwork's kept native session, else one started for it. Null when it can't be made. */
         fun openOrCreate(dir: File, width: Int, height: Int, dpi: Int, title: String): HanaSession? = try {
-            val file = File(dir, FILE_NAME)
-            val existing = file.isFile
+            val existingFile = File(dir, FILE_NAME).takeIf { it.isFile }
+                ?: File(dir, LEGACY_FILE_NAME).takeIf { it.isFile }
+            val file = existingFile ?: File(dir, FILE_NAME)
+            val existing = existingFile != null
             val session = if (existing) {
                 NativeStandardPaintSession.open(file.path)
             } else {

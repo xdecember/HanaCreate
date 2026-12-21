@@ -80,7 +80,6 @@ import io.github.artcraftandroid.procraft.gallery.Palette
 import io.github.artcraftandroid.procraft.core.blendModes
 import io.github.artcraftandroid.procraft.core.brushBlendModes
 import io.github.artcraftandroid.procraft.core.grainBlendModes
-import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -200,8 +199,9 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** The native Standard Paint session held beside [session]; the legacy canvas still draws. */
     private var hanaSession: HanaSession? = null
 
-    /** Stroke copies already submitted to the native session and not yet finished. */
+    /** Ordered native input operations; later batches cannot overtake earlier batches. */
     private val nativeStrokeJobs = java.util.concurrent.ConcurrentHashMap.newKeySet<Job>()
+    private var nativeStrokeTail: Job? = null
 
     private val startupWorkload = StartupWorkloadProfile.from(app)
     private val processStartedAt = android.os.SystemClock.elapsedRealtime()
@@ -4100,45 +4100,99 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * Hands the stroke the pen just drew to the native session and re-renders its preview, off the
-     * touch thread. [points] are window pixels as the canvas took them; the view turns them into the
-     * artwork's own.
+     * Mirrors the accepted touch stream into the native session off the touch thread. Coordinates
+     * are converted through the same canvas session that received the original input.
      */
-    fun feedNativeStroke(points: List<io.github.artcraftandroid.procraft.core.PenSample>) {
-        val hana = hanaSession ?: return
-        val s = session ?: return
-        if (points.size < 2) return
-        if (firstStrokeRecorded.compareAndSet(false, true)) {
-            val elapsed = (android.os.SystemClock.elapsedRealtime() - processStartedAt).coerceAtLeast(0L)
-            startupWorkload.recordTimeToFirstStroke(elapsed)
-            AppLog.i("Startup", "time_to_first_stroke_ms=$elapsed ewma_ms=${startupWorkload.snapshot().timeToFirstStrokeMillis}")
+    /**
+     * Enqueues each accepted touch batch in order. The queue is serialized before dispatching to
+     * IO, so a later move or end cannot overtake a begin or an earlier sample batch.
+     */
+    @Synchronized
+    private fun enqueueNativeStroke(hana: HanaSession, canvas: CanvasSession, operation: suspend () -> Unit): Job {
+        val previous = nativeStrokeTail
+        val job = viewModelScope.launch(Dispatchers.IO) {
+            // The close path detaches these fields before joining this queue. The captured
+            // sessions remain alive until that join completes, so do not re-check mutable fields.
+            previous?.join()
+            operation()
         }
-        val brush = currentBrush
-        if (brush != null) startupWorkload.recordBrush(brush.set, brush.index)
-        val canvasInfo = s.info()
-        startupWorkload.recordToolFamily(canvasInfo.tool.name.lowercase())
-        startupWorkload.recordTileDensity(canvasInfo.zoom)
-        val stroke = points.toList()
-        val rgb = colorRgb()
-        val strokeStartedAt = android.os.SystemClock.elapsedRealtime()
-        val job = viewModelScope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
-            val drawn = stroke.mapNotNull { p ->
-                val at = s.canvasPoint(p.x, p.y)
-                if (at.isEmpty()) null else HanaStrokePoint(at[0].toDouble(), at[1].toDouble(), p.pressure.toDouble(), p.tilt.toDouble(), p.orientation.toDouble(), p.timeMs)
-            }
-            if (drawn.size < 2) return@launch AppLog.w("HanaCreate", "a stroke's window points found no canvas points")
-            if (!hana.addStroke(drawn, rgb)) return@launch
-            val render = hana.previewImage(PREVIEW_SIDE)
-            withContext(Dispatchers.Main) {
-                if (hanaSession === hana) hanaPreview = render
-                val elapsed = (android.os.SystemClock.elapsedRealtime() - strokeStartedAt).coerceAtLeast(0L)
-                startupWorkload.recordNativeStrokePreview(elapsed)
-                AppLog.i("Startup", "native_stroke_preview_ms=" + elapsed + " ewma_ms=" + startupWorkload.snapshot().nativeStrokePreviewMillis)
-            }
-        }
+        nativeStrokeTail = job
         nativeStrokeJobs += job
         job.invokeOnCompletion { nativeStrokeJobs.remove(job) }
-        job.start()
+        return job
+    }
+
+    private fun nativeStrokePoints(canvas: CanvasSession, points: List<io.github.artcraftandroid.procraft.core.PenSample>): List<HanaStrokePoint> =
+        points.mapNotNull { point ->
+            val at = canvas.canvasPoint(point.x, point.y)
+            if (at.isEmpty()) null else HanaStrokePoint(
+                at[0].toDouble(), at[1].toDouble(), point.pressure.toDouble(), point.tilt.toDouble(),
+                point.orientation.toDouble(), point.timeMs,
+            )
+        }
+
+    /** Starts the native journal at pointer-down, before later motion samples are accepted. */
+    fun beginNativeStroke(id: ULong, points: List<io.github.artcraftandroid.procraft.core.PenSample>) {
+        val hana = hanaSession ?: return
+        val canvas = session ?: return
+        if (points.isEmpty()) return
+        val brush = currentBrush
+        if (brush != null) startupWorkload.recordBrush(brush.set, brush.index)
+        val info = canvas.info()
+        startupWorkload.recordToolFamily(info.tool.name.lowercase())
+        startupWorkload.recordTileDensity(info.zoom)
+        val rgb = colorRgb()
+        val startedAt = android.os.SystemClock.elapsedRealtime()
+        enqueueNativeStroke(hana, canvas) {
+            val drawn = nativeStrokePoints(canvas, points)
+            val first = drawn.firstOrNull() ?: return@enqueueNativeStroke
+            if (!hana.beginStroke(id, first, rgb)) return@enqueueNativeStroke
+            if (drawn.size > 1 && !hana.appendStroke(id, drawn.drop(1))) return@enqueueNativeStroke
+            if (firstStrokeRecorded.compareAndSet(false, true)) {
+                val elapsed = (android.os.SystemClock.elapsedRealtime() - processStartedAt).coerceAtLeast(0L)
+                startupWorkload.recordTimeToFirstStroke(elapsed)
+                AppLog.i("Startup", "time_to_first_stroke_ms=$elapsed ewma_ms=${startupWorkload.snapshot().timeToFirstStrokeMillis}")
+            }
+            val elapsed = (android.os.SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
+            AppLog.i("HanaCreate", "native stroke begin journaled in ${elapsed}ms")
+        }
+    }
+
+    /** Persists each MotionEvent batch before the next queued batch is processed. */
+    fun appendNativeStroke(id: ULong, points: List<io.github.artcraftandroid.procraft.core.PenSample>) {
+        val hana = hanaSession ?: return
+        val canvas = session ?: return
+        if (points.isEmpty()) return
+        enqueueNativeStroke(hana, canvas) {
+            val drawn = nativeStrokePoints(canvas, points)
+            if (drawn.isNotEmpty()) hana.appendStroke(id, drawn)
+        }
+    }
+
+    /** Appends the final samples, durably ends the stroke, then refreshes its preview. */
+    fun endNativeStroke(id: ULong, points: List<io.github.artcraftandroid.procraft.core.PenSample>) {
+        val hana = hanaSession ?: return
+        val canvas = session ?: return
+        enqueueNativeStroke(hana, canvas) {
+            val drawn = nativeStrokePoints(canvas, points)
+            if (drawn.isNotEmpty() && !hana.appendStroke(id, drawn)) return@enqueueNativeStroke
+            if (!hana.endStroke(id)) return@enqueueNativeStroke
+            val previewStartedAt = android.os.SystemClock.elapsedRealtime()
+            val render = hana.previewImage(HanaSession.PREVIEW_SIDE)
+            val elapsed = (android.os.SystemClock.elapsedRealtime() - previewStartedAt).coerceAtLeast(0L)
+            startupWorkload.recordNativeStrokePreview(elapsed)
+            AppLog.i("Startup", "native_stroke_preview_ms=$elapsed ewma_ms=${startupWorkload.snapshot().nativeStrokePreviewMillis}")
+            withContext(Dispatchers.Main) {
+                if (hanaSession === hana) hanaPreview = render
+            }
+        }
+    }
+
+    /** Cancels a native stroke when the gesture becomes multi-pointer or Android cancels input. */
+    fun cancelNativeStroke(id: ULong) {
+        val hana = hanaSession ?: return
+        val canvas = session ?: return
+        enqueueNativeStroke(hana, canvas) { hana.cancelStroke(id) }
     }
 
     private fun start(s: CanvasSession, dir: File, brushesLoaded: Boolean = false, hana: HanaSession? = null) {
