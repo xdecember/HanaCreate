@@ -1,3 +1,5 @@
+#![allow(unsafe_code)]
+
 //! Startup-only cache admission. This never limits document or layer capacity.
 
 #[cfg(target_os = "android")]

@@ -25,8 +25,7 @@ publish = false
 license = "MIT OR Apache-2.0"
 
 [workspace.lints.rust]
-# `deny`, not `forbid`: the one place that talks to the platform (the Android bridge's surface
-# module) allows it locally.
+# `deny`, not `forbid`: platform-facing modules allow it locally where they call OS or FFI APIs.
 unsafe_code = "deny"
 
 [workspace.lints.clippy]
