@@ -4,8 +4,8 @@ const Admission = enum(c_int) {
 };
 
 export fn hanacreate_preload_memory_admitted(available_bytes: u64, threshold_bytes: u64) c_int {
-    if (threshold_bytes == 0) return @backingInt(Admission.denied);
-    return @backingInt(if (available_bytes / threshold_bytes >= 2) Admission.admitted else Admission.denied);
+    if (threshold_bytes == 0) return @intFromEnum(Admission.denied);
+    return @intFromEnum(if (available_bytes / threshold_bytes >= 2) Admission.admitted else Admission.denied);
 }
 
 /// Bytes available for optional startup preloading after preserving two low-memory thresholds.
