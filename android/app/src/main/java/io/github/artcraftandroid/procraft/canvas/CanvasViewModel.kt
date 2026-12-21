@@ -3016,15 +3016,15 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             // saved stays, and they come in only if it is left without saving
             if (session != null) return@launch closeArtwork { importFiles(uris) }
             if (models.isEmpty()) {
-                for (uri in uris) {
-                    if (session != null) return@launch closeArtwork { importFiles(uris.drop(uris.indexOf(uri))) }
+                for ((i, uri) in uris.withIndex()) {
+                    if (session != null) return@launch closeArtwork { importFiles(uris.drop(i)) }
                     importWithCard(uri, open = uris.size == 1)
                 }
                 return@launch
             }
             val picked = (uris.indices - models.toSet()).mapNotNull { i -> names[i]?.let { uris[i] to it } }
-            for (i in models) {
-                if (session != null) return@launch closeArtwork { importFiles(uris) }
+            for ((k, i) in models.withIndex()) {
+                if (session != null) return@launch closeArtwork { importFiles(modelsLeft(uris, models, k)) }
                 newFromModel(uris[i], names[i] ?: continue, picked)
             }
         }
