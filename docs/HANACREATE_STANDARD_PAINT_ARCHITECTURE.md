@@ -1,6 +1,6 @@
 # HanaCreate Standard Paint and Rendering Architecture
 
-Status: native Standard Paint model, CPU/GPU rendering prototype, bounded tile scheduler, streaming export, and SQLite/HNCREAT1 storage prototypes are implemented and tested. The native editing session is independently usable in Rust. Android still runs the legacy canvas session for drawing and saving. Kotlin owns one native session per open artwork through `native_session_bridge`, sends completed pen strokes to it, shows its CPU render as a small preview, and saves a `native.hanacreate` revision when the artwork is backgrounded or left.
+Status: native Standard Paint model, CPU/GPU rendering prototype, bounded tile scheduler, streaming export, and SQLite/HNCREAT1 storage prototypes are implemented and tested. The native editing session is independently usable in Rust. Android still runs the legacy canvas session for drawing and saving. Kotlin owns one native session per open artwork through `native_session_bridge`, sends completed pen strokes to it, shows its CPU render as a small preview, and saves a `native.session.sqlite` revision when the artwork is backgrounded or left.
 
 ## 1. Product contract
 
@@ -143,8 +143,10 @@ input loss and document corruption are not.
 ## 7. Native storage: compare before committing the format
 
 The current HNCREAT1-backed implementation has useful content addressing, deduplication,
-verification and atomic publication. Its current save path still buffers object payloads and
-rebuilds the package, so it is not yet the desired incremental working store.
+verification, atomic publication and a streaming package writer that reads one object at a time
+from `StreamObjectSource`. The bridge still materializes each layer's full pixels and all tile
+payloads in memory, and each save rebuilds the package, so it is not yet the desired incremental
+working store.
 
 Three viable designs:
 
@@ -232,7 +234,7 @@ The SQLite revision/history API is implemented (list summaries, inspect revision
 restore as a new revision, and history storage accounting). The Android Version History entry and
 screen are **not yet wired**: `CanvasViewModel` still owns the legacy UniFFI `CanvasSession` for
 drawing and saving, while the native `HanaCreateSession` is exposed through `native_session_bridge`
-as a side-by-side session that captures completed strokes and persists `native.hanacreate`. A
+as a side-by-side session that captures completed strokes and persists `native.session.sqlite`. A
 Version History panel attached to the native store would list revisions the user's artwork does not
 produce. Do not show a disconnected history panel or fake history rows; finish the canvas and
 persistence cutover first.
@@ -279,7 +281,7 @@ The new Rust workspace currently provides:
 - `hanacreate-session`: headless session composing engine, renderer and SQLite.
 - `hanacreate-bridge`: legacy raster/package adapter.
 
-The headless acceptance path is covered by Rust integration tests, including paint -> render -> save -> close -> reopen -> render at a different density. GPU stamp execution is covered by a headless wgpu test. The Android UniFFI surface exposes `NativeStandardPaintSession`. `CanvasViewModel` opens one for each artwork it opens, keeps it for the artwork's lifetime and closes it when the artwork is left. Every stroke the pen ends on the canvas goes to the session, its window points turned into the artwork's pixels by the core's `canvas_point`, the one map the canvas itself draws with, and the canvas screen shows the session's own render of it, a whole-canvas tile from `render_tile_rgba16`, at the top right. The map and the render run off the touch thread, and the render is replaced once the session has taken the stroke. The stroke keeps the paint colour and is drawn at the least width that still reads on the card, because the pen's own width is under a pixel at that size. The session writes its own `native.hanacreate` revision in the artwork folder when the artwork is backgrounded or left, and reopens it on the next open. The legacy canvas stays the drawing and saving path for the user. Gestures of two or more pointers, cancelled touches and the samples a tool consumes for itself do not reach it.
+The headless acceptance path is covered by Rust integration tests, including paint -> render -> save -> close -> reopen -> render at a different density. GPU stamp execution is covered by a headless wgpu test. The Android UniFFI surface exposes `NativeStandardPaintSession`. `CanvasViewModel` opens one for each artwork it opens, keeps it for the artwork's lifetime and closes it when the artwork is left. Every stroke the pen ends on the canvas goes to the session, its window points turned into the artwork's pixels by the core's `canvas_point`, the one map the canvas itself draws with, and the canvas screen shows the session's own render of it, a whole-canvas tile from `render_tile_rgba16`, at the top right. The map and the render run off the touch thread, and the render is replaced once the session has taken the stroke. The stroke keeps the paint colour and is drawn at the least width that still reads on the card, because the pen's own width is under a pixel at that size. The session writes its own `native.session.sqlite` revision in the artwork folder when the artwork is backgrounded or left, and reopens it on the next open. An artwork with an older `native.hanacreate` sidecar opens that file. The legacy canvas stays the drawing and saving path for the user. Gestures of two or more pointers, cancelled touches and the samples a tool consumes for itself do not reach it.
 
 ### Migration constraints found
 
@@ -342,6 +344,30 @@ readers, large appended brush payloads, peak resident memory, WAL growth over lo
 compaction. HNCREAT1 produces smaller files and opens faster; SQLite is substantially faster for
 one-object incremental edits and metadata-only revisions after initial population. Keep both behind
 the storage API and do not freeze the active document format from this benchmark alone.
+
+### Real layered canvas save measurement (2026-12-20)
+
+`crates/core/examples/real_canvas_save.rs` prepared `Resources/Illustration2.clip` through
+`import_clip` and saved its five 4961x7016 layers through `hanacreate-bridge` and
+`hanacreate-storage`. The fixture has 696,127,520 bytes of decoded layer pixels (664 MiB). The
+bridge produced 544 distinct tile objects with 141,191,168 plain bytes, and the package was
+3,356,226 bytes. Three runs of the dev-profile binary on the AArch64 Linux development host gave
+these medians:
+
+| Measurement | Median | Range |
+|---|---:|---:|
+| Layer packing | 21,260 ms | 21,023 to 21,828 ms |
+| Streaming package save | 15,881 ms | 15,854 to 15,975 ms |
+| Peak process RSS after packing | 692,148 KiB | 691,376 to 692,196 KiB |
+| Peak process RSS after saving | 695,120 KiB | 694,100 to 695,200 KiB |
+
+Peak process RSS is Linux `VmHWM`. It includes reading and decoding the layer PNGs and keeping the
+full layer buffers alive during the save, as the desktop `export_hanacreate` path does. Saving added
+about 2.9 MiB over the post-pack peak because the package writer holds one tile object buffer at a
+time. These numbers are from the dev profile and do not measure release builds, Android storage,
+WAL growth, or the SQLite sidecar. The example also bypasses the desktop refusal of plugin layers
+so that it can measure the vector-layer raster projections; it is not a claim that the desktop app
+currently saves `Illustration2.clip` as a native document.
 
 ### Input-path hardening
 

@@ -8,7 +8,7 @@ HanaCreate is a free and open-source digital painting app for Android tablets, W
 
 The repository keeps its ProCraft-derived history for provenance. HanaCreate is developed as its own product and does not routinely merge upstream branches. Useful upstream changes are fetched as individual PR references or commits, reviewed, then reimplemented or selectively ported. Legacy crate names, Android namespaces and build properties are still being migrated.
 
-**Project status:** active development. The existing Android app has working painting and editing features, but it still runs the legacy ProCraft-derived engine. The new HanaCreate document model, transaction engine and renderer memory policy pass their current host tests. Android keeps a native Standard Paint session beside the legacy canvas, sends completed pen strokes to it, and saves its own `native.hanacreate` revision when the artwork is backgrounded or left. The desktop app saves and reopens `.hanacreate` through the bridge. The legacy engine still draws for the user and saves the artwork. The tiled GPU renderer's kernels are not yet attached to an app canvas surface, and cross-platform qualification and standalone release infrastructure remain in progress.
+**Project status:** active development. The existing Android app has working painting and editing features, but it still runs the legacy ProCraft-derived engine. The new HanaCreate document model, transaction engine and renderer memory policy pass their current host tests. Android keeps a native Standard Paint session beside the legacy canvas, sends completed pen strokes to it, and saves its own `native.session.sqlite` revision when the artwork is backgrounded or left. The desktop app saves and reopens `.hanacreate` through the bridge. The legacy engine still draws for the user and saves the artwork. The tiled GPU renderer's kernels are not yet attached to an app canvas surface, and cross-platform qualification and standalone release infrastructure remain in progress.
 
 ## Project links and availability
 
@@ -62,7 +62,7 @@ The GitHub Actions release workflow starts when you push a `v*` tag. It requires
 | Linux | Desktop app and packaging scripts are present. |
 | iPad | SwiftUI app project and an unsigned IPA build script are present. Distribution and device validation remain limited. |
 | macOS desktop | Packaging scripts and an optional release workflow are present. It is not a validated public target. |
-| Phones | No separate phone app that pocket thingy. The current interface targets tablets. |
+| Phones | No separate phone app. The current interface targets tablets. |
 
 ## Current compatibility work
 
@@ -74,18 +74,18 @@ Clip Studio Paint import is being tested against two sample documents. These tes
 | Vector layers | Preserves original vector records and a raster projection for display and painting. | Editable vector paths and native brush-style replay are not implemented. |
 | Brush styles | The `clipfile-rs` dependency exposes BrushStyle and effector-graph data. | Connect the source records to HanaCreate's brush model and verify their behavior against Clip Studio Paint. |
 | Stroke dynamics | HanaCreate's own engine supports pressure, velocity, tilt, smoothing, and stabilization. | CLIP input-source flags and imported brush dynamics are not fully mapped or verified. |
-| V2 time-lapse | Imports the tested sample's 12 PNG snapshots into HanaCreate time-lapse storage as JPEG frames. | Original recording timing and the original frame encoding are not retained. or found better solution.|
+| V2 time-lapse | Imports the tested sample's 12 PNG snapshots into HanaCreate time-lapse storage as JPEG frames. | Original recording timing and the original frame encoding are not retained. |
 | V1 time-lapse | Retains the original source archive. The tested archive has one V1 time-lapse record with sequence value 15,869 across 11 compressed blobs. | Decode the serialized Offscreen payloads and reconstruct GMIK and GMID frames. This sample is not a WebP stream. |
 | Blend modes | The engine and renderer implement blend modes. | Some CLIP modes remain approximations. The two test documents use Normal on every layer, so they do not validate non-Normal import. |
 | Masks and animation | Native app code includes masks and animation-related features. | The two test documents do not contain these features, so CLIP import compatibility is unverified. |
 
 The tested V1 archive is 473,780,469 bytes. The importer has streamed and validated its 11 compressed blobs, which contain 565,314,008 decoded bytes. The decoded stream begins with a `20CE` marker and contains `GMIK` and `GMID` records with serialized `Offscreen` payloads and embedded JPEG signatures. This encoder does not use the WebP layout handled by the existing V2 frame indexer. HanaCreate does not yet reconstruct or play these V1 frames.
 
-The importer preserves the source `.clip` archive when it is within the current 512 MiB retention limit. This allows unsupported source data to remain available for later work. Preservation does not mean that HanaCreate can edit or replay that data, Still need more development.
+The importer preserves the source `.clip` archive when it is within the current 512 MiB retention limit. This allows unsupported source data to remain available for later work. Preservation does not mean that HanaCreate can edit or replay that data.
 
 ## Work in progress
 
-- Native HanaCreate document architecture and .hanacreate file format. HNCREAT1 packages are the desktop save format and the native Android session's revision format; the legacy engine remains the user's drawing and artwork-save path. Recovery journals, spool-backed package writing and large-canvas qualification remain open.
+- Native HanaCreate document architecture and .hanacreate file format. HNCREAT1 packages are the desktop save format and the native Android export format; the legacy engine remains the user's drawing and artwork-save path. The storage writer streams one object at a time, and the SQLite sidecar keeps an edit journal with recovery reports. Large-canvas qualification on Android remains open.
 - HanaCreate-owned document, editing and renderer-policy crates. The existing app still uses the legacy engine for the user's drawing and artwork saving until the native renderer and UI adapter pass migration gates.
 - Complete 3D painting workflows and validation for OBJ and USDZ models.
 - Lossless vector editing and raster/vector hybrid layers.

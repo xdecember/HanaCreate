@@ -20,23 +20,28 @@ The store deduplicates equal payloads, restores a revision by adding new referen
 object after no retained revision references it. The storage tests cover rollback after a malformed
 stream, interrupted saves, reopen, deduplication, restore, and collection of unreferenced objects.
 
-This is revision-level durability. It is not yet an application-level stroke journal. Android's
-native Standard Paint session is still a secondary copy beside the legacy canvas. The visible
-canvas does not yet commit each accepted stroke to the native store. A process crash can therefore
-leave the native copy behind the legacy artwork. Do not treat the current revision store as proof
-that every accepted native input sample has reached durable storage.
+Storage also has an edit journal. `append_journal_with_objects` commits a transaction record,
+its object references and its revision in one SQLite transaction; journal entries are ordered and
+idempotent. A checkpoint records the last included sequence. `HanaCreateSession` persists accepted
+native edit commands through this journal before publishing them, replays pending entries on open,
+and exposes `recovery_report` for checkpoint and pending-edit state. The visible Android canvas is
+still a secondary copy beside the native session: it does not commit each accepted stroke to the
+native store, so a process crash can leave the native copy behind the legacy artwork. Do not treat
+the current store as proof that every accepted native input sample has reached durable storage.
 
 The current collector uses revision references as its durable roots. It does not yet model active
-export leases, recovery checkpoints, or a separate undo journal. In-memory `Arc` handles protect
-objects held by live Rust readers. SQLite transactions protect reads that remain inside the store.
+export leases, recovery checkpoints, journal records or a separate undo journal. In-memory `Arc`
+handles protect objects held by live Rust readers. SQLite transactions protect reads that remain
+inside the store.
 
 ## Application-level edit journal
 
-Add a journal before making the native document the only authoritative copy. Keep the journal in
-the same SQLite database so the edit record, object references, and document head can commit in one
-transaction. Each record needs a monotonically increasing sequence, a stable transaction ID, the
-operation payload or object IDs, the parent revision, and a checksum. Retrying a transaction ID must
-return the same committed result rather than applying the stroke twice.
+The journal lives in the same SQLite database so the edit record, object references, and document
+head commit in one transaction. Each record has a monotonically increasing sequence, a stable
+transaction ID, the operation payload or object IDs, the parent revision, and a checksum. Retrying
+a transaction ID returns the same committed result rather than applying the stroke twice. The
+visible Android canvas still needs the cutover before the native session becomes its only
+authoritative copy.
 
 Batch input samples into one accepted stroke transaction. Commit the stroke's immutable operation
 and its journal record together. Do not create a Version History snapshot for every sample. The
@@ -97,8 +102,8 @@ old head or duplicate every tile.
 
 ## Target garbage collection
 
-Garbage collection is a storage operation, not cache eviction. After the journal and durable leases
-exist:
+Garbage collection is a storage operation, not cache eviction. When the collector includes the
+journal, checkpoints and durable leases as roots:
 
 - Treat the current document head, retained history snapshots, undo and redo roots, exports in
   progress, recovery checkpoints, and active read leases as roots.
