@@ -4100,15 +4100,11 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * Mirrors the accepted touch stream into the native session off the touch thread. Coordinates
-     * are converted through the same canvas session that received the original input.
-     */
-    /**
      * Enqueues each accepted touch batch in order. The queue is serialized before dispatching to
      * IO, so a later move or end cannot overtake a begin or an earlier sample batch.
      */
     @Synchronized
-    private fun enqueueNativeStroke(hana: HanaSession, canvas: CanvasSession, operation: suspend () -> Unit): Job {
+    private fun enqueueNativeStroke(operation: suspend () -> Unit) {
         val previous = nativeStrokeTail
         val job = viewModelScope.launch(Dispatchers.IO) {
             // The close path detaches these fields before joining this queue. The captured
@@ -4119,7 +4115,6 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         nativeStrokeTail = job
         nativeStrokeJobs += job
         job.invokeOnCompletion { nativeStrokeJobs.remove(job) }
-        return job
     }
 
     private fun nativeStrokePoints(canvas: CanvasSession, points: List<io.github.artcraftandroid.procraft.core.PenSample>): List<HanaStrokePoint> =
@@ -4143,7 +4138,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         startupWorkload.recordTileDensity(info.zoom)
         val rgb = colorRgb()
         val startedAt = android.os.SystemClock.elapsedRealtime()
-        enqueueNativeStroke(hana, canvas) {
+        enqueueNativeStroke {
             val drawn = nativeStrokePoints(canvas, points)
             val first = drawn.firstOrNull() ?: return@enqueueNativeStroke
             if (!hana.beginStroke(id, first, rgb)) return@enqueueNativeStroke
@@ -4163,7 +4158,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         val hana = hanaSession ?: return
         val canvas = session ?: return
         if (points.isEmpty()) return
-        enqueueNativeStroke(hana, canvas) {
+        enqueueNativeStroke {
             val drawn = nativeStrokePoints(canvas, points)
             if (drawn.isNotEmpty()) hana.appendStroke(id, drawn)
         }
@@ -4173,7 +4168,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     fun endNativeStroke(id: ULong, points: List<io.github.artcraftandroid.procraft.core.PenSample>) {
         val hana = hanaSession ?: return
         val canvas = session ?: return
-        enqueueNativeStroke(hana, canvas) {
+        enqueueNativeStroke {
             val drawn = nativeStrokePoints(canvas, points)
             if (drawn.isNotEmpty() && !hana.appendStroke(id, drawn)) return@enqueueNativeStroke
             if (!hana.endStroke(id)) return@enqueueNativeStroke
@@ -4192,7 +4187,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     fun cancelNativeStroke(id: ULong) {
         val hana = hanaSession ?: return
         val canvas = session ?: return
-        enqueueNativeStroke(hana, canvas) { hana.cancelStroke(id) }
+        enqueueNativeStroke { hana.cancelStroke(id) }
     }
 
     private fun start(s: CanvasSession, dir: File, brushesLoaded: Boolean = false, hana: HanaSession? = null) {

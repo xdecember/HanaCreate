@@ -228,10 +228,10 @@ class HanaSession private constructor(
 
         /** The artwork's kept native session, else one started for it. Null when it can't be made. */
         fun openOrCreate(dir: File, width: Int, height: Int, dpi: Int, title: String): HanaSession? = try {
-            val existingFile = File(dir, FILE_NAME).takeIf { it.isFile }
+            val file = File(dir, FILE_NAME).takeIf { it.isFile }
                 ?: File(dir, LEGACY_FILE_NAME).takeIf { it.isFile }
-            val file = existingFile ?: File(dir, FILE_NAME)
-            val existing = existingFile != null
+                ?: File(dir, FILE_NAME)
+            val existing = file.isFile
             val session = if (existing) {
                 NativeStandardPaintSession.open(file.path)
             } else {
