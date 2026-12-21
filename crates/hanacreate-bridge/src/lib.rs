@@ -11,7 +11,7 @@ use hanacreate_document::{
     RasterContent, Rational, TileCoord,
 };
 use hanacreate_engine::DocumentSession;
-use hanacreate_storage::{ObjectSource, Package, StorageError, StreamObjectSource, content_id};
+use hanacreate_storage::{Package, StorageError, StreamObjectSource, content_id};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::Write;
@@ -26,16 +26,6 @@ pub struct SessionObjectSource<'a> {
 impl<'a> SessionObjectSource<'a> {
     pub fn new(session: &'a DocumentSession) -> Self {
         Self { session }
-    }
-}
-
-impl ObjectSource for SessionObjectSource<'_> {
-    fn object(&self, id: ContentId) -> Result<Vec<u8>, StorageError> {
-        self.session
-            .object_bytes(id)
-            .map_err(|error| StorageError::Manifest(error.to_string()))?
-            .map(|bytes| bytes.to_vec())
-            .ok_or(StorageError::MissingObject(id))
     }
 }
 
@@ -183,9 +173,15 @@ impl Objects {
     }
 }
 
-impl ObjectSource for Objects {
-    fn object(&self, id: ContentId) -> Result<Vec<u8>, StorageError> {
-        self.bytes.get(id.digest()).cloned().ok_or(StorageError::MissingObject(id))
+impl StreamObjectSource for Objects {
+    fn object_len(&self, id: ContentId) -> Result<u64, StorageError> {
+        self.bytes.get(id.digest()).map(|bytes| bytes.len() as u64).ok_or(StorageError::MissingObject(id))
+    }
+
+    fn write_object(&self, id: ContentId, output: &mut dyn Write) -> Result<(), StorageError> {
+        let bytes = self.bytes.get(id.digest()).ok_or(StorageError::MissingObject(id))?;
+        output.write_all(bytes)?;
+        Ok(())
     }
 }
 
@@ -578,7 +574,6 @@ mod tests {
         let id = session.insert_object(payload.clone());
         let source = SessionObjectSource::new(&session);
         assert_eq!(source.object_len(id).expect("object length"), payload.len() as u64);
-        assert_eq!(source.object(id).expect("object read"), payload);
         let mut streamed = Vec::new();
         source.write_object(id, &mut streamed).expect("stream object");
         assert_eq!(streamed, payload);

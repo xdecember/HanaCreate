@@ -1,7 +1,7 @@
 //! SQLite-backed working document store. Immutable content objects and revision metadata are
 //! committed atomically. Large objects can be streamed directly into SQLite incremental BLOB I/O.
 
-use super::{StorageError, collect_content_digests};
+use super::{StorageError, StreamObjectSource, collect_content_digests};
 use hanacreate_document::{ContentId, ContentObjectProvider, DigestAlgorithm, Document};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
@@ -21,12 +21,6 @@ enum SaveBoundary {
     Revision,
     Ownership,
     CurrentPointer,
-}
-
-/// Supplies immutable object bytes without requiring the storage layer to materialize them.
-pub trait StreamObjectSource {
-    fn object_len(&self, id: ContentId) -> Result<u64, StorageError>;
-    fn write_object(&self, id: ContentId, output: &mut dyn Write) -> Result<(), StorageError>;
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -535,7 +529,6 @@ impl SqliteDocumentStore {
                 "journal document revisions must not precede the latest accepted revision".into(),
             ));
         }
-        let mut streamed = 0u64;
         for digest in &unique {
             let id = ContentId::new(DigestAlgorithm::Sha256, *digest);
             let exists: bool = transaction.query_row(
@@ -575,7 +568,6 @@ impl SqliteDocumentStore {
                 if hash != *digest {
                     return Err(StorageError::DigestMismatch(id));
                 }
-                streamed = streamed.saturating_add(length);
             }
         }
         transaction.execute(
@@ -593,7 +585,6 @@ impl SqliteDocumentStore {
             "INSERT INTO journal_receipts(transaction_id, sequence, document_revision, payload_version, payload_hash) VALUES(?1, ?2, ?3, ?4, ?5)",
             params![transaction_id.as_slice(), sequence, revision, version, payload_hash.as_slice()],
         )?;
-        let _ = streamed;
         transaction.commit()?;
         Ok(sequence)
     }
@@ -1702,8 +1693,6 @@ mod tests {
         let mut read = Vec::new();
         store.read_object_to(id, &mut read).expect("journal dependency survived");
         assert_eq!(read, bytes);
-        let deleted = store.pending_journal_batch(0, 4).expect("pending").remove(0);
-        let _ = deleted;
     }
 
     #[test]

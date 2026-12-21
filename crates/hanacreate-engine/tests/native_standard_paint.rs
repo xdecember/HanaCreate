@@ -6,22 +6,12 @@ use hanacreate_document::{
 use hanacreate_engine::{DocumentObjectStore, DocumentSession, StrokeId, StrokeTemplate, stroke_input_channel};
 use hanacreate_renderer::{LogicalTileSpec, render_procedural_stroke, render_standard_paint_layer_tile};
 use hanacreate_storage::{
-    HistoryPolicy, ObjectSource, Package, SaveOptions, SqliteDocumentStore, StorageError, StreamObjectSource,
-    save_atomic,
+    HistoryPolicy, Package, SaveOptions, SqliteDocumentStore, StorageError, StreamObjectSource, save_atomic,
 };
 use std::collections::BTreeMap;
 use std::io::Write;
 
 struct SessionObjects(std::sync::Arc<DocumentObjectStore>);
-impl ObjectSource for SessionObjects {
-    fn object(&self, id: hanacreate_document::ContentId) -> Result<Vec<u8>, StorageError> {
-        self.0
-            .get_object(id)
-            .map_err(|error| StorageError::Manifest(error.to_string()))?
-            .map(|bytes| bytes.to_vec())
-            .ok_or(StorageError::MissingObject(id))
-    }
-}
 impl StreamObjectSource for SessionObjects {
     fn object_len(&self, id: hanacreate_document::ContentId) -> Result<u64, StorageError> {
         self.0

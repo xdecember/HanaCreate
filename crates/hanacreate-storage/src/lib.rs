@@ -13,13 +13,15 @@ use hanacreate_document::{
     ColorProfile, ContentId, DigestAlgorithm, Document, DocumentError, Layer, LayerContent, ProceduralStroke,
     StandardPaintOperationKind,
 };
-use hanacreate_format::{FormatError, Limits, PackageBuilder, PackageReader};
+use hanacreate_format::{
+    FormatError, Limits, ObjectSource as FormatObjectSource, PackageReader, PackageWriteError, write_package,
+};
 use hv_identity::{ObjectId, sha256};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{BufReader, BufWriter};
+use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 /// The manifest schema this crate writes.
@@ -83,19 +85,9 @@ impl Manifest {
     }
 }
 
-/// Where a save takes object bytes from. A tile store answers by content ID; returning an error
-/// fails the save before the target file is replaced.
-pub trait ObjectSource {
-    fn object(&self, id: ContentId) -> Result<Vec<u8>, StorageError>;
-}
-
-impl<F> ObjectSource for F
-where
-    F: Fn(ContentId) -> Result<Vec<u8>, StorageError>,
-{
-    fn object(&self, id: ContentId) -> Result<Vec<u8>, StorageError> {
-        self(id)
-    }
+pub trait StreamObjectSource {
+    fn object_len(&self, id: ContentId) -> Result<u64, StorageError>;
+    fn write_object(&self, id: ContentId, output: &mut dyn Write) -> Result<(), StorageError>;
 }
 
 /// How much history a package keeps.
@@ -219,7 +211,7 @@ pub fn content_id(bytes: &[u8]) -> ContentId {
 pub fn save_atomic(
     path: &Path,
     document: &Document,
-    source: &impl ObjectSource,
+    source: &impl StreamObjectSource,
     options: &SaveOptions,
 ) -> Result<SaveReport, StorageError> {
     document.validate()?;
@@ -257,41 +249,30 @@ pub fn save_atomic(
         collect_content_digests(&snapshot.document, &mut digests)?;
     }
     manifest.dependencies = build_dependency_manifest(&manifest.snapshots, &digests, existing.as_mut(), source)?;
-    let mut builder = PackageBuilder::default();
     let mut objects_written = 0usize;
     let mut objects_reused = 0usize;
     let mut plain_bytes = 0u64;
 
     for digest in &digests {
         let content = ContentId::new(DigestAlgorithm::Sha256, *digest);
-        let bytes = match existing.as_mut() {
-            Some(package) => match package.find_object(content)? {
-                Some(bytes) => {
-                    objects_reused += 1;
-                    bytes
-                }
-                None => {
-                    objects_written += 1;
-                    source.object(content)?
-                }
-            },
-            None => {
-                objects_written += 1;
-                source.object(content)?
-            }
-        };
-        if sha256(&bytes) != *digest {
-            return Err(StorageError::DigestMismatch(content));
+        if let Some(package) = existing.as_mut()
+            && let Some(length) = package.object_len(content)?
+        {
+            objects_reused += 1;
+            plain_bytes = plain_bytes.saturating_add(length);
+            continue;
         }
-        plain_bytes = plain_bytes.saturating_add(bytes.len() as u64);
-        builder.add_object(bytes)?;
+        let length = source.object_len(content)?;
+        objects_written += 1;
+        plain_bytes = plain_bytes.saturating_add(length);
     }
 
     let manifest_bytes = serde_json::to_vec(&manifest).map_err(|error| StorageError::Manifest(error.to_string()))?;
-    builder.set_manifest(manifest_bytes);
 
     let temporary = temporary_path(path);
-    let package_bytes = write_package(&builder, &temporary)?;
+    let mut save_source = SaveSource { existing: existing.as_mut(), source };
+    let ids = digests.iter().map(|digest| ObjectId::from_bytes(*digest));
+    let package_bytes = write_package_file(&mut save_source, &manifest_bytes, ids, &temporary)?;
     fs::rename(&temporary, path).map_err(|error| {
         let _ = fs::remove_file(&temporary);
         StorageError::Io(error)
@@ -357,6 +338,13 @@ impl Package {
             Err(FormatError::MissingObject(_)) => Ok(None),
             Err(error) => Err(StorageError::Format(error)),
         }
+    }
+
+    pub fn object_len(&self, id: ContentId) -> Result<Option<u64>, StorageError> {
+        if id.algorithm() != DigestAlgorithm::Sha256 {
+            return Err(StorageError::UnsupportedDigest(id.algorithm()));
+        }
+        Ok(self.reader.object_plain_len(ObjectId::from_bytes(*id.digest())))
     }
 
     pub fn package_len(&self) -> u64 {
@@ -430,7 +418,7 @@ fn build_dependency_manifest(
     snapshots: &[Snapshot],
     digests: &BTreeSet<[u8; 32]>,
     mut existing: Option<&mut Package>,
-    source: &impl ObjectSource,
+    source: &impl StreamObjectSource,
 ) -> Result<ArtworkDependencyManifest, StorageError> {
     let content_objects =
         digests.iter().copied().map(|digest| ContentId::new(DigestAlgorithm::Sha256, digest)).collect::<Vec<_>>();
@@ -452,9 +440,9 @@ fn build_dependency_manifest(
         let bytes = match existing.as_mut() {
             Some(package) => match package.find_object(payload)? {
                 Some(bytes) => bytes,
-                None => source.object(payload)?,
+                None => read_streamed_object(source, payload)?,
             },
-            None => source.object(payload)?,
+            None => read_streamed_object(source, payload)?,
         };
         let stroke =
             ProceduralStroke::decode_payload(&bytes).map_err(|_| StorageError::InvalidStrokeDependency(payload))?;
@@ -576,12 +564,88 @@ fn temporary_path(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
-fn write_package(builder: &PackageBuilder, temporary: &Path) -> Result<u64, StorageError> {
+struct SaveSource<'a, S> {
+    existing: Option<&'a mut Package>,
+    source: &'a S,
+}
+
+impl<S: StreamObjectSource> FormatObjectSource for SaveSource<'_, S> {
+    type Error = StorageError;
+
+    fn object_len(&self, id: ObjectId) -> Result<u64, StorageError> {
+        let content = ContentId::new(DigestAlgorithm::Sha256, *id.as_bytes());
+        if let Some(package) = self.existing.as_ref()
+            && let Some(length) = package.object_len(content)?
+        {
+            return Ok(length);
+        }
+        self.source.object_len(content)
+    }
+
+    fn write_object(&mut self, id: ObjectId, output: &mut dyn Write) -> Result<(), StorageError> {
+        let content = ContentId::new(DigestAlgorithm::Sha256, *id.as_bytes());
+        if let Some(package) = self.existing.as_mut()
+            && let Some(bytes) = package.find_object(content)?
+        {
+            output.write_all(&bytes)?;
+            return Ok(());
+        }
+        self.source.write_object(content, output)
+    }
+}
+
+struct LimitedVecWriter {
+    bytes: Vec<u8>,
+    total: u64,
+    limit: u64,
+}
+
+impl Write for LimitedVecWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let room = self.limit.saturating_sub(self.total);
+        let room = usize::try_from(room).unwrap_or(usize::MAX).min(data.len());
+        if let Some(prefix) = data.get(..room) {
+            self.bytes.extend_from_slice(prefix);
+        }
+        self.total = self.total.saturating_add(data.len() as u64);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn read_streamed_object(source: &impl StreamObjectSource, id: ContentId) -> Result<Vec<u8>, StorageError> {
+    let expected = source.object_len(id)?;
+    let mut writer = LimitedVecWriter { bytes: Vec::new(), total: 0, limit: expected };
+    source.write_object(id, &mut writer)?;
+    if writer.total != expected {
+        return Err(StorageError::StreamLengthMismatch { expected, written: writer.total });
+    }
+    if sha256(&writer.bytes) != *id.digest() {
+        return Err(StorageError::DigestMismatch(id));
+    }
+    Ok(writer.bytes)
+}
+
+fn write_package_file<S>(
+    source: &mut S,
+    manifest: &[u8],
+    ids: impl IntoIterator<Item = ObjectId>,
+    temporary: &Path,
+) -> Result<u64, StorageError>
+where
+    S: FormatObjectSource<Error = StorageError>,
+{
     let file = File::create(temporary)?;
     let mut writer = BufWriter::new(file);
-    if let Err(error) = builder.write_to(&mut writer) {
+    if let Err(error) = write_package(manifest, ids, source, &mut writer) {
         let _ = fs::remove_file(temporary);
-        return Err(StorageError::Format(error));
+        return Err(match error {
+            PackageWriteError::Format(error) => StorageError::Format(error),
+            PackageWriteError::Source(error) => error,
+        });
     }
     let file = match writer.into_inner() {
         Ok(file) => file,
@@ -692,6 +756,22 @@ mod tests {
         }
     }
 
+    struct MemorySource<'a> {
+        objects: &'a BTreeMap<[u8; 32], Vec<u8>>,
+    }
+
+    impl StreamObjectSource for MemorySource<'_> {
+        fn object_len(&self, id: ContentId) -> Result<u64, StorageError> {
+            self.objects.get(id.digest()).map(|bytes| bytes.len() as u64).ok_or(StorageError::MissingObject(id))
+        }
+
+        fn write_object(&self, id: ContentId, output: &mut dyn Write) -> Result<(), StorageError> {
+            let bytes = self.objects.get(id.digest()).ok_or(StorageError::MissingObject(id))?;
+            output.write_all(bytes)?;
+            Ok(())
+        }
+    }
+
     fn save(
         path: &Path,
         document: &Document,
@@ -699,7 +779,7 @@ mod tests {
         reuse_existing: bool,
         saved_at_unix_ms: u64,
     ) -> Result<SaveReport, StorageError> {
-        let source = |id: ContentId| objects.get(id.digest()).cloned().ok_or(StorageError::MissingObject(id));
+        let source = MemorySource { objects };
         save_atomic(
             path,
             document,
@@ -780,7 +860,7 @@ mod tests {
         let mut objects = objects();
         objects.insert(*profile_id.digest(), profile_bytes);
         objects.insert(*stroke_id.digest(), stroke_bytes);
-        let source = |id: ContentId| objects.get(id.digest()).cloned().ok_or(StorageError::MissingObject(id));
+        let source = MemorySource { objects: &objects };
         save_atomic(&path, &artwork, &source, &SaveOptions::default()).expect("save artwork with dependency closure");
         let package = Package::open(&path).expect("reopen package");
         let dependencies = &package.manifest.dependencies;
@@ -865,12 +945,21 @@ mod tests {
         objects: BTreeMap<[u8; 32], Vec<u8>>,
     }
 
-    impl ObjectSource for Failing {
-        fn object(&self, id: ContentId) -> Result<Vec<u8>, StorageError> {
+    impl StreamObjectSource for Failing {
+        fn object_len(&self, id: ContentId) -> Result<u64, StorageError> {
             if self.calls.fetch_add(1, Ordering::SeqCst) == self.fail_on {
                 return Err(StorageError::Io(std::io::Error::other("simulated interruption")));
             }
-            self.objects.get(id.digest()).cloned().ok_or(StorageError::MissingObject(id))
+            self.objects.get(id.digest()).map(|bytes| bytes.len() as u64).ok_or(StorageError::MissingObject(id))
+        }
+
+        fn write_object(&self, id: ContentId, output: &mut dyn Write) -> Result<(), StorageError> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == self.fail_on {
+                return Err(StorageError::Io(std::io::Error::other("simulated interruption")));
+            }
+            let bytes = self.objects.get(id.digest()).ok_or(StorageError::MissingObject(id))?;
+            output.write_all(bytes)?;
+            Ok(())
         }
     }
 
@@ -1043,8 +1132,8 @@ mod tests {
         }
     }
 
-    fn source_of(objects: &BTreeMap<[u8; 32], Vec<u8>>) -> impl Fn(ContentId) -> Result<Vec<u8>, StorageError> + '_ {
-        move |id| objects.get(id.digest()).cloned().ok_or(StorageError::MissingObject(id))
+    fn source_of(objects: &BTreeMap<[u8; 32], Vec<u8>>) -> MemorySource<'_> {
+        MemorySource { objects }
     }
 
     #[test]
@@ -1109,5 +1198,4 @@ mod sqlite;
 pub use sqlite::{
     DurabilityProgress, JournalEntry, RecoveryConfidence, RecoveryIssue, RecoveryReport, SqliteDocumentStore,
     SqliteMetrics, SqliteRevision, SqliteRevisionObjectProvider, SqliteRevisionSummary, SqliteSaveReport,
-    StreamObjectSource,
 };

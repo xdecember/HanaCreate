@@ -3,19 +3,13 @@ use hanacreate_document::{
     Opacity, PixelFormat, RasterContent, Rational, TileCoord,
 };
 use hanacreate_storage::{
-    HistoryPolicy, ObjectSource, Package, SaveOptions, SqliteDocumentStore, StorageError, StreamObjectSource,
-    content_id, save_atomic,
+    HistoryPolicy, Package, SaveOptions, SqliteDocumentStore, StorageError, StreamObjectSource, content_id, save_atomic,
 };
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::time::Instant;
 
 struct Objects(BTreeMap<[u8; 32], Vec<u8>>);
-impl ObjectSource for Objects {
-    fn object(&self, id: ContentId) -> Result<Vec<u8>, StorageError> {
-        self.0.get(id.digest()).cloned().ok_or(StorageError::MissingObject(id))
-    }
-}
 impl StreamObjectSource for Objects {
     fn object_len(&self, id: ContentId) -> Result<u64, StorageError> {
         self.0.get(id.digest()).map(|bytes| bytes.len() as u64).ok_or(StorageError::MissingObject(id))
