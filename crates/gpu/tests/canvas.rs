@@ -1273,6 +1273,99 @@ fn a_stroke_tip_shows_until_the_next_one_replaces_it() {
     assert_eq!(at(&mut canvas, &mut doc, 20), white);
 }
 
+#[test]
+fn a_lifted_stroke_still_being_laid_goes_on_showing() {
+    let Some(gpu) = gpu() else { return };
+    let _check = NoErrors(&gpu);
+    let size = (160, 120);
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let (screen, view) = window_target(&gpu, size, format);
+    let target = || shown_on(&view, format, size, procraft_engine::geom::Affine::IDENTITY, None);
+    let mut doc = Document::new(size.0, size.1);
+    let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+    canvas.set_stamps_at_once(1);
+    let red = StrokeStyle::new(StrokeTool::Paint, [0.8, 0.1, 0.1], 1.0);
+    let layer = doc.current();
+    let stroke_at = |canvas: &mut Canvas, x: f32| {
+        canvas.begin_stroke(layer, red);
+        let stamps: Vec<Stamp> = [x, x + 20.0].iter().map(|&x| Stamp::round(Vec2::new(x, 60.0), 10.0, 0.5)).collect();
+        canvas.add_stamps(&stamps);
+        canvas.end_stroke();
+    };
+    canvas.render(&gpu, &mut doc, Some(target()));
+    let blank = read(&gpu, &screen, size.0, size.1);
+    stroke_at(&mut canvas, 30.0);
+    canvas.render(&gpu, &mut doc, Some(target()));
+    let shown = read(&gpu, &screen, size.0, size.1);
+    assert!(
+        pixel(&shown, size.0, 30, 60) != pixel(&blank, size.0, 30, 60),
+        "the lifted stroke still shows while its end waits"
+    );
+    stroke_at(&mut canvas, 90.0);
+    canvas.undo();
+    canvas.render(&gpu, &mut doc, Some(target()));
+    let undone = read(&gpu, &screen, size.0, size.1);
+    assert_eq!(pixel(&undone, size.0, 90, 60), pixel(&blank, size.0, 90, 60), "undo hides the waiting stroke at once");
+    assert!(pixel(&undone, size.0, 30, 60) != pixel(&blank, size.0, 30, 60), "the first stroke stays");
+    stroke_at(&mut canvas, 70.0);
+    canvas.undo();
+    canvas.redo();
+    canvas.render(&gpu, &mut doc, Some(target()));
+    let redone = read(&gpu, &screen, size.0, size.1);
+    assert!(pixel(&redone, size.0, 70, 60) != pixel(&shown, size.0, 70, 60), "redo shows the waiting stroke again");
+}
+
+#[test]
+fn a_wet_stroke_whose_end_waits_for_catch_up_shows_then_undoes_at_once() {
+    let Some(gpu) = gpu() else { return };
+    let _check = NoErrors(&gpu);
+    let size = (160, 120);
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let (screen, view) = window_target(&gpu, size, format);
+    let target = || shown_on(&view, format, size, procraft_engine::geom::Affine::IDENTITY, None);
+    let mut doc = Document::new(size.0, size.1);
+    let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+    let wet =
+        |pull: f32| StrokeStyle { wet_pull: Some(pull), ..StrokeStyle::new(StrokeTool::Paint, [0.8, 0.1, 0.1], 1.0) };
+    canvas.begin_stroke(doc.current(), wet(0.2));
+    canvas.add_stamps(&[Stamp::round(Vec2::new(20.0, 20.0), 3.0, 1.0)]);
+    canvas.end_stroke();
+    canvas.render(&gpu, &mut doc, None);
+    let _ = canvas.read_composite(&gpu).unwrap();
+    canvas.render(&gpu, &mut doc, None);
+    let before = canvas.read_composite(&gpu).unwrap();
+
+    canvas.begin_stroke(doc.current(), wet(0.85));
+    let stamps: Vec<Stamp> = (0..280)
+        .map(|i| Stamp {
+            time_ms: i as f64 * 400.0 / 280.0,
+            ..Stamp::round(Vec2::new(40.0 + i as f32 * 0.25, 60.0), 10.0, 0.8)
+        })
+        .collect();
+    canvas.add_stamps(&stamps);
+    canvas.end_stroke();
+    canvas.render(&gpu, &mut doc, Some(target()));
+    assert!(canvas.catching_up(), "the wet stroke end waits for the GPU to catch up");
+    assert!(canvas.lays_over_frames(), "the wet stroke has more to lay");
+    let waiting = canvas.read_composite(&gpu).unwrap();
+    assert!(
+        pixel(&waiting, size.0, 40, 60) != pixel(&before, size.0, 40, 60),
+        "the wet paint shows while its end waits"
+    );
+    let waiting_target = read(&gpu, &screen, size.0, size.1);
+    assert!(
+        pixel(&waiting_target, size.0, 40, 60) != pixel(&before, size.0, 40, 60),
+        "the target shows the wet paint while its end waits"
+    );
+
+    canvas.undo();
+    canvas.render(&gpu, &mut doc, Some(target()));
+    let undone = canvas.read_composite(&gpu).unwrap();
+    let undone_target = read(&gpu, &screen, size.0, size.1);
+    assert_eq!(undone, before, "undo hides the wet stroke at once");
+    assert_eq!(pixel(&undone_target, size.0, 40, 60), pixel(&before, size.0, 40, 60));
+}
+
 /// A read beside the frames (a time-lapse frame, the autosave) waits for what they lay a share at
 /// a time only as far as the stroke still open: an ended stroke's queued end counts, the open
 /// stroke's own stamps don't (a read that counted them waited until that stroke ended).

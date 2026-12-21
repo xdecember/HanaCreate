@@ -2679,6 +2679,27 @@ enum Op {
     },
 }
 
+fn makes_step(op: &Op) -> bool {
+    matches!(op, Op::Commit(stroke) if !stroke.pencil)
+        || matches!(
+            op,
+            Op::Clear(..)
+                | Op::Invert(..)
+                | Op::Fill(..)
+                | Op::Record(_)
+                | Op::OutsideChange(_)
+                | Op::Duplicate { .. }
+                | Op::MergeDown { .. }
+                | Op::MergeMany { .. }
+                | Op::ApplyMask { .. }
+                | Op::Flatten { .. }
+                | Op::TransformEnd { commit: true, .. }
+                | Op::Write { .. }
+                | Op::Flip { .. }
+                | Op::Release { keep: true, .. }
+        )
+}
+
 /// A layer being transformed: its pixels from before, which it is redrawn from.
 struct Transforming {
     layer: LayerId,
@@ -4230,27 +4251,7 @@ impl Canvas {
 
     /// Whether an undo is possible, counting queued work.
     pub fn can_undo(&self) -> bool {
-        !self.undo.is_empty()
-            || self.ops.iter().any(|op| {
-                matches!(
-                    op,
-                    Op::Commit(_)
-                        | Op::Clear(..)
-                        | Op::Invert(..)
-                        | Op::Fill(..)
-                        | Op::Record(_)
-                        | Op::OutsideChange(_)
-                        | Op::Duplicate { .. }
-                        | Op::MergeDown { .. }
-                        | Op::MergeMany { .. }
-                        | Op::ApplyMask { .. }
-                        | Op::Flatten { .. }
-                        | Op::TransformEnd { commit: true, .. }
-                        | Op::Write { .. }
-                        | Op::Flip { .. }
-                        | Op::Release { keep: true, .. }
-                )
-            })
+        !self.undo.is_empty() || self.ops.iter().any(makes_step)
     }
 
     pub fn can_redo(&self) -> bool {
@@ -5396,12 +5397,12 @@ impl Canvas {
     /// Undoes the last step; a structural step puts the document back during the next render.
     pub fn undo(&mut self) {
         self.end_stroke();
-        self.ops.push(Op::Undo);
+        self.step_queued(Op::Undo);
     }
 
     pub fn redo(&mut self) {
         self.end_stroke();
-        self.ops.push(Op::Redo);
+        self.step_queued(Op::Redo);
     }
 
     pub fn clear_layer(&mut self, layer: LayerId) {
@@ -8049,8 +8050,7 @@ impl Canvas {
         if history_changed {
             self.collect_layers(doc);
         }
-        // a stroke's own grain goes with it once it has ended
-        if self.active.is_none() && self.stroke_grain.take().is_some() {
+        if self.stroke_shown().is_none() && self.stroke_grain.take().is_some() {
             self.bind_brush_images(device);
         }
 
@@ -11117,7 +11117,7 @@ impl Canvas {
         let mask = doc.mask_of(layer.id).filter(|m| doc.layer(*m).is_some_and(|l| l.visible));
         let mask_view = mask.and_then(|m| self.layers.get(&m)).map(|m| &m.view);
         // the stroke being drawn shows on its layer, or through the mask it is painting
-        let stroke = self.active.filter(|s| (s.layer == layer.id || Some(s.layer) == mask) && !s.pencil);
+        let stroke = self.stroke_shown().filter(|s| (s.layer == layer.id || Some(s.layer) == mask) && !s.pencil);
         // else a fill shown over what is selected, on the layer or its mask
         let fill = self
             .fill_preview
@@ -12604,15 +12604,44 @@ impl Canvas {
             device,
             &self.pipelines.quad_layout,
             [a, b, c, d, mask, self.second_view(device), clip_mask],
-            self.grain_view(),
+            self.stroke_shown().map_or_else(|| self.grain_view(), |s| self.grain_view_of(&s.style)),
             &self.grain_sampler,
             &self.paper_view,
         )
     }
 
-    /// The open stroke's second's texture while it has one (else any, unread).
+    fn stroke_shown(&self) -> Option<ActiveStroke> {
+        let Some((at, ended)) =
+            self.ops.iter().enumerate().find_map(|(i, op)| if let Op::Commit(s) = op { Some((i, **s)) } else { None })
+        else {
+            return self.active;
+        };
+        let (mut stand, mut gone) = (1i64, false);
+        for op in self.ops.iter().skip(at + 1) {
+            match op {
+                Op::Undo => stand -= 1,
+                Op::Redo => stand += 1,
+                op if makes_step(op) => {
+                    gone |= stand <= 0;
+                    stand += 1;
+                }
+                _ => {}
+            }
+        }
+        (stand > 0 && !gone).then_some(ended)
+    }
+
+    fn step_queued(&mut self, op: Op) {
+        for waiting in &self.ops {
+            if let Op::Commit(stroke) = waiting {
+                self.dirty = self.dirty.union(stroke.bounds);
+            }
+        }
+        self.ops.push(op);
+    }
+
     fn second_view(&self, device: &wgpu::Device) -> &wgpu::TextureView {
-        if self.active.is_some_and(|a| a.second.is_some()) {
+        if self.stroke_shown().is_some_and(|s| s.second.is_some()) {
             self.second_stroke.get(device).1
         } else {
             &self.stroke_view
