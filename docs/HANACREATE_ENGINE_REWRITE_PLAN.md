@@ -2,7 +2,7 @@
 
 Status: source reconnaissance, architecture decisions, first native document-kernel slice, the native package path in `crates/hanacreate-storage`, and the layer bridge in `crates/hanacreate-bridge`; renderer migration remains open. The desktop app saves and opens `.hanacreate` files through the bridge. A `.hanacreate` save keeps masks and clipped layers. It refuses an artwork holding a filter layer or a plugin layer instead of writing it without them; `.procraft` still keeps all of them.
 
-Reference state: upstream moved to `bearcraft-studios/procraft` on 2026-12-03; PRs and commits through 2026-12-06 are fetched into `refs/hanacreate/procraft/*` by `tools/refresh-procraft-reference.sh`.
+Reference state: upstream moved to `bearcraft-studios/procraft` on 2026-12-03; PRs and selected commits are fetched into `refs/hanacreate/procraft/*` by `tools/refresh-procraft-reference.sh`. The 2026-12-22 review covers upstream through 2026-12-21 in [UPSTREAM_REVIEW_2026-12-22.md](UPSTREAM_REVIEW_2026-12-22.md).
 Working branch: main.
 
 ## Goals
@@ -97,6 +97,15 @@ Use these as regression scenarios and design evidence. Cherry-pick only a self-c
 | `c70e7ca` | Backend retried once per build or driver | Backend selection evidence, and why the fallback must be reversible. |
 | `54383b4`, `35a9b031` | Slow-frame and stroke logging | Diagnostics fields worth keeping, without the legacy engine. |
 | `#525`, `#523`, `#473`, `#478` | Open upstream PRs | Read before designing canvas-edge paint retention, project undo, wet tips and QuickShape editing. |
+
+## Upstream review 2026-12-22
+
+Full review: [UPSTREAM_REVIEW_2026-12-22.md](UPSTREAM_REVIEW_2026-12-22.md).
+The review covers 466 upstream commits from merge base `237022d2` to `2c47a2b6` (2026-11-24 to 2026-12-21).
+It classifies every commit as BRING (11 clean cherry-picks), BACKPORT (46 manual candidates), REFERENCE (247), FEATURE (22), LATER (42) or SKIP (98).
+The 11 clean cherry-picks target the current Android tablet and desktop path: `7414a95a`, `2042079a`, `26e9df72`, `982441e1`, `19fcecae`, `78781130`, `03eeb095`, `e6782548`, `c39a5b82`, `5783eec0`, `271ee586`.
+The selected new references are pinned in `tools/refresh-procraft-reference.sh` under `refs/hanacreate/procraft/commit/<12>`.
+`#523` merged as `b0b4bed2` with follow-ups `f205d78d` and `4cab384a`; `#525` merged as `27e836b6` and `9939c7f0`. `#473` and `#478` remain unmerged upstream.
 
 ## HanaVeronica integration boundary
 
