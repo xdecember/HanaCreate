@@ -42,8 +42,8 @@ const LIQUIFY_HELD_SLOP: f32 = 3.0;
 const TAP_SLOP: f32 = 24.0;
 /// How far from an item (points) a tap of the selection tool on a plugin's layer still takes it.
 const TAP_REACH: f32 = 6.0;
-/// Each of the fingers tapped together stays short of this (points) from where it landed: this
-/// far, they are moving the canvas.
+/// Each of the fingers tapped together stays short of this (points) from where it landed, and
+/// two of them short of moving the canvas ([`VIEW_SLOP`]).
 const FINGERS_TAP_SLOP: f32 = 15.0;
 /// A touch on the canvas with a panel open moved this far (points) is a drag, not a tap.
 const PANEL_SLOP: f32 = 10.0;
@@ -64,9 +64,41 @@ pub enum CompanionMode {
 const RAPID_REPEAT_MS: f64 = 120.0;
 /// A pen held over the canvas and not heard from for this long (seconds) has gone.
 const PEN_HOVER_STALE_S: f32 = 0.5;
+/// A finger landing this soon (seconds) after the system said the pen was no longer held over the
+/// canvas is still taken by Hover's touch: a system may end the pen's hover as a finger lands,
+/// just before it (one device's input at a time), and Galaxy tablets are said to let no finger
+/// through at all while the S Pen is held over the glass, only as it leaves.
+const HOVER_TOUCH_GRACE_S: f32 = 0.2;
 /// After the pen leaves (lifts, or stops being held over the canvas), a finger landing alone is
 /// still taken for the hand that held it for this long (seconds).
 const PEN_GONE_S: f32 = 0.5;
+
+/// Says in the log, once a run each, how a finger landed with Hover's touch on: while the pen was
+/// held over the canvas (`hovering`), or not (`taken` all the same, its hover having ended just
+/// now), the pen last heard of then at `heard`. Whether a tablet lets a finger through while its
+/// pen is held over the glass then shows in a report's log.
+fn tell_hover_touch(hovering: bool, taken: bool, heard: Option<std::time::Instant>) {
+    static WHILE_HOVERING: AtomicBool = AtomicBool::new(false);
+    static NOT_HOVERING: AtomicBool = AtomicBool::new(false);
+    if hovering {
+        if !WHILE_HOVERING.swap(true, Ordering::Relaxed) {
+            log::info!("Hover's touch: a finger landed while the pen was held over the canvas");
+        }
+        return;
+    }
+    if NOT_HOVERING.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let taken = if taken { "taken" } else { "not taken" };
+    match heard {
+        Some(at) => log::info!(
+            "Hover's touch: a finger landed with the pen not held over the canvas, last heard of {} ms before ({taken})",
+            at.elapsed().as_millis()
+        ),
+        None => log::info!("Hover's touch: a finger landed with no pen held over the canvas yet ({taken})"),
+    }
+}
+
 /// A pen has given a pressure over nothing since the app started: each artwork's touches begin
 /// knowing it.
 static PEN_PRESSURE: AtomicBool = AtomicBool::new(false);
@@ -636,6 +668,9 @@ pub(crate) struct Touches {
     /// When the pen was last told held over the canvas (none: it has left), and Hover's touch:
     /// where its finger last was (window x) and how far apart two fingers last were.
     pen_hovering: Option<std::time::Instant>,
+    /// When the system last said the pen was no longer held over the canvas (see
+    /// [`HOVER_TOUCH_GRACE_S`]).
+    hover_ended: Option<std::time::Instant>,
     /// The pen on the canvas, when it last lifted (its input's time, milliseconds), and when it was
     /// last no longer held over it.
     pen_pointer: Option<u64>,
@@ -755,6 +790,7 @@ impl Default for Touches {
             pan_last: None,
             panned: false,
             pen_hovering: None,
+            hover_ended: None,
             pen_pointer: None,
             pen_lifted_ms: None,
             pen_left: None,
@@ -1253,8 +1289,10 @@ impl CanvasSession {
         let now = std::time::Instant::now();
         if hovering {
             t.pen_hovering = Some(now);
+            t.hover_ended = None;
         } else if t.pen_hovering.take().is_some() {
             t.pen_left = Some(now);
+            t.hover_ended = Some(now);
         }
         let lone = matches!(t.mode, Mode::Finger | Mode::Idle | Mode::Pick | Mode::Held);
         if hovering && !was_near && Self::pen_near(&t, None) && !t.down.is_empty() && t.modify_pointer.is_none() && lone
@@ -2035,9 +2073,19 @@ impl CanvasSession {
             out.push(TouchCommand::Pick { x: at.0, y: at.1 });
             return;
         }
-        // Hover: with the pen held over the canvas, a finger drags the opacity and a pinch the size
+        // Hover: with the pen held over the canvas (or its hover ended by the system just now, see
+        // `HOVER_TOUCH_GRACE_S`), a finger drags the opacity and a pinch the size
         let hovering = t.pen_hovering.is_some_and(|at| at.elapsed().as_secs_f32() < PEN_HOVER_STALE_S);
-        if kind == PointerKind::Finger && hovering && t.settings.hover_touch && self.shared.lock().shape.is_none() {
+        let just_ended =
+            t.pen_pointer.is_none() && t.hover_ended.is_some_and(|at| at.elapsed().as_secs_f32() < HOVER_TOUCH_GRACE_S);
+        if kind == PointerKind::Finger && t.settings.hover_touch {
+            tell_hover_touch(hovering, just_ended, t.pen_hovering.or(t.hover_ended));
+        }
+        if kind == PointerKind::Finger
+            && (hovering || just_ended)
+            && t.settings.hover_touch
+            && self.shared.lock().shape.is_none()
+        {
             t.stroke_pointer = id;
             t.hover_x = at.0;
             t.hover_spread = 0.0;
@@ -3049,7 +3097,12 @@ impl CanvasSession {
         t.pinch.drain(..old);
         t.last = (x, y, d, angle);
         let gone: f32 = t.down.iter().map(|d| dist(d.at, d.from)).sum();
-        t.view_moving |= gone >= VIEW_SLOP * t.scale;
+        if !t.view_moving && gone >= VIEW_SLOP * t.scale {
+            t.view_moving = true;
+            // once the canvas moves, turns or zooms, the fingers are no tap and no hold that
+            // repeats an undo or redo, however little each has gone: never both
+            t.tap_moved = f32::INFINITY;
+        }
         // from where they are when it starts, so it doesn't jump
         if t.view_moving {
             self.view_gesture(lx, ly, x - lx, y - ly, scale, turn);
@@ -3403,9 +3456,9 @@ mod tests {
     fn fingers_pinched_or_turned_a_little_are_still_a_tap() {
         let s = session();
         s.set_display_scale(1.0);
-        // each short of the tap's reach by itself, though they part by more: a tap, as each
-        // finger alone decides
-        for (dx, dy) in [(-8.0, 0.0), (0.0, 8.0), (10.0, 0.0)] {
+        // each short of the tap's reach by itself, and both short of moving the canvas: a tap,
+        // though they part
+        for (dx, dy) in [(-4.0, 0.0), (0.0, 4.0), (3.0, 3.0)] {
             s.touch_down(1, PointerKind::Finger, at(100.0, 100.0, 500.0));
             s.touch_down(2, PointerKind::Finger, at(200.0, 100.0, 510.0));
             s.touch_move(1, at(100.0 + dx, 100.0 + dy, 530.0));
@@ -3419,6 +3472,124 @@ mod tests {
             .map(|i| Finger { lands: 20.0 * f64::from(i), lifts: 200.0, drift: 9.0, towards: 2.1 * i as f32 })
             .collect();
         assert!(redid_once(&real_tap(&s, &fingers, 1.5, 8.0, true)));
+    }
+
+    /// Two fingers `spread` points apart about the window's middle: they land 10 ms apart, rest
+    /// `rest` ms, turn `degrees` over `ms`, moving every 8 ms (in one event, as Android gives
+    /// them, or each its own, as the desktop does), rest `hold` ms more and lift 10 ms apart, the
+    /// touches' waits running as they come due. What the touches asked for, and how far (degrees)
+    /// the canvas had turned (either way) as the first lifted.
+    fn turn_fingers(
+        s: &CanvasSession,
+        spread: f32,
+        degrees: f32,
+        timing: (f64, f64, f64),
+        batched: bool,
+    ) -> (Vec<TouchCommand>, f32) {
+        let (rest, ms, hold) = timing;
+        let scale = s.shared.lock().display_scale;
+        let rotation = || s.shared.lock().view.map_or(0.0, |v| v.rotation());
+        let finger = |id: u64, angle: f32, at_ms: f64| {
+            let (half, way) = (spread * scale / 2.0, if id == 1 { std::f32::consts::PI } else { 0.0 });
+            at(400.0 + half * (angle + way).cos(), 300.0 + half * (angle + way).sin(), at_ms)
+        };
+        let start = rotation();
+        let mut out = Vec::new();
+        let tick = |out: &mut Vec<TouchCommand>, now: f64| {
+            while let Some(due) = s.touch_deadline().filter(|due| *due <= now) {
+                out.extend(s.touch_tick(due));
+            }
+        };
+        out.extend(s.touch_down(1, PointerKind::Finger, finger(1, 0.3, 0.0)));
+        out.extend(s.touch_down(2, PointerKind::Finger, finger(2, 0.3, 10.0)));
+        let (from, end) = (10.0 + rest, 10.0 + rest + ms + hold);
+        // the last move where they lift
+        let mut times: Vec<f64> = (1..).map(|k| 10.0 + 8.0 * f64::from(k)).take_while(|now| *now < end).collect();
+        times.push(end);
+        for now in times {
+            tick(&mut out, now);
+            let part = ((now - from) / ms.max(1.0)).clamp(0.0, 1.0) as f32;
+            let angle = 0.3 + degrees.to_radians() * part;
+            let moves = vec![
+                TouchMove { id: 1, samples: finger(1, angle, now) },
+                TouchMove { id: 2, samples: finger(2, angle, now) },
+            ];
+            if batched {
+                out.extend(s.touch_moves(moves));
+            } else {
+                for m in moves {
+                    out.extend(s.touch_move(m.id, m.samples));
+                }
+            }
+        }
+        let turned = (rotation() - start).to_degrees().abs();
+        let angle = 0.3 + degrees.to_radians();
+        out.extend(s.touch_up(1, finger(1, angle, end)));
+        tick(&mut out, end + 10.0);
+        out.extend(s.touch_up(2, finger(2, angle, end + 10.0)));
+        (out, turned)
+    }
+
+    #[test]
+    fn two_fingers_that_turn_the_canvas_don_t_undo() {
+        // fingers 120 pt apart turned 10 degrees in 200 ms: each goes 10.5 pt, short of a tap's
+        // 15 by itself, but the canvas turns (about 5 of the 10 degrees, from where it began to)
+        for batched in [true, false] {
+            let s = shown(1.0);
+            let (out, turned) = turn_fingers(&s, 120.0, 10.0, (0.0, 200.0, 0.0), batched);
+            assert!(!out.contains(&TouchCommand::Undo), "{out:?}");
+            assert!(turned > 4.0 && turned < 10.0, "{turned}");
+            // turned slowly after a short rest, then held: no undo as it turns, nor any repeated
+            // from the hold (the hold's 650 ms came once the canvas had begun to turn, at about
+            // 460 ms)
+            let s = shown(1.0);
+            let (out, turned) = turn_fingers(&s, 120.0, 12.0, (300.0, 400.0, 1000.0), batched);
+            assert!(!out.contains(&TouchCommand::Undo), "{out:?}");
+            assert!(turned > 6.0, "{turned}");
+            // a real two-finger tap still undoes, once, and leaves the canvas as it was
+            let s = shown(1.0);
+            let (out, turned) = turn_fingers(&s, 120.0, 0.0, (0.0, 80.0, 0.0), batched);
+            assert_eq!(out.iter().filter(|c| **c == TouchCommand::Undo).count(), 1, "{out:?}");
+            assert_eq!(turned, 0.0);
+            // and held still, it repeats
+            let s = shown(1.0);
+            let (out, _) = turn_fingers(&s, 120.0, 0.0, (0.0, 80.0, 1000.0), batched);
+            assert!(out.iter().filter(|c| **c == TouchCommand::Undo).count() > 1, "{out:?}");
+        }
+    }
+
+    #[test]
+    fn fingers_never_both_turn_the_canvas_and_undo() {
+        // a sweep: screens of a point a pixel and two; how far apart; how far turned (degrees);
+        // how quickly (ms, all within a tap's time)
+        let mut cases = 0;
+        for scale in [1.0, 2.0] {
+            for batched in [true, false] {
+                for spread in [60.0f32, 100.0, 150.0, 250.0] {
+                    for degrees in [1.0f32, 2.0, 3.0, 4.0, 6.0, 8.0, 10.0, 12.0, 15.0, 20.0, 30.0] {
+                        for ms in [60.0, 120.0, 200.0, 280.0] {
+                            let s = shown(1.0);
+                            s.set_display_scale(scale);
+                            let (out, turned) = turn_fingers(&s, spread, degrees, (0.0, ms, 0.0), batched);
+                            let undid = out.contains(&TouchCommand::Undo);
+                            let case =
+                                format!("{spread} pt apart, {degrees} deg in {ms} ms at {scale}, batched {batched}");
+                            assert!(!(undid && turned != 0.0), "{case}: undid, turned {turned}");
+                            // each finger goes the chord of its arc; both together past the
+                            // canvas's slop turn it, short of it they tap
+                            let each = spread * (degrees.to_radians() / 2.0).sin();
+                            if 2.0 * each >= VIEW_SLOP + 0.5 {
+                                assert!(!undid && turned != 0.0, "{case}: each {each} pt, turned {turned}");
+                            } else if 2.0 * each < VIEW_SLOP - 0.5 {
+                                assert!(undid && turned == 0.0, "{case}: each {each} pt, turned {turned}");
+                            }
+                            cases += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 704);
     }
 
     #[test]
@@ -4911,6 +5082,63 @@ mod tests {
         assert_eq!(s.touch_layer_opacity(), None);
     }
 
+    /// A Galaxy Tab S10 Ultra's S Pen (Discord): Hover's touch did nothing there. The system may
+    /// end the pen's hover as a finger lands, just before the finger comes, and Galaxy tablets let
+    /// no finger through while the S Pen is held over the glass, only as it leaves it: a finger
+    /// landing within [`HOVER_TOUCH_GRACE_S`] of the hover's end is still Hover's, dragging the
+    /// opacity and pinching the size to its lift. Later, or with the pen on the glass, it is not:
+    /// it paints, or is the hand's.
+    #[test]
+    fn a_finger_landing_as_the_system_ends_the_pen_s_hover_is_still_hover_s() {
+        let s = session();
+        s.shared.lock().window_size = (1000, 800);
+        s.set_brush_size(0.5);
+        s.set_brush_opacity(0.5);
+        s.set_touch_settings(TouchSettings { hover_touch: true, ..TouchSettings::default() });
+        // the hover ended as the finger came: a fifth of the window across adds a fifth
+        s.set_touch_pen_hovering(true);
+        s.set_touch_pen_hovering(false);
+        s.touch_down(1, PointerKind::Finger, at(100.0, 100.0, 0.0));
+        assert_eq!(s.touch_move(1, at(300.0, 100.0, 16.0)), vec![TouchCommand::BrushChanged]);
+        assert!((s.info().opacity - 0.7).abs() < 1e-4, "{}", s.info().opacity);
+        // a second finger, the pen still away: twice as far apart, twice the size
+        s.touch_down(2, PointerKind::Finger, at(400.0, 100.0, 20.0));
+        s.touch_move(2, at(500.0, 100.0, 30.0));
+        assert!((s.info().size - 1.0).abs() < 1e-4, "{}", s.info().size);
+        s.touch_up(2, at(500.0, 100.0, 40.0));
+        let out = s.touch_up(1, at(300.0, 100.0, 50.0));
+        assert!(!out.contains(&TouchCommand::StrokeEnded), "{out:?}");
+        // just within the grace: still Hover's
+        let within = std::time::Duration::from_secs_f32(HOVER_TOUCH_GRACE_S * 0.75);
+        s.set_touch_pen_hovering(true);
+        s.set_touch_pen_hovering(false);
+        s.touches().hover_ended = std::time::Instant::now().checked_sub(within);
+        s.touch_down(1, PointerKind::Finger, at(300.0, 100.0, 100.0));
+        assert_eq!(s.touch_move(1, at(200.0, 100.0, 116.0)), vec![TouchCommand::BrushChanged]);
+        assert!((s.info().opacity - 0.6).abs() < 1e-4, "{}", s.info().opacity);
+        s.touch_up(1, at(200.0, 100.0, 130.0));
+        // past it: the finger paints
+        let past = std::time::Duration::from_secs_f32(HOVER_TOUCH_GRACE_S + 0.05);
+        s.set_touch_pen_hovering(true);
+        s.set_touch_pen_hovering(false);
+        s.touches().hover_ended = std::time::Instant::now().checked_sub(past);
+        s.touches().pen_left = None;
+        s.touch_down(1, PointerKind::Finger, at(10.0, 10.0, 200.0));
+        s.touch_move(1, at(60.0, 10.0, 220.0));
+        assert!(s.touch_up(1, at(60.0, 10.0, 240.0)).contains(&TouchCommand::StrokeEnded));
+        assert!((s.info().opacity - 0.6).abs() < 1e-4, "the opacity left as it was");
+        // the hover ended as the pen came down to draw: a finger landing is the hand's, not Hover's
+        s.set_touch_pen_hovering(true);
+        s.set_touch_pen_hovering(false);
+        s.touch_down(5, PointerKind::Stylus, at(300.0, 300.0, 300.0));
+        assert!(s.touch_down(1, PointerKind::Finger, at(100.0, 500.0, 310.0)).is_empty());
+        s.touch_move(1, at(300.0, 500.0, 320.0));
+        s.touch_move(5, at(340.0, 320.0, 330.0));
+        assert!(s.touch_up(5, at(360.0, 330.0, 340.0)).contains(&TouchCommand::StrokeEnded));
+        s.touch_up(1, at(300.0, 500.0, 350.0));
+        assert!((s.info().opacity - 0.6).abs() < 1e-4, "the opacity left as it was");
+    }
+
     #[test]
     fn hover_s_finger_drags_the_opacity_and_two_pinch_the_size() {
         let s = session();
@@ -4935,8 +5163,9 @@ mod tests {
         assert!((s.info().opacity - 0.75).abs() < 1e-4, "{}", s.info().opacity);
         let out = s.touch_up(1, at(250.0, 100.0, 50.0));
         assert!(!out.contains(&TouchCommand::StrokeEnded), "{out:?}");
-        // the pen gone, a finger paints again
+        // the pen gone (a while ago), a finger paints again
         s.set_touch_pen_hovering(false);
+        s.touches().hover_ended = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(1));
         s.touch_down(1, PointerKind::Finger, at(10.0, 10.0, 100.0));
         s.touch_move(1, at(60.0, 10.0, 120.0));
         assert!(s.touch_up(1, at(60.0, 10.0, 140.0)).contains(&TouchCommand::StrokeEnded));

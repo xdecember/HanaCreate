@@ -443,7 +443,7 @@ impl LiquifyRun {
         let way = moved * (1.0 / length);
         let mut along = 0.0;
         while along < length {
-            let left = (length - along).clamp(1.0, gap);
+            let left = (length - along).clamp(gap.min(1.0), gap);
             if left > gap * 0.25 {
                 let speed = wide * (self.signed() + 3.0);
                 let at = from + moved * (along / length) + turned(way, FRAC_PI_2) * (wide * 0.25 * self.signed());
@@ -655,6 +655,18 @@ mod tests {
             stirred.tick(1.0 / 60.0, brush(LiquifyKind::Push, 0.6));
         }
         assert!(!stirred.going(), "{} still going", stirred.movers.len());
+    }
+
+    #[test]
+    fn a_push_of_any_size_throws_pieces_off() {
+        // the smallest brushes' pieces are closer than a pixel
+        for size in [0.0, 0.01, 0.05, 0.1, 0.108, 0.11, 0.5, 1.0] {
+            let small = LiquifyBrush { size, ..brush(LiquifyKind::Push, 0.3) };
+            let mut run = LiquifyRun::default();
+            let steps = run.along(&[at(0.0), at(0.4), at(40.0), at(40.5)], false, small);
+            assert!(total(&steps) > 0.0 && run.going(), "size {size}");
+            assert!(run.movers.len() <= MOST_MOVERS);
+        }
     }
 
     #[test]

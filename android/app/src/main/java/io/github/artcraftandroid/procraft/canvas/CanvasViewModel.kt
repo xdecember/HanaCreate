@@ -1984,7 +1984,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     /**
      * Puts [copy] (premultiplied, as kept here) on the system's clipboard in place of what it held: a
-     * PNG other apps paste, its transparency kept, from the app's files. Made off the main thread, as
+     * PNG other apps paste, its transparency kept, from the app's files, marked sensitive so keyboards
+     * don't keep it in clipboards of their own (see [markedAsPictureCopy]). Made off the main thread, as
      * a big canvas takes a moment. Whatever goes wrong on the way (a picture too big to make, a
      * system that refuses it) costs only other apps' paste, told once: the copy stays here to paste.
      */
@@ -2008,7 +2009,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 val superseded = turn != clipTurn
                 val uri = if (written && !superseded) runCatching { androidx.core.content.FileProvider.getUriForFile(app, app.packageName + ".files", file) }.getOrNull() else null
                 val board = systemClipboard
-                val put = uri != null && board != null && runCatching { board.setPrimaryClip(android.content.ClipData.newUri(app.contentResolver, "Picture", uri)) }.isSuccess
+                val put = uri != null && board != null && runCatching { board.setPrimaryClip(markedAsPictureCopy(android.content.ClipData.newUri(app.contentResolver, "Picture", uri))) }.isSuccess
                 if (put) {
                     clipUri = uri
                     clipPutAt = runCatching { board?.primaryClipDescription?.timestamp }.getOrNull()
@@ -3844,6 +3845,9 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     /** The canvas view's ear for a pen's side button that comes as a key (true: the second), and what it did. */
     var penKeyHeard: ((second: Boolean, action: PenKeyAction) -> Unit)? = null
+
+    /** When the pen's last event came over the canvas (the input clock, milliseconds; never: 0), for the log to tell a key that comes with it near. */
+    var penHeardAt = 0L
 
     /** The canvas view's touch input, for what covers the canvas and passes its touches on (the guide editor). */
     var canvasTouch: ((android.view.MotionEvent) -> Boolean)? = null
@@ -8551,7 +8555,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun chooseCurveChannel(channel: Int) {
-        session?.adjustmentCurveChannel(channel.coerceIn(0, 3).toUInt())
+        session?.adjustmentCurveChannel(curveChannelChosen(channel, curveChannels).toUInt())
         readAdjust()
     }
 
@@ -10569,3 +10573,5 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     }
 }
 
+/** The curves channel a tap on row [row] of [channels] chooses: Gamma, Red, Green, Blue, and Alpha when there are five. */
+internal fun curveChannelChosen(row: Int, channels: Int): Int = row.coerceIn(0, (channels - 1).coerceAtLeast(0))
