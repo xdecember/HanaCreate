@@ -1,6 +1,10 @@
 use std::{fs::File, io};
 
-use clipfile::{ClipFile, Database, PixelFormat, RasterDataState, VectorStrokeKind};
+use serde_json::{Value, json};
+
+use clipfile::{
+    BrushEffector, BrushEffectorGraph, BrushStyle, ClipFile, Database, PixelFormat, RasterDataState, VectorStrokeKind,
+};
 
 use crate::document::{BlendMode, Document, Layer, LayerId, LayerKind, working_memory_budget};
 
@@ -179,6 +183,7 @@ impl ClipArtwork {
             let sources = database.vector_data_sources(*source_id, file.limits())?;
             let mut converted = Vec::new();
             let mut raw_sources = Vec::new();
+            let mut brush_style_ids = std::collections::BTreeSet::new();
             let mut unsupported = false;
             for source in sources {
                 let vector = file.read_vector(&database, &source, file.limits())?;
@@ -188,6 +193,9 @@ impl ClipArtwork {
                         unsupported = true;
                         continue;
                     };
+                    if let Some(style_id) = style.brush_style_id() {
+                        brush_style_ids.insert(style_id);
+                    }
                     if !stroke.is_semantically_supported() || style.kind() != VectorStrokeKind::Normal {
                         unsupported = true;
                         continue;
@@ -222,13 +230,36 @@ impl ClipArtwork {
                 }
             }
             if !raw_sources.is_empty() {
+                let mut styles = Vec::with_capacity(brush_style_ids.len());
+                for style_id in brush_style_ids {
+                    if let Some(style) = database.brush_style(style_id, file.limits())? {
+                        styles.push(style);
+                    }
+                }
+                let graph_ids =
+                    styles.iter().flat_map(brush_style_graph_ids).flatten().collect::<std::collections::BTreeSet<_>>();
+                let mut graphs = Vec::with_capacity(graph_ids.len());
+                for graph_id in graph_ids {
+                    if let Some(graph) = database.brush_effector_graph(graph_id, file.limits())? {
+                        graphs.push(graph);
+                    }
+                }
+                let metadata = json!({
+                    "canvas_id": canvas_id,
+                    "brush_styles": styles.iter().map(brush_style_value).collect::<Vec<_>>(),
+                    "effector_graphs": graphs.iter().map(brush_graph_value).collect::<Vec<_>>(),
+                });
+                let metadata = serde_json::to_vec(&metadata).map_err(|_| ClipError::Invalid("brush metadata"))?;
                 let mut data = b"HCVD".to_vec();
-                data.extend_from_slice(&1_u32.to_le_bytes());
+                data.extend_from_slice(&2_u32.to_le_bytes());
                 data.extend_from_slice(&(raw_sources.len() as u32).to_le_bytes());
                 for source in raw_sources {
                     data.extend_from_slice(&(source.len() as u64).to_le_bytes());
                     data.extend_from_slice(&source);
                 }
+                data.extend_from_slice(b"HCBR");
+                data.extend_from_slice(&(metadata.len() as u64).to_le_bytes());
+                data.extend_from_slice(&metadata);
                 if !document.set_plugin_layer(*target_id, "com.hanacreate.clip-vector".to_owned(), data) {
                     return Err(ClipError::Invalid("vector layer attachment"));
                 }
@@ -438,6 +469,92 @@ impl ClipArtwork {
     pub fn unsupported_animation_tracks(&self) -> u32 {
         self.unsupported_animation_tracks
     }
+}
+
+fn hex_bytes(bytes: &[u8]) -> String {
+    let mut output = String::with_capacity(bytes.len().saturating_mul(2));
+    let digit = |nibble: u8| {
+        if nibble < 10 { b'0' + nibble } else { b'a' + nibble - 10 }
+    };
+    for byte in bytes {
+        output.push(char::from(digit(byte >> 4)));
+        output.push(char::from(digit(byte & 0x0f)));
+    }
+    output
+}
+
+fn brush_effector_value(effector: &BrushEffector) -> Value {
+    json!({
+        "raw": hex_bytes(effector.raw()),
+        "flags": effector.flags(),
+        "auxiliary_word": effector.auxiliary_word(),
+        "graph_id": effector.graph_id(),
+    })
+}
+
+fn brush_style_graph_ids(style: &BrushStyle) -> [Option<u32>; 9] {
+    [
+        style.size_effector().graph_id(),
+        style.opacity_effector().graph_id(),
+        style.flow_effector().graph_id(),
+        style.interval_effector().graph_id(),
+        style.thickness_effector().graph_id(),
+        style.texture_density_effector().graph_id(),
+        style.sub_color_effector().graph_id(),
+        style.spray_size_effector().graph_id(),
+        style.spray_density_effector().graph_id(),
+    ]
+}
+
+fn brush_style_value(style: &BrushStyle) -> Value {
+    json!({
+        "id": style.id(),
+        "canvas_id": style.canvas_id(),
+        "next_id": style.next_id(),
+        "style_flags": style.style_flags(),
+        "pen_radius": style.pen_radius(),
+        "size_effector": brush_effector_value(style.size_effector()),
+        "opacity_effector": brush_effector_value(style.opacity_effector()),
+        "flow_base": style.flow_base(),
+        "flow_effector": brush_effector_value(style.flow_effector()),
+        "anti_alias": style.anti_alias(),
+        "mipmap_index_to_plot": style.mipmap_index_to_plot(),
+        "hardness": style.hardness(),
+        "interval_base": style.interval_base(),
+        "interval_effector": brush_effector_value(style.interval_effector()),
+        "thickness_base": style.thickness_base(),
+        "thickness_effector": brush_effector_value(style.thickness_effector()),
+        "rotation_base": style.rotation_base(),
+        "rotation_effector": style.rotation_effector(),
+        "rotation_random": style.rotation_random(),
+        "pattern_style_id": style.pattern_style_id(),
+        "composite_mode": style.composite_mode(),
+        "texture_pattern_id": style.texture_pattern_id(),
+        "texture_flags": style.texture_flags(),
+        "texture_scale": style.texture_scale(),
+        "texture_rotation": style.texture_rotation(),
+        "texture_density_base": style.texture_density_base(),
+        "texture_density_effector": brush_effector_value(style.texture_density_effector()),
+        "sub_color_base": style.sub_color_base(),
+        "sub_color_effector": brush_effector_value(style.sub_color_effector()),
+        "spray_flags": style.spray_flags(),
+        "spray_size_base": style.spray_size_base(),
+        "spray_size_effector": brush_effector_value(style.spray_size_effector()),
+        "spray_density_base": style.spray_density_base(),
+        "spray_density_effector": brush_effector_value(style.spray_density_effector()),
+        "fixed_spray_id": style.fixed_spray_id(),
+    })
+}
+
+fn brush_graph_value(graph: &BrushEffectorGraph) -> Value {
+    json!({
+        "id": graph.id(),
+        "canvas_id": graph.canvas_id(),
+        "next_id": graph.next_id(),
+        "point_stride": graph.point_stride(),
+        "points": graph.points().iter().map(|point| [point.input(), point.output()]).collect::<Vec<_>>(),
+        "raw_points": hex_bytes(graph.raw_points()),
+    })
 }
 
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
