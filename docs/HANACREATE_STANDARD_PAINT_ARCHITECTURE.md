@@ -185,7 +185,7 @@ the expected recovered space justifies the I/O cost.
 The `hanacreate-storage` example compared the SQLite revision store with the streaming HNCREAT1
 package using sparse synthetic 256×256 raster tile objects. The fixture contained 11 objects at
 1920×1080 (2.5 MiB uncompressed) and 35 objects at 3840×2160 (about 8.5 MiB uncompressed). Timings
-below are one run per operation on the RMX1971 development host; they are a baseline, not a
+below are one run per operation on the development host; they are a baseline, not a
 statistical benchmark.
 
 | Workload | HNCREAT1 | SQLite |
@@ -323,7 +323,7 @@ The current native Standard Paint milestone passed the focused test script:
 Three consecutive runs of `cargo run --locked -p hanacreate-storage --example storage_bakeoff`
 used sparse 1920x1080 and 3840x2160 documents with 10 and 34 distinct 256x256 RGBA8 tile
 objects. The second revision changed metadata only; the third added one tile. The following are
-medians from those three runs on RMX1971's connected Linux host (not Android device storage):
+medians from those three runs on the development host's connected Linux host (not Android device storage):
 
 | Measurement | 1920x1080 HNCREAT1 | 1920x1080 SQLite | 3840x2160 HNCREAT1 | 3840x2160 SQLite |
 |---|---:|---:|---:|---:|

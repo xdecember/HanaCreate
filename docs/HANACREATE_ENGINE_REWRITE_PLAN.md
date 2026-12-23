@@ -34,7 +34,7 @@ The upstream renderer's Canvas initializes resident_budget to zero, and its docu
 - crates/core/src/layers.rs turns the device budget into a per-canvas budget after reserving working textures.
 - crates/gpu/src/canvas.rs uses zero as the no-limit sentinel and otherwise parks layer textures and packs older undo history.
 
-Conclusion: "Android never initializes a nonzero residency budget" is not supported by the inspected upstream source. The policy may still be too generous for a particular GPU, driver, canvas size or simultaneous workload. Measure peak process RSS, GPU allocation where exposed, resident/parked layer bytes, readback/upload volume, frame-time percentiles and OS memory-pressure events on SM-P610 and RMX1971 before changing policy.
+Conclusion: "Android never initializes a nonzero residency budget" is not supported by the inspected upstream source. The policy may still be too generous for a particular GPU, driver, canvas size or simultaneous workload. Measure peak process RSS, GPU allocation where exposed, resident/parked layer bytes, readback/upload volume, frame-time percentiles and OS memory-pressure events on the device under test before changing policy.
 
 ### GPU idle polling
 
@@ -218,6 +218,6 @@ Add crate dependency-layer checks so UI/platform adapters cannot leak into the d
 - All layer blend modes pass CPU golden vectors and GPU parity tests on Vulkan and GLES; unsupported paths fail safely.
 - Large layered projects open, paint, save, reopen, undo and export without unbounded GPU residency or full-canvas readback.
 - Save interruption preserves the previous committed snapshot; recovery and version restore are tested.
-- Storage benchmarks report bytes, encode/decode time, peak memory and reuse across successive versions on desktop and RMX1971/SM-P610.
+- Storage benchmarks report bytes, encode/decode time, peak memory and reuse across successive versions on desktop and the device under test.
 - No ProCraft-only fixed canvas/PSD/CLIP limit survives unless a documented external format or hardware constraint requires it.
 - Every performance claim includes repeatable workloads, device/driver identity, p50/p95 frame/input latency, CPU wakeups, peak memory and battery/energy measurements where available.

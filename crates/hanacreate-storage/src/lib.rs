@@ -262,11 +262,7 @@ pub fn save_atomic(
 
     for digest in &digests {
         let content = ContentId::new(DigestAlgorithm::Sha256, *digest);
-        let reused = existing
-            .as_mut()
-            .map(|package| package.object_len(content))
-            .transpose()?
-            .flatten();
+        let reused = existing.as_mut().map(|package| package.object_len(content)).transpose()?.flatten();
         let length = if let Some(length) = reused {
             objects_reused += 1;
             length

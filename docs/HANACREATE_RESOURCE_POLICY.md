@@ -83,7 +83,7 @@ The native-session decoded-tile regression and renderer GPU-cache integration te
 allocation/eviction checks. The GPU benchmark is a tile-kernel microbenchmark, not yet a complete
 interactive-canvas compositor benchmark.
 
-### RMX1971 ARM64 benchmark result
+### Benchmark result
 
 Debug build, 20,000 requests per pressure state, 256 × 256 tiles (4 bytes per CPU pixel and 8
 bytes per GPU pixel). The old full-canvas accounting estimate is 113 layers for a 6103 × 1500
@@ -127,7 +127,7 @@ Timings are host-specific policy costs, not GPU frame times or end-user performa
   into the artwork one at a time. The page-count-vs-layer-budget rejection is gone. The render target
   defaults to 300 DPI and uses the supported canvas edge as its upper dimension boundary.
 
-### Import stress results (RMX1971 ARM64)
+### Import stress results
 
 - The 113-layer PSD integration test passed. Its 116 MiB PSD contained 113 layers at 6103 × 1500
   (about 35 MiB decoded per layer). Import completed in 565.1 s with a measured peak of 140 MiB,
@@ -139,7 +139,7 @@ Timings are host-specific policy costs, not GPU frame times or end-user performa
   crates/core/zig/preload_policy.zig`. The default native CPU target raised SIGILL on this kernel;
   baseline code generation executes correctly.
 
-### Matched cache benchmarks (RMX1971 / Turnip Adreno 616)
+### Matched cache benchmarks
 
 Run both reproducible benchmark harnesses; they share a SQLite evidence database and retain
 revision/diff fingerprints, binary hashes, raw trials, memory samples, CPU busy percentage, thermal

@@ -42,7 +42,7 @@ Memory admission is rechecked between the two phases. The policy lives in `crate
 - No HVS repository dependency; this is an application-local scheduling policy.
 - The memory gate observes system-wide available memory; it does not measure HanaCreate PSS, GPU/VRAM use, storage pressure, thermal headroom or CPU saturation. Zig implements only the deterministic admission rule; it does not own scheduling, Android metrics, resource enforcement or a complete AH-ARS implementation.
 - The GPU call is synchronous and cannot be preempted once entered. The continuation check prevents starting the next phase after the user leaves the gallery, but does not interrupt an in-progress driver/device initialization. The brush-library byte cap bounds the source JSON admitted for speculative decode, not the total memory occupied by referenced images.
-- Measure first frame, first artwork open, brush-library warm time, GPU initialization time, peak PSS/RSS, page faults and frame-time percentiles on the SM-P610 and lower-memory devices. Compare disabled/enabled under cold and warm cache conditions and under memory pressure.
+- Measure first frame, first artwork open, brush-library warm time, GPU initialization time, peak PSS/RSS, page faults and frame-time percentiles on the target device and lower-memory devices. Compare disabled/enabled under cold and warm cache conditions and under memory pressure.
 - Expand preload targets only when they reduce user-visible stalls without worsening frame-time tails, memory pressure, battery use or first-frame latency.
 
 ## Intended resource model

@@ -39,7 +39,10 @@ impl fmt::Display for FormatError {
             Self::Limit(reason) => write!(f, ".hanacreate limit exceeded: {reason}"),
             Self::DigestMismatch => f.write_str(".hanacreate content digest mismatch"),
             Self::LengthMismatch { expected, found } => {
-                write!(f, "object stream length mismatch: expected {expected} bytes, got {found}")
+                write!(
+                    f,
+                    "object stream length mismatch: expected {expected} bytes, got {found}"
+                )
             }
             Self::MissingObject(id) => {
                 write!(f, "missing .hanacreate object {}", hex(id.as_bytes()))
@@ -147,7 +150,11 @@ impl PackageBuilder {
     }
 
     pub fn write_to<W: Write + Seek>(&self, output: W) -> Result<(), FormatError> {
-        let ids: Vec<ObjectId> = self.objects.keys().map(|digest| ObjectId::from_bytes(*digest)).collect();
+        let ids: Vec<ObjectId> = self
+            .objects
+            .keys()
+            .map(|digest| ObjectId::from_bytes(*digest))
+            .collect();
         write_package_parts(
             &self.manifest,
             &ids,
@@ -224,13 +231,17 @@ where
     header[52..84].copy_from_slice(&sha256(manifest));
 
     output.seek(SeekFrom::Start(0)).map_err(FormatError::Io)?;
-    output.write_all(&[0u8; HEADER_BYTES as usize]).map_err(FormatError::Io)?;
+    output
+        .write_all(&[0u8; HEADER_BYTES as usize])
+        .map_err(FormatError::Io)?;
     output.write_all(manifest).map_err(FormatError::Io)?;
     let zeroes = [0u8; 4096];
     let mut remaining_index = index_len;
     while remaining_index > 0 {
         let count = remaining_index.min(zeroes.len() as u64) as usize;
-        output.write_all(&zeroes[..count]).map_err(FormatError::Io)?;
+        output
+            .write_all(&zeroes[..count])
+            .map_err(FormatError::Io)?;
         remaining_index -= count as u64;
     }
 
@@ -250,19 +261,33 @@ where
             (CODEC_RAW, plain)
         };
         let stored_len = payload.len() as u64;
-        index.push((*id.as_bytes(), cursor, stored_len, plain.len() as u64, codec));
+        index.push((
+            *id.as_bytes(),
+            cursor,
+            stored_len,
+            plain.len() as u64,
+            codec,
+        ));
         output.write_all(payload).map_err(FormatError::Io)?;
         cursor = cursor
             .checked_add(stored_len)
             .ok_or(FormatError::Limit("package length overflow"))?;
     }
 
-    output.seek(SeekFrom::Start(index_offset)).map_err(FormatError::Io)?;
+    output
+        .seek(SeekFrom::Start(index_offset))
+        .map_err(FormatError::Io)?;
     for (digest, offset, stored_len, plain_len, codec) in index {
         output.write_all(&digest).map_err(FormatError::Io)?;
-        output.write_all(&offset.to_le_bytes()).map_err(FormatError::Io)?;
-        output.write_all(&stored_len.to_le_bytes()).map_err(FormatError::Io)?;
-        output.write_all(&plain_len.to_le_bytes()).map_err(FormatError::Io)?;
+        output
+            .write_all(&offset.to_le_bytes())
+            .map_err(FormatError::Io)?;
+        output
+            .write_all(&stored_len.to_le_bytes())
+            .map_err(FormatError::Io)?;
+        output
+            .write_all(&plain_len.to_le_bytes())
+            .map_err(FormatError::Io)?;
         output.write_all(&[codec]).map_err(FormatError::Io)?;
         output.write_all(&[0u8; 7]).map_err(FormatError::Io)?;
     }
@@ -481,7 +506,9 @@ impl<R: Read + Seek> PackageReader<R> {
     }
 
     pub fn object_plain_len(&self, id: ObjectId) -> Option<u64> {
-        self.objects.get(id.as_bytes()).map(|record| record.plain_len)
+        self.objects
+            .get(id.as_bytes())
+            .map(|record| record.plain_len)
     }
 
     pub fn read_object(&mut self, id: ObjectId) -> Result<Vec<u8>, FormatError> {
@@ -581,7 +608,11 @@ mod tests {
                 .ok_or(FormatError::MissingObject(id))
         }
 
-        fn write_object(&mut self, id: ObjectId, output: &mut dyn Write) -> Result<(), FormatError> {
+        fn write_object(
+            &mut self,
+            id: ObjectId,
+            output: &mut dyn Write,
+        ) -> Result<(), FormatError> {
             let bytes = self
                 .objects
                 .get(id.as_bytes())
@@ -603,7 +634,11 @@ mod tests {
             Ok(self.declared)
         }
 
-        fn write_object(&mut self, _id: ObjectId, output: &mut dyn Write) -> Result<(), FormatError> {
+        fn write_object(
+            &mut self,
+            _id: ObjectId,
+            output: &mut dyn Write,
+        ) -> Result<(), FormatError> {
             output.write_all(&self.bytes)?;
             Ok(())
         }
@@ -640,7 +675,10 @@ mod tests {
         assert_eq!(reader.manifest().unwrap(), manifest.as_slice());
         assert_eq!(reader.object_count(), 2);
         assert_eq!(reader.object_plain_len(first_id), Some(first.len() as u64));
-        assert_eq!(reader.object_plain_len(second_id), Some(second.len() as u64));
+        assert_eq!(
+            reader.object_plain_len(second_id),
+            Some(second.len() as u64)
+        );
         assert_eq!(reader.read_object(first_id).unwrap(), first);
         assert_eq!(reader.read_object(second_id).unwrap(), second);
     }
