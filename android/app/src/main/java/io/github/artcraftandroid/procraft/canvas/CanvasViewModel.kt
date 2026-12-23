@@ -4389,6 +4389,13 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         failureWatch.poke()
         // a canvas the device's graphics can't draw says so (one opened from its cell, by the zoom)
         if (galleryZoom == null) viewModelScope.launch { awaitCanvasDrawn() }
+        // its canvas is made after this, on threads of its own, with the undo history it was saved
+        // with: Undo and Redo show what there is to step once it is there
+        viewModelScope.launch {
+            val made = { runCatching { s.canvasMade() }.getOrDefault(false) }
+            val failed = { runCatching { s.info().error != null }.getOrDefault(false) }
+            if (awaitMade(CANVAS_POLL_MS, CANVAS_DRAWN_LIMIT_MS, { session === s }, made, failed)) refreshFlags()
+        }
     }
 
     fun select(tool: ToolKind) {

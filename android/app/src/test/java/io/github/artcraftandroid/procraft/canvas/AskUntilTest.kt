@@ -70,4 +70,30 @@ class AskUntilTest {
         launch { delay(50) }.join()
         assertEquals(then, asked.get())
     }
+
+    @Test
+    fun whatIsMadeLateIsWaitedForPastTheQuickLooks() = runBlocking {
+        val asked = AtomicInteger()
+        assertTrue(awaitMade(1, 5, { true }, { asked.incrementAndGet() >= 12 }, { false }))
+        assertEquals(12, asked.get())
+    }
+
+    @Test
+    fun anArtworkLeftBeforeItsCanvasIsMadeIsWaitedForNoMore() = runBlocking {
+        val asked = AtomicInteger()
+        assertEquals(false, awaitMade(1, 5, { asked.get() < 3 }, { asked.incrementAndGet() > 1_000 }, { false }))
+        assertEquals(3, asked.get())
+        // left while it was asked: what was made isn't the open artwork's
+        val open = java.util.concurrent.atomic.AtomicBoolean(true)
+        assertEquals(false, awaitMade(1, 5, open::get, { open.set(false); true }, { false }))
+    }
+
+    @Test
+    fun aCanvasThatCantBeMadeIsWaitedForNoMore() = runBlocking {
+        val made = AtomicInteger()
+        val failed = AtomicInteger()
+        assertEquals(false, awaitMade(1, 5, { true }, { made.incrementAndGet() < 0 }, { failed.incrementAndGet() >= 3 }))
+        assertEquals(3, made.get())
+        assertEquals(3, failed.get())
+    }
 }

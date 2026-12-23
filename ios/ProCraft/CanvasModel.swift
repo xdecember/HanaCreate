@@ -61,6 +61,8 @@ final class CanvasModel {
     let dir: String
     /// Back to the gallery, the artwork kept.
     @ObservationIgnored var onClose: () -> Void = {}
+    /// The artwork is still open on the canvas screen: once left, waiting for its canvas ends.
+    @ObservationIgnored private var isOpen = true
     /// What follows leaving the artwork (a file brought in), once it is left: dropped if it stays.
     @ObservationIgnored var afterLeaving: (() -> Void)?
     /// The artwork couldn't be saved to leave it (the storage full, say): what is asked, Stay or
@@ -436,6 +438,13 @@ final class CanvasModel {
         scene.start()
         activeSince = Date()
         watchSaves()
+        // its canvas is made after this, on threads of its own, with the undo history it was saved
+        // with: Undo and Redo show what there is to step once it is there
+        Task { @MainActor [weak self] in
+            while self?.waitingForCanvas() == true {
+                try? await Task.sleep(for: .milliseconds(32))
+            }
+        }
     }
 
     /// Where the brush library and the brushes in use are kept.
@@ -2135,6 +2144,17 @@ final class CanvasModel {
         canRedo = info.canRedo
     }
 
+    /// Whether the open artwork's canvas is still to come: once it is made, Undo and Redo show
+    /// what there is to step; a canvas that can't be made ends the wait too.
+    private func waitingForCanvas() -> Bool {
+        guard isOpen else { return false }
+        if session.canvasMade() {
+            refreshFlags()
+            return false
+        }
+        return session.info().error == nil
+    }
+
     // MARK: the colour
 
     /// The colour as 0xRRGGBB.
@@ -2686,8 +2706,9 @@ final class CanvasModel {
         }
     }
 
-    /// The artwork is being left: nothing goes on watching it.
+    /// The artwork is being left: nothing goes on watching it, nor waiting for its canvas.
     func stopWatching() {
+        isOpen = false
         saveWatch?.invalidate()
         saveWatch = nil
         settling?.invalidate()
