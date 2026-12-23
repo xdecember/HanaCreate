@@ -1004,8 +1004,8 @@ fn every_psd_layer_is_preserved_without_a_canvas_memory_layer_cap() {
 }
 
 #[test]
-fn a_canvas_no_device_holds_is_turned_away_before_anything_is_read() {
-    // a few bytes saying a canvas of a gigabyte a layer: turned away, nothing made for it
+fn canvas_edge_limit_is_checked_before_flattened_picture_decode() {
+    // The exact maximum edge is accepted; this header then fails because its flattened pixels are absent.
     let head = |w: u32, h: u32| {
         let mut out = b"8BPS".to_vec();
         out.extend(1u16.to_be_bytes());
@@ -1018,8 +1018,7 @@ fn a_canvas_no_device_holds_is_turned_away_before_anything_is_read() {
         out.extend(1u16.to_be_bytes());
         out
     };
-    // (layers may take 2 GiB here: a layer of 1 GiB leaves no room once four are kept back)
-    assert_eq!(read(&head(16384, 16384)).err(), Some(PsdError::TooLarge));
+    assert_eq!(read(&head(16384, 16384)).err(), Some(PsdError::Damaged("picture")));
     assert_eq!(read(&head(16385, 4)).err(), Some(PsdError::TooLarge));
     assert_eq!(read(&head(0, 4)).err(), Some(PsdError::Damaged("size")));
     // a small one says what it is: damaged (its picture is cut short)
