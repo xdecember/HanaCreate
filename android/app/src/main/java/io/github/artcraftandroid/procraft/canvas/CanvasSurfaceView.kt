@@ -174,9 +174,10 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
      */
     private val palms = mutableSetOf<Int>()
 
-    /** The native session receives every accepted sample batch as the touch stream arrives. */
+    /** Tracks whether this pointer began a native-supported normal-paint stroke. */
     private var nativeStrokePointer = -1
     private var nativeStrokeId = 0uL
+    private var nativeStrokeStarted = false
 
     /** False once a second pointer lands: what was a stroke is a gesture, and the native session is not told of it. */
     private var nativeStrokeSingle = true
@@ -199,8 +200,10 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
                     nativeStrokePointer = e.getPointerId(i)
                     nativeStrokeId++
                     nativeStrokeSingle = true
+                    nativeStrokeStarted = false
                 } else {
-                    if (nativeStrokeSingle) vm.cancelNativeStroke(nativeStrokeId)
+                    if (nativeStrokeStarted) vm.cancelNativeStroke(nativeStrokeId)
+                    nativeStrokeStarted = false
                     nativeStrokeSingle = false
                 }
                 landedAt = e.eventTime
@@ -219,7 +222,7 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
                     }
                     val batch = samples(e, i)
                     if (nativeStrokeSingle && e.getPointerId(i) == nativeStrokePointer) {
-                        vm.beginNativeStroke(nativeStrokeId, batch)
+                        nativeStrokeStarted = vm.beginNativeStroke(nativeStrokeId, batch)
                     }
                     s.touchDown(e.getPointerId(i).toULong(), kind, batch)
                 }
@@ -227,14 +230,15 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
             MotionEvent.ACTION_MOVE -> {
                 if (penStrokes.summing) e.findPointerIndex(summedPointer).takeIf { it >= 0 }?.let { sumPressures(e, it) }
                 val grown =(0 until e.pointerCount).filter { i -> e.getPointerId(i) !in palms && isPalm(e, i) }
-                if (nativeStrokeSingle && grown.any { e.getPointerId(it) == nativeStrokePointer }) {
+                if (nativeStrokeStarted && grown.any { e.getPointerId(it) == nativeStrokePointer }) {
                     vm.cancelNativeStroke(nativeStrokeId)
+                    nativeStrokeStarted = false
                     nativeStrokeSingle = false
                 }
                 val back = grown.flatMap { i -> palms += e.getPointerId(i); s.touchCancelOne(e.getPointerId(i).toULong()) }
                 back + s.touchMoves((0 until e.pointerCount).filter { i -> e.getPointerId(i) !in palms }.map { i ->
                     val batch = samples(e, i)
-                    if (nativeStrokeSingle && e.getPointerId(i) == nativeStrokePointer) {
+                    if (nativeStrokeStarted && e.getPointerId(i) == nativeStrokePointer) {
                         vm.appendNativeStroke(nativeStrokeId, batch)
                     }
                     TouchMove(e.getPointerId(i).toULong(), batch)
@@ -250,14 +254,18 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
                     palms.remove(e.getPointerId(i)) -> emptyList()
                     // the system took the pointer back (a palm): what it did is undone, not ended
                     e.flags and MotionEvent.FLAG_CANCELED != 0 -> {
-                        if (nativeStrokeSingle && e.getPointerId(i) == nativeStrokePointer) vm.cancelNativeStroke(nativeStrokeId)
+                        if (nativeStrokeStarted && e.getPointerId(i) == nativeStrokePointer) {
+                            vm.cancelNativeStroke(nativeStrokeId)
+                            nativeStrokeStarted = false
+                        }
                         s.touchCancelOne(e.getPointerId(i).toULong())
                     }
                     else -> {
                         val batch = samples(e, i)
-                        if (nativeStrokeSingle && e.getPointerId(i) == nativeStrokePointer) {
+                        if (nativeStrokeStarted && e.getPointerId(i) == nativeStrokePointer) {
                             if (e.actionMasked == MotionEvent.ACTION_UP) vm.endNativeStroke(nativeStrokeId, batch)
                             else vm.cancelNativeStroke(nativeStrokeId)
+                            nativeStrokeStarted = false
                         }
                         s.touchUp(e.getPointerId(i).toULong(), batch)
                     }
@@ -268,7 +276,8 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
                 val fingers = (0 until e.pointerCount).count { kindOf(e, it) == PointerKind.FINGER }
                 if (systemTookFingers(fingers, e.eventTime - landedAt, hasWindowFocus())) vm.systemTookFingers()
                 penStrokes.lifted()?.let { AppLog.i(TAG, "$it (called off by the system)") }
-                if (nativeStrokeSingle) vm.cancelNativeStroke(nativeStrokeId)
+                if (nativeStrokeStarted) vm.cancelNativeStroke(nativeStrokeId)
+                nativeStrokeStarted = false
                 palms.clear()
                 s.touchCancel()
             }

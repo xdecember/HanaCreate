@@ -115,11 +115,7 @@ class HanaSession private constructor(
         return nativeRecoveryNotice(recoveryAtOpen)
     }
 
-    /**
-     * The pen's own width is under a pixel in a preview this small, so the stroke is drawn at the least
-     * width that still reads on the card.
-     */
-    private val diameter = (canvasWidth * 1.5 / PREVIEW_SIDE).coerceIn(1.5, 60.0)
+    /** Tracks the accepted sample sequence of the one active native stroke. */
     private data class ActiveStroke(val id: ULong, var nextSequence: ULong)
     private var activeStroke: ActiveStroke? = null
 
@@ -137,9 +133,11 @@ class HanaSession private constructor(
 
     /** Journals the stroke's first accepted sample before the input callback returns to its caller. */
     @Synchronized
-    fun beginStroke(id: ULong, first: HanaStrokePoint, rgb: Int): Boolean = runCatching {
+    fun beginStroke(id: ULong, first: HanaStrokePoint, rgb: Int, diameter: Double, opacity: Double): Boolean = runCatching {
         check(activeStroke == null) { "a native stroke is already active" }
-        while (!session.beginStroke(id, brush(rgb), first.penSample())) {
+        require(diameter.isFinite() && diameter > 0.0) { "native brush diameter must be positive" }
+        require(opacity.isFinite()) { "native brush opacity must be finite" }
+        while (!session.beginStroke(id, brush(rgb, diameter, opacity), first.penSample())) {
             session.processPendingInput(64u)
         }
         session.processPendingInput(64u)
@@ -205,14 +203,14 @@ class HanaSession private constructor(
         false
     }
 
-    private fun brush(rgb: Int) = NativeBrushSettings(
+    private fun brush(rgb: Int, diameter: Double, opacity: Double) = NativeBrushSettings(
         brushId = 1uL,
         brushVersion = 1u,
         diameter = diameter,
         red = (((rgb shr 16) and 0xFF) * 257).toUShort(),
         green = (((rgb shr 8) and 0xFF) * 257).toUShort(),
         blue = ((rgb and 0xFF) * 257).toUShort(),
-        alpha = 0xFFFFu.toUShort(),
+        alpha = (opacity.coerceIn(0.0, 1.0) * 0xFFFF).roundToInt().coerceIn(0, 0xFFFF).toUShort(),
         blendMode = 0u.toUByte(),
         deterministicSeed = 7uL,
     )

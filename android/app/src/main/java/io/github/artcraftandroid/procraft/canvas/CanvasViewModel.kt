@@ -202,6 +202,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** Ordered native input operations; later batches cannot overtake earlier batches. */
     private val nativeStrokeJobs = java.util.concurrent.ConcurrentHashMap.newKeySet<Job>()
     private var nativeStrokeTail: Job? = null
+    private val nativeStrokeActive = java.util.concurrent.atomic.AtomicBoolean(false)
 
     private val startupWorkload = StartupWorkloadProfile.from(app)
     private val processStartedAt = android.os.SystemClock.elapsedRealtime()
@@ -4204,22 +4205,33 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         }
 
     /** Starts the native journal at pointer-down, before later motion samples are accepted. */
-    fun beginNativeStroke(id: ULong, points: List<io.github.artcraftandroid.procraft.core.PenSample>) {
-        val hana = hanaSession ?: return
-        val canvas = session ?: return
-        if (points.isEmpty()) return
+    fun beginNativeStroke(id: ULong, points: List<io.github.artcraftandroid.procraft.core.PenSample>): Boolean {
+        val hana = hanaSession ?: return false
+        val canvas = session ?: return false
+        if (points.isEmpty()) return false
+        val info = canvas.info()
+        // The native mirror currently implements a normal paint dab only. Erase and Smudge have
+        // different document semantics and must never be recorded as ordinary paint strokes.
+        if (info.tool != ToolKind.PAINT || !info.brushDiameter.isFinite() || info.brushDiameter <= 0f) return false
         val brush = currentBrush
         if (brush != null) startupWorkload.recordBrush(brush.set, brush.index)
-        val info = canvas.info()
         startupWorkload.recordToolFamily(info.tool.name.lowercase())
         startupWorkload.recordTileDensity(info.zoom)
         val rgb = colorRgb()
+        val diameter = info.brushDiameter.toDouble()
+        val opacity = info.opacity.toDouble()
         val startedAt = android.os.SystemClock.elapsedRealtime()
         enqueueNativeStroke {
+            nativeStrokeActive.set(false)
             val drawn = nativeStrokePoints(canvas, points)
             val first = drawn.firstOrNull() ?: return@enqueueNativeStroke
-            if (!hana.beginStroke(id, first, rgb)) return@enqueueNativeStroke
-            if (drawn.size > 1 && !hana.appendStroke(id, drawn.drop(1))) return@enqueueNativeStroke
+            if (!hana.beginStroke(id, first, rgb, diameter, opacity)) return@enqueueNativeStroke
+            nativeStrokeActive.set(true)
+            if (drawn.size > 1 && !hana.appendStroke(id, drawn.drop(1))) {
+                hana.cancelStroke(id)
+                nativeStrokeActive.set(false)
+                return@enqueueNativeStroke
+            }
             if (firstStrokeRecorded.compareAndSet(false, true)) {
                 val elapsed = (android.os.SystemClock.elapsedRealtime() - processStartedAt).coerceAtLeast(0L)
                 startupWorkload.recordTimeToFirstStroke(elapsed)
@@ -4228,6 +4240,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             val elapsed = (android.os.SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
             AppLog.i("HanaCreate", "native stroke begin journaled in ${elapsed}ms")
         }
+        return true
     }
 
     /** Persists each MotionEvent batch before the next queued batch is processed. */
@@ -4236,8 +4249,12 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         val canvas = session ?: return
         if (points.isEmpty()) return
         enqueueNativeStroke {
+            if (!nativeStrokeActive.get()) return@enqueueNativeStroke
             val drawn = nativeStrokePoints(canvas, points)
-            if (drawn.isNotEmpty()) hana.appendStroke(id, drawn)
+            if (drawn.isNotEmpty() && !hana.appendStroke(id, drawn)) {
+                hana.cancelStroke(id)
+                nativeStrokeActive.set(false)
+            }
         }
     }
 
@@ -4246,9 +4263,19 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         val hana = hanaSession ?: return
         val canvas = session ?: return
         enqueueNativeStroke {
+            if (!nativeStrokeActive.get()) return@enqueueNativeStroke
             val drawn = nativeStrokePoints(canvas, points)
-            if (drawn.isNotEmpty() && !hana.appendStroke(id, drawn)) return@enqueueNativeStroke
-            if (!hana.endStroke(id)) return@enqueueNativeStroke
+            if (drawn.isNotEmpty() && !hana.appendStroke(id, drawn)) {
+                hana.cancelStroke(id)
+                nativeStrokeActive.set(false)
+                return@enqueueNativeStroke
+            }
+            if (!hana.endStroke(id)) {
+                hana.cancelStroke(id)
+                nativeStrokeActive.set(false)
+                return@enqueueNativeStroke
+            }
+            nativeStrokeActive.set(false)
             val previewStartedAt = android.os.SystemClock.elapsedRealtime()
             val render = hana.previewImage(HanaSession.PREVIEW_SIDE)
             val elapsed = (android.os.SystemClock.elapsedRealtime() - previewStartedAt).coerceAtLeast(0L)
@@ -4263,8 +4290,11 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** Cancels a native stroke when the gesture becomes multi-pointer or Android cancels input. */
     fun cancelNativeStroke(id: ULong) {
         val hana = hanaSession ?: return
-        val canvas = session ?: return
-        enqueueNativeStroke { hana.cancelStroke(id) }
+        if (session == null) return
+        enqueueNativeStroke {
+            hana.cancelStroke(id)
+            nativeStrokeActive.set(false)
+        }
     }
 
     private fun start(s: CanvasSession, dir: File, brushesLoaded: Boolean = false, hana: HanaSession? = null) {
