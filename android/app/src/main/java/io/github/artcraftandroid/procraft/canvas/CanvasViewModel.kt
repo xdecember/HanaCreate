@@ -3470,8 +3470,18 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             s.onSuccess {
                 val m = it.openingViewMatrix(windowPx.width.toUInt(), windowPx.height.toUInt())
                 galleryZoom = cell?.let { c -> GalleryZoom(c, canvasPlace(it, m), opening = true, turns = a.turns) }
-                val hana = withContext(Dispatchers.IO) { openHanaSession(it, a.dir) }
-                nativeRecoveryNotice = withContext(Dispatchers.IO) { hana?.recoveryNotice() }
+                nativeRecoveryNotice = null
+                val native = withContext(Dispatchers.IO) { openHanaSession(it, a.dir) }
+                val hana = when (native) {
+                    is HanaOpenResult.Available -> {
+                        nativeRecoveryNotice = native.notice
+                        native.session
+                    }
+                    is HanaOpenResult.Unavailable -> {
+                        nativeRecoveryNotice = native.notice
+                        null
+                    }
+                }
                 start(it, a.dir, brushesLoaded = true, hana = hana)
                 then?.invoke()
             }.onFailure { message = "This artwork can't be opened." }
@@ -4094,19 +4104,30 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         hanaSession?.trimMemory()
     }
 
-    private fun openHanaSession(s: CanvasSession, dir: File): HanaSession? {
+    private sealed interface HanaOpenResult {
+        data class Available(val session: HanaSession, val notice: String?) : HanaOpenResult
+        data class Unavailable(val notice: String) : HanaOpenResult
+    }
+
+    private fun openHanaSession(s: CanvasSession, dir: File): HanaOpenResult {
         val info = s.info()
         val application = getApplication<Application>()
-        return HanaSession.openOrCreate(dir, info.width.toInt(), info.height.toInt(), info.dpi.toInt(), s.name())?.also { hana ->
-            val memory = android.app.ActivityManager.MemoryInfo()
-            application.getSystemService(android.app.ActivityManager::class.java)?.getMemoryInfo(memory)
-            if (memory.totalMem > 0 && memory.availMem > 0) {
-                hana.updateMemory(memory.totalMem.toULong(), memory.availMem.toULong())
-            }
+        val hana = try {
+            HanaSession.openOrCreate(dir, info.width.toInt(), info.height.toInt(), info.dpi.toInt(), s.name())
+        } catch (failure: Exception) {
+            AppLog.w("HanaCreate", "native session unavailable for ${dir.name}", failure)
+            val detail = failure.message?.takeIf(String::isNotBlank)?.let { " $it" }.orEmpty()
+            return HanaOpenResult.Unavailable(
+                "HanaCreate's native paint data could not be opened.$detail Native-sidecar editing and recovery are unavailable for this artwork. The existing legacy artwork remains open and editable; this does not establish recovery of any native-sidecar-only edits.",
+            )
         }
-            ?.also {
-                AppLog.i("HanaCreate", "native session open at ${it.file.path}, revision ${it.revision}")
-            }
+        val memory = android.app.ActivityManager.MemoryInfo()
+        application.getSystemService(android.app.ActivityManager::class.java)?.getMemoryInfo(memory)
+        if (memory.totalMem > 0 && memory.availMem > 0) {
+            hana.updateMemory(memory.totalMem.toULong(), memory.availMem.toULong())
+        }
+        AppLog.i("HanaCreate", "native session open at ${hana.file.path}, revision ${hana.revision}")
+        return HanaOpenResult.Available(hana, hana.recoveryNotice())
     }
 
     /**

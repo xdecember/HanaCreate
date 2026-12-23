@@ -7,8 +7,9 @@ import io.github.artcraftandroid.procraft.AppLog
 import io.github.artcraftandroid.procraft.core.NativeBrushSettings
 import io.github.artcraftandroid.procraft.core.NativePenSample
 import io.github.artcraftandroid.procraft.core.NativeRecoveryConfidence
-import io.github.artcraftandroid.procraft.core.NativeSessionBridgeException
+import io.github.artcraftandroid.procraft.core.NativeRecoveryReport
 import io.github.artcraftandroid.procraft.core.NativeStandardPaintSession
+import io.github.artcraftandroid.procraft.core.inspectStandardPaintRecovery
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -16,6 +17,20 @@ import kotlin.math.cos
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 import kotlin.math.sin
+
+internal fun nativeRecoveryNotice(report: NativeRecoveryReport?): String? {
+    report ?: return null
+    if (report.confidence == NativeRecoveryConfidence.COMPLETE && report.issue == null) return null
+    val status = when (report.confidence) {
+        NativeRecoveryConfidence.COMPLETE -> "The native sidecar checkpoint is complete."
+        NativeRecoveryConfidence.PENDING_EDITS -> "The native sidecar contains ${report.pendingTransactions} pending journal transactions."
+        NativeRecoveryConfidence.NO_CHECKPOINT -> "The native sidecar has no committed checkpoint."
+        NativeRecoveryConfidence.UNRECOVERABLE -> "The native sidecar is marked unrecoverable."
+    }
+    val issue = report.issueDescription?.takeIf(String::isNotBlank)?.let { "\n\nRecovery issue: $it" }
+        ?: report.issue?.let { "\n\nRecovery issue: $it" }.orEmpty()
+    return "$status\n\nThe visible canvas is still the separate legacy artwork. Native sidecar edits are not merged into that canvas, so this report does not establish complete recovery of the visible artwork.$issue"
+}
 
 /** A point of a stroke the pen drew, in the canvas's own pixels. */
 class HanaStrokePoint(
@@ -54,6 +69,7 @@ class HanaSession private constructor(
     private val session: NativeStandardPaintSession,
     private val canvasWidth: Int,
     private val canvasHeight: Int,
+    private val recoveryAtOpen: NativeRecoveryReport?,
     alreadySavedAt: Long?,
 ) : AutoCloseable {
     val revision: Long get() = session.documentRevision().toLong()
@@ -94,19 +110,9 @@ class HanaSession private constructor(
      * replayed by the native session, but they are not merged into the legacy canvas shown by Android.
      */
     fun recoveryNotice(): String? {
-        if (savedDocumentRevision == null) return null
-        val report = runCatching { session.recoveryReport() }.getOrElse {
-            return "The native recovery report could not be read: ${it.message ?: "unknown error"}. The visible artwork is still the separate legacy document; its recovery has not been established by this sidecar."
-        }
-        if (report.confidence == NativeRecoveryConfidence.COMPLETE && report.issue == null) return null
-        val status = when (report.confidence) {
-            NativeRecoveryConfidence.COMPLETE -> "The native sidecar checkpoint is complete."
-            NativeRecoveryConfidence.PENDING_EDITS -> "The native sidecar contains ${report.pendingTransactions} pending journal transactions."
-            NativeRecoveryConfidence.NO_CHECKPOINT -> "The native sidecar has no committed checkpoint."
-            NativeRecoveryConfidence.UNRECOVERABLE -> "The native sidecar is marked unrecoverable."
-        }
-        val issue = report.issueDescription?.let { "\n\nRecovery issue: $it" }.orEmpty()
-        return "$status\n\nThe visible canvas is still the separate legacy artwork. Native sidecar edits are not merged into that canvas, so this report does not establish complete recovery of the visible artwork.$issue"
+        // Keep the pre-open report. Native open may replay and commit pending strokes, but that
+        // does not merge those strokes into the separate legacy canvas currently shown to users.
+        return nativeRecoveryNotice(recoveryAtOpen)
     }
 
     /**
@@ -247,12 +253,13 @@ class HanaSession private constructor(
         /** Samples the session takes in one `appendSamples` call, well under its cap. */
         private const val APPEND_BATCH = 256
 
-        /** The artwork's kept native session, else one started for it. Null when it can't be made. */
-        fun openOrCreate(dir: File, width: Int, height: Int, dpi: Int, title: String): HanaSession? = try {
+        /** Opens the artwork's kept native session, or creates its first native sidecar. */
+        fun openOrCreate(dir: File, width: Int, height: Int, dpi: Int, title: String): HanaSession {
             val file = File(dir, FILE_NAME).takeIf { it.isFile }
                 ?: File(dir, LEGACY_FILE_NAME).takeIf { it.isFile }
                 ?: File(dir, FILE_NAME)
             val existing = file.isFile
+            val recovery = if (existing) inspectStandardPaintRecovery(file.path) else null
             val session = if (existing) {
                 NativeStandardPaintSession.open(file.path)
             } else {
@@ -264,16 +271,20 @@ class HanaSession private constructor(
                     title,
                 )
             }
-            HanaSession(
+            val savedRevision = if (
+                !existing || (
+                    recovery != null && recovery.confidence == NativeRecoveryConfidence.COMPLETE &&
+                        recovery.pendingTransactions == 0uL && recovery.issue == null
+                    )
+            ) session.documentRevision().toLong() else null
+            return HanaSession(
                 file,
                 session,
                 width.coerceAtLeast(1),
                 height.coerceAtLeast(1),
-                if (existing) session.documentRevision().toLong() else null,
+                recovery,
+                savedRevision,
             )
-        } catch (e: NativeSessionBridgeException) {
-            AppLog.w("HanaCreate", "the native session did not open", e)
-            null
         }
     }
 }

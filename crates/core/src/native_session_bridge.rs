@@ -274,14 +274,27 @@ impl NativeStandardPaintSession {
             revision: 0,
             layers: vec![Layer::standard(NATIVE_LAYER_ID, "Standard")],
         };
-        let session = HanaCreateSession::new(document).map_err(NativeSessionBridgeError::failure)?;
+        let mut session = HanaCreateSession::new(document).map_err(NativeSessionBridgeError::failure)?;
+        // A durable checkpoint must exist before the input actor accepts samples. Otherwise a
+        // newly created session has no journal path and accepted strokes exist only in memory.
+        session.save_sqlite(&path, now_unix_ms()?, None).map_err(NativeSessionBridgeError::failure)?;
         Ok(Self::from_session(PathBuf::from(path), session))
     }
 
-    /// Opens the latest committed revision of an existing SQLite .hanacreate file.
+    /// Opens the latest committed revision and finishes durably journaled strokes interrupted by
+    /// process death. Android pointer state cannot resume after a process restart, so each recovered
+    /// stroke is committed as an ordinary undoable document transaction before the session is exposed.
     #[uniffi::constructor]
     pub fn open(path: String) -> Result<Arc<Self>, NativeSessionBridgeError> {
-        let session = HanaCreateSession::open_sqlite(&path).map_err(NativeSessionBridgeError::failure)?;
+        let mut session = HanaCreateSession::open_sqlite(&path).map_err(NativeSessionBridgeError::failure)?;
+        let interrupted = session.render_snapshot().active_strokes;
+        if !interrupted.is_empty() {
+            let input = session.input_sender();
+            for stroke in interrupted {
+                input.end_stroke(stroke.id).map_err(NativeSessionBridgeError::failure)?;
+                session.process_input().map_err(NativeSessionBridgeError::failure)?;
+            }
+        }
         Ok(Self::from_session(PathBuf::from(path), session))
     }
 
@@ -719,8 +732,8 @@ mod tests {
         assert_eq!(session.append_sequenced_samples(1, 1, vec![sample(20.0, 2)]).expect("append sequenced sample"), 1);
         assert!(session.end_stroke(1).expect("end stroke"));
         let first_revision = session.save(Some("First stroke".into()), 1_000).expect("save first revision");
-        assert_eq!(first_revision, 1);
-        assert_eq!(session.history().expect("first history").len(), 1);
+        assert_eq!(first_revision, 2);
+        assert_eq!(session.history().expect("first history").len(), 2);
 
         let rendered = session.render_tile_rgba16(0.0, 0.0, 64, 64, 1.0).expect("render current tile");
         assert_eq!(rendered.len(), 64 * 64 * 8);
@@ -734,22 +747,124 @@ mod tests {
         assert!(reopened.begin_stroke(2, brush.clone(), sample(32.0, 3)).expect("begin second stroke"));
         assert!(reopened.end_stroke(2).expect("end second stroke"));
         let second_revision = reopened.save(Some("Second stroke".into()), 2_000).expect("save second revision");
-        assert_eq!(second_revision, 2);
-        assert_eq!(reopened.history().expect("two history rows").len(), 2);
+        assert_eq!(second_revision, 3);
+        assert_eq!(reopened.history().expect("three history rows").len(), 3);
 
         let restored = reopened.restore_revision(first_revision, 3_000).expect("restore first revision");
-        assert_eq!(restored, 3);
+        assert_eq!(restored, 4);
         assert_eq!(reopened.document_revision().expect("restored document revision"), 3);
-        assert_eq!(reopened.history().expect("three history rows").len(), 3);
+        assert_eq!(reopened.history().expect("four history rows").len(), 4);
 
         // Restore replaces the engine input channel. New stylus input must use the new sender.
         assert!(reopened.begin_stroke(3, brush, sample(40.0, 4)).expect("begin after restore"));
         assert!(reopened.end_stroke(3).expect("end after restore"));
-        assert_eq!(reopened.save(Some("After restore".into()), 4_000).expect("save after restore"), 4);
-        assert_eq!(reopened.history().expect("four history rows").len(), 4);
+        assert_eq!(reopened.save(Some("After restore".into()), 4_000).expect("save after restore"), 5);
+        assert_eq!(reopened.history().expect("five history rows").len(), 5);
 
         drop(reopened);
         drop(session);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("hanacreate-wal"));
+        let _ = std::fs::remove_file(path.with_extension("hanacreate-shm"));
+    }
+
+    #[test]
+    fn opening_finishes_a_durably_journaled_interrupted_stroke() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let path = std::env::temp_dir().join(format!(
+            "hanacreate-ffi-recovery-{}-{}.hanacreate",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
+        ));
+        let _ = std::fs::remove_file(&path);
+        let path_text = path.to_string_lossy().into_owned();
+        let session = NativeStandardPaintSession::create(path_text.clone(), 64, 64, 300, "Interrupted stroke".into())
+            .expect("create bridge session");
+        let brush = NativeBrushSettings {
+            brush_id: 7,
+            brush_version: 1,
+            diameter: 12.0,
+            red: 65_535,
+            green: 8_000,
+            blue: 2_000,
+            alpha: 65_535,
+            blend_mode: BlendMode::Normal.code(),
+            deterministic_seed: 123,
+        };
+        let sample = |x: f64, timestamp_ns: u64| NativePenSample {
+            x,
+            y: 24.0,
+            pressure: 0.75,
+            tilt_x: -0.25,
+            tilt_y: 0.5,
+            azimuth_degrees: 45.0,
+            timestamp_ns,
+        };
+        assert!(session.begin_stroke(41, brush, sample(12.0, 1)).expect("begin interrupted stroke"));
+        assert_eq!(
+            session.append_sequenced_samples(41, 1, vec![sample(24.0, 2)]).expect("append interrupted sample"),
+            1
+        );
+        assert_eq!(session.process_pending_input(64).expect("journal accepted stroke input"), 2);
+        drop(session);
+
+        let replayed = HanaCreateSession::open_sqlite(&path).expect("replay interrupted stroke journal");
+        assert_eq!(replayed.render_snapshot().active_strokes.len(), 1);
+        drop(replayed);
+
+        let before_open = NativeStandardPaintSession::inspect_recovery(path_text.clone())
+            .expect("inspect pending recovery before opening");
+        assert!(matches!(before_open.confidence, NativeRecoveryConfidence::PendingEdits));
+        assert_eq!(before_open.pending_transactions, 2);
+
+        let reopened = NativeStandardPaintSession::open(path_text.clone()).expect("open and finish interrupted stroke");
+        assert_eq!(reopened.document_revision().expect("recovered document revision"), 1);
+        assert!(reopened.can_undo().expect("recovered stroke is undoable"));
+        let rendered = reopened.render_tile_rgba16(0.0, 0.0, 64, 64, 1.0).expect("render recovered stroke");
+        assert!(rendered.chunks_exact(8).any(|pixel| u16::from_le_bytes([pixel[6], pixel[7]]) > 0));
+
+        // Simulate another process death after recovery but before a full checkpoint. The durable
+        // StrokeEnd journal record must make the next open idempotent instead of duplicating it.
+        drop(reopened);
+        let reopened = NativeStandardPaintSession::open(path_text.clone()).expect("reopen completed journal recovery");
+        assert_eq!(reopened.document_revision().expect("idempotent recovered revision"), 1);
+        assert!(reopened.can_undo().expect("recovered stroke remains one undo step"));
+        let reopened_pixels =
+            reopened.render_tile_rgba16(0.0, 0.0, 64, 64, 1.0).expect("render idempotently recovered stroke");
+        assert_eq!(reopened_pixels, rendered);
+        reopened.undo().expect("undo recovered stroke");
+        assert!(reopened.can_redo().expect("recovered stroke is redoable"));
+        let undone = reopened.render_tile_rgba16(0.0, 0.0, 64, 64, 1.0).expect("render undone recovered stroke");
+        assert!(undone.chunks_exact(8).all(|pixel| u16::from_le_bytes([pixel[6], pixel[7]]) == 0));
+        reopened.redo().expect("redo recovered stroke");
+        assert!(reopened.can_undo().expect("redone recovered stroke is undoable"));
+        let redone = reopened.render_tile_rgba16(0.0, 0.0, 64, 64, 1.0).expect("render redone recovered stroke");
+        assert!(redone.chunks_exact(8).any(|pixel| u16::from_le_bytes([pixel[6], pixel[7]]) > 0));
+        assert!(
+            reopened
+                .begin_stroke(
+                    42,
+                    NativeBrushSettings {
+                        brush_id: 7,
+                        brush_version: 1,
+                        diameter: 12.0,
+                        red: 65_535,
+                        green: 8_000,
+                        blue: 2_000,
+                        alpha: 65_535,
+                        blend_mode: BlendMode::Normal.code(),
+                        deterministic_seed: 124,
+                    },
+                    sample(36.0, 3)
+                )
+                .expect("new stroke after recovery")
+        );
+        assert!(reopened.end_stroke(42).expect("finish new stroke"));
+        assert_eq!(reopened.save(Some("After recovery".into()), 2_000).expect("save recovered session"), 2);
+
+        drop(reopened);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("hanacreate-wal"));
         let _ = std::fs::remove_file(path.with_extension("hanacreate-shm"));
