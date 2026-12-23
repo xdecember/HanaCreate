@@ -85,6 +85,9 @@ abstract class CargoNdkBuild : DefaultTask() {
         execOperations.exec {
             workingDir(workspaceDir.get())
             environment("ANDROID_NDK_HOME", ndkDir.get())
+            // cargo-ndk may find another `cargo` through PATH. Pin rustc explicitly so every
+            // child Cargo invocation uses the same toolchain as the configured Cargo executable.
+            environment("RUSTC", rustcExecutable())
             environment("CARGO_ENCODED_RUSTFLAGS", remap.joinToString("\u001f"))
             // never incremental: it splits the code differently, and the library would differ from a release's
             environment("CARGO_INCREMENTAL", "0")
@@ -98,14 +101,32 @@ abstract class CargoNdkBuild : DefaultTask() {
         File(out).walk().filter { it.isFile && it.name != "libprocraft_core.so" }.forEach { it.delete() }
     }
 
-    /** What `rustc` prints for `args`, run where cargo runs it (the same toolchain). */
+    /** Resolves rustc beside the exact Cargo executable, including a relative Cargo path. */
+    private fun rustcExecutable(): String {
+        val configured = cargo.get()
+        val cargoFile = File(configured)
+        if (cargoFile.isAbsolute || configured.contains(File.separator)) {
+            val resolved = if (cargoFile.isAbsolute) cargoFile else File(workspaceDir.get(), configured)
+            val rustcName = when (resolved.name) {
+                "cargo" -> "rustc"
+                "cargo.exe" -> "rustc.exe"
+                else -> error("Cannot resolve rustc beside unexpected Cargo executable: $configured")
+            }
+            return File(resolved.absoluteFile.parentFile, rustcName).path
+        }
+        return if (configured == "cargo" || configured == "cargo.exe") {
+            if (configured.endsWith(".exe")) "rustc.exe" else "rustc"
+        } else {
+            error("Cannot resolve rustc for unexpected Cargo command: $configured")
+        }
+    }
+
+    /** What `rustc` prints for `args`, using the same compiler as the Cargo build. */
     private fun rustc(vararg args: String): String {
-        val cargoFile = File(cargo.get())
-        val rustc = if (cargoFile.isAbsolute) cargoFile.resolveSibling(cargoFile.name.replace("cargo", "rustc")).path else "rustc"
         val printed = ByteArrayOutputStream()
         execOperations.exec {
             workingDir(workspaceDir.get())
-            commandLine(listOf(rustc) + args)
+            commandLine(listOf(rustcExecutable()) + args)
             standardOutput = printed
         }
         return printed.toString().trim()

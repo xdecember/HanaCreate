@@ -211,6 +211,14 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     var hanaPreview by mutableStateOf<ImageBitmap?>(null)
         private set
 
+    /** Persistent warning when native sidecar recovery is not equivalent to visible artwork recovery. */
+    var nativeRecoveryNotice by mutableStateOf<String?>(null)
+        private set
+
+    fun dismissNativeRecoveryNotice() {
+        nativeRecoveryNotice = null
+    }
+
     /** Frosted panels open over the canvas, for the engine to blur what is behind them. */
     val backdrops = io.github.artcraftandroid.procraft.ui.Backdrops { regions, windows -> session?.setGlass(regions, windows) }
 
@@ -3462,12 +3470,9 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             s.onSuccess {
                 val m = it.openingViewMatrix(windowPx.width.toUInt(), windowPx.height.toUInt())
                 galleryZoom = cell?.let { c -> GalleryZoom(c, canvasPlace(it, m), opening = true, turns = a.turns) }
-                start(
-                    it,
-                    a.dir,
-                    brushesLoaded = true,
-                    hana = withContext(Dispatchers.IO) { openHanaSession(it, a.dir) },
-                )
+                val hana = withContext(Dispatchers.IO) { openHanaSession(it, a.dir) }
+                nativeRecoveryNotice = withContext(Dispatchers.IO) { hana?.recoveryNotice() }
+                start(it, a.dir, brushesLoaded = true, hana = hana)
                 then?.invoke()
             }.onFailure { message = "This artwork can't be opened." }
         }
@@ -3744,6 +3749,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         val hana = hanaSession
         hanaSession = null
         hanaPreview = null
+        nativeRecoveryNotice = null
         session = null
         wideColorWindow = false
         artworkDir = null

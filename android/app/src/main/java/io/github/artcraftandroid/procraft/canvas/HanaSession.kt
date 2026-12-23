@@ -6,6 +6,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import io.github.artcraftandroid.procraft.AppLog
 import io.github.artcraftandroid.procraft.core.NativeBrushSettings
 import io.github.artcraftandroid.procraft.core.NativePenSample
+import io.github.artcraftandroid.procraft.core.NativeRecoveryConfidence
 import io.github.artcraftandroid.procraft.core.NativeSessionBridgeException
 import io.github.artcraftandroid.procraft.core.NativeStandardPaintSession
 import java.io.File
@@ -86,6 +87,26 @@ class HanaSession private constructor(
             }
             .onFailure { AppLog.w("HanaCreate", "the native session did not save", it) }
             .getOrNull()
+    }
+
+    /**
+     * Reports recovery state only for an existing persisted sidecar. Pending journal edits are
+     * replayed by the native session, but they are not merged into the legacy canvas shown by Android.
+     */
+    fun recoveryNotice(): String? {
+        if (savedDocumentRevision == null) return null
+        val report = runCatching { session.recoveryReport() }.getOrElse {
+            return "The native recovery report could not be read: ${it.message ?: "unknown error"}. The visible artwork is still the separate legacy document; its recovery has not been established by this sidecar."
+        }
+        if (report.confidence == NativeRecoveryConfidence.COMPLETE && report.issue == null) return null
+        val status = when (report.confidence) {
+            NativeRecoveryConfidence.COMPLETE -> "The native sidecar checkpoint is complete."
+            NativeRecoveryConfidence.PENDING_EDITS -> "The native sidecar contains ${report.pendingTransactions} pending journal transactions."
+            NativeRecoveryConfidence.NO_CHECKPOINT -> "The native sidecar has no committed checkpoint."
+            NativeRecoveryConfidence.UNRECOVERABLE -> "The native sidecar is marked unrecoverable."
+        }
+        val issue = report.issueDescription?.let { "\n\nRecovery issue: $it" }.orEmpty()
+        return "$status\n\nThe visible canvas is still the separate legacy artwork. Native sidecar edits are not merged into that canvas, so this report does not establish complete recovery of the visible artwork.$issue"
     }
 
     /**

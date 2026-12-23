@@ -66,6 +66,18 @@ fun AppRoot(vm: CanvasViewModel) {
 /** The gallery, or the open artwork's canvas with the bars and panels over it. */
 @Composable
 private fun Screens(vm: CanvasViewModel, keptClear: Clearance) {
+    vm.nativeRecoveryNotice?.let { notice ->
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = vm::dismissNativeRecoveryNotice,
+            title = { Text("Native recovery status") },
+            text = { Text(notice) },
+            confirmButton = {
+                androidx.compose.material3.TextButton(onClick = vm::dismissNativeRecoveryNotice) {
+                    Text("Continue")
+                }
+            },
+        )
+    }
     if (vm.screen == Screen.GALLERY) {
         ZoomingGallery(vm, overlay = false)
         // a share from the gallery shows its card there, and a file brought in its own
