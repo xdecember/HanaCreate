@@ -811,6 +811,15 @@ impl Input {
         // (⌘) zoom it, R turns it, and nothing is painted. So does a finger, and a pen the system
         // gives without saying it is one or with no pressure as it lands (it would be taken for a
         // finger, and paint or do nothing)
+        // (another contact meanwhile is nothing: it would begin the drag again from where it lands)
+        if phase == TouchPhase::Started
+            && self.pen_panning.is_some_and(|id| id != touch.id)
+            && (self.space || self.r_key.is_some())
+        {
+            self.ignored.retain(|i| *i != touch.id);
+            self.ignored.push(touch.id);
+            return true;
+        }
         match phase {
             TouchPhase::Started
                 if (self.space || self.r_key.is_some()) && self.down.is_empty() && !self.panning && !over(p) =>
@@ -1364,6 +1373,39 @@ mod tests {
             let (_, _, moved) = view(&session);
             assert!((moved.0 - x - 30.0).abs() < 1e-3 && (moved.1 - y - 40.0).abs() < 1e-3, "{id}: {moved:?}");
             assert!(!painted(&input) && input.idle(), "{id}: {:?}", input.commands);
+        }
+    }
+
+    /// A second finger down while one moves or turns the view with a key held changes nothing: the
+    /// first goes on from where it began, and nothing is painted.
+    #[test]
+    fn a_second_touch_during_a_key_s_drag_neither_restarts_it_nor_paints() {
+        for turn in [false, true] {
+            let run = |second: bool| {
+                let (session, mut input) = (shown(), Input::default());
+                session.set_touch_settings(procraft_core::TouchSettings::default());
+                if turn {
+                    input.r_key = Some(Instant::now());
+                } else {
+                    input.space_key(&session, true);
+                }
+                send(&mut input, &session, &finger(9021, TouchPhase::Started, 300.0, 300.0));
+                send(&mut input, &session, &finger(9021, TouchPhase::Moved, 330.0, 340.0));
+                if second {
+                    send(&mut input, &session, &finger(9022, TouchPhase::Started, 600.0, 200.0));
+                    send(&mut input, &session, &finger(9022, TouchPhase::Moved, 640.0, 260.0));
+                }
+                send(&mut input, &session, &finger(9021, TouchPhase::Moved, 380.0, 420.0));
+                if second {
+                    send(&mut input, &session, &finger(9022, TouchPhase::Ended, 640.0, 260.0));
+                }
+                send(&mut input, &session, &finger(9021, TouchPhase::Ended, 380.0, 420.0));
+                assert!(!painted(&input) && input.idle() && input.ignored.is_empty(), "{:?}", input.commands);
+                view(&session)
+            };
+            let (alone, with) = (run(false), run(true));
+            let far = (alone.2.0 - with.2.0).abs().max((alone.2.1 - with.2.1).abs()).max((alone.1 - with.1).abs());
+            assert!(far < 1e-3, "turning {turn}: {alone:?} alone, {with:?} with a second finger");
         }
     }
 
