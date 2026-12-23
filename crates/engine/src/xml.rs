@@ -165,7 +165,14 @@ pub fn unescape(s: &str) -> String {
         // an entity is short: only that far is looked at (else a run of `&` scans to the end each)
         let Some(semi) = after.bytes().take(11).position(|b| b == b';') else {
             out.push('&');
-            rest = after;
+            // Preserve a malformed run in one copy instead of iterating once per ampersand.
+            let repeated = after.bytes().take_while(|byte| *byte == b'&').count();
+            if repeated > 0 {
+                out.push_str(after.get(..repeated).unwrap_or_default());
+                rest = after.get(repeated..).unwrap_or_default();
+            } else {
+                rest = after;
+            }
             continue;
         };
         let entity = after.get(..semi).unwrap_or_default();
@@ -227,6 +234,7 @@ mod tests {
         assert_eq!(root.child("b").map(|b| b.text.as_str()), Some("text"));
         assert_eq!(parse("no markup"), None);
         assert_eq!(unescape("a &bogus; b & c"), "a &bogus; b & c");
+        assert_eq!(unescape("&&&&&&amp;"), "&&&&&&amp;");
         // a long run of `&` with no `;` takes a moment, not hours
         let run = "&".repeat(4 << 20);
         let started = std::time::Instant::now();
