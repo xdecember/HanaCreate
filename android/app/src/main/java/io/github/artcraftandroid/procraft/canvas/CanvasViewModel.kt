@@ -215,8 +215,37 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     var nativeRecoveryNotice by mutableStateOf<String?>(null)
         private set
 
-    fun dismissNativeRecoveryNotice() {
+    private var pendingNativeRecoveryOpen: PendingNativeRecoveryOpen? = null
+
+    /** Continues only after the user acknowledges that sidecar recovery is not visible-artwork recovery. */
+    fun continueWithExistingArtwork() {
+        val pending = pendingNativeRecoveryOpen ?: return
+        pendingNativeRecoveryOpen = null
         nativeRecoveryNotice = null
+        opening = false
+        galleryZoom = pending.cell?.let { cell ->
+            val matrix = pending.canvas.openingViewMatrix(windowPx.width.toUInt(), windowPx.height.toUInt())
+            GalleryZoom(cell, canvasPlace(pending.canvas, matrix), opening = true, turns = pending.turns)
+        }
+        start(pending.canvas, pending.dir, brushesLoaded = true, hana = pending.hana)
+        pending.then?.invoke()
+    }
+
+    /** Abandons the pending open without entering an editable canvas. */
+    fun returnToGalleryFromRecoveryDecision() {
+        val pending = pendingNativeRecoveryOpen ?: return
+        pendingNativeRecoveryOpen = null
+        nativeRecoveryNotice = null
+        opening = false
+        galleryZoom = null
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { pending.canvas.releaseCanvas() }
+                .onFailure { AppLog.w("HanaCreate", "could not release artwork after recovery was declined", it) }
+            pending.hana?.let { native ->
+                runCatching { native.close() }
+                    .onFailure { AppLog.w("HanaCreate", "could not close native session after recovery was declined", it) }
+            }
+        }
     }
 
     /** Frosted panels open over the canvas, for the engine to blur what is behind them. */
@@ -3466,25 +3495,33 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
             }
-            opening = false
-            s.onSuccess {
-                val m = it.openingViewMatrix(windowPx.width.toUInt(), windowPx.height.toUInt())
-                galleryZoom = cell?.let { c -> GalleryZoom(c, canvasPlace(it, m), opening = true, turns = a.turns) }
+            s.onSuccess { canvas ->
                 nativeRecoveryNotice = null
-                val native = withContext(Dispatchers.IO) { openHanaSession(it, a.dir) }
+                val native = withContext(Dispatchers.IO) { openHanaSession(canvas, a.dir) }
                 val hana = when (native) {
-                    is HanaOpenResult.Available -> {
-                        nativeRecoveryNotice = native.notice
-                        native.session
-                    }
-                    is HanaOpenResult.Unavailable -> {
-                        nativeRecoveryNotice = native.notice
-                        null
-                    }
+                    is HanaOpenResult.Available -> native.session
+                    is HanaOpenResult.Unavailable -> null
                 }
-                start(it, a.dir, brushesLoaded = true, hana = hana)
-                then?.invoke()
-            }.onFailure { message = "This artwork can't be opened." }
+                val notice = when (native) {
+                    is HanaOpenResult.Available -> native.notice
+                    is HanaOpenResult.Unavailable -> native.notice
+                }
+                if (notice != null) {
+                    // Keep the legacy session unopened for editing until the user chooses whether
+                    // to continue without merging native-sidecar recovery into visible artwork.
+                    pendingNativeRecoveryOpen = PendingNativeRecoveryOpen(canvas, a.dir, cell, a.turns, hana, then)
+                    nativeRecoveryNotice = notice
+                } else {
+                    opening = false
+                    val matrix = canvas.openingViewMatrix(windowPx.width.toUInt(), windowPx.height.toUInt())
+                    galleryZoom = cell?.let { c -> GalleryZoom(c, canvasPlace(canvas, matrix), opening = true, turns = a.turns) }
+                    start(canvas, a.dir, brushesLoaded = true, hana = hana)
+                    then?.invoke()
+                }
+            }.onFailure {
+                opening = false
+                message = "This artwork can't be opened."
+            }
         }
     }
 
@@ -4103,6 +4140,15 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         StartupPreloader.cancelForMemoryPressure()
         hanaSession?.trimMemory()
     }
+
+    private data class PendingNativeRecoveryOpen(
+        val canvas: CanvasSession,
+        val dir: File,
+        val cell: androidx.compose.ui.geometry.Rect?,
+        val turns: Int,
+        val hana: HanaSession?,
+        val then: (() -> Unit)?,
+    )
 
     private sealed interface HanaOpenResult {
         data class Available(val session: HanaSession, val notice: String?) : HanaOpenResult

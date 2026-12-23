@@ -68,12 +68,17 @@ fun AppRoot(vm: CanvasViewModel) {
 private fun Screens(vm: CanvasViewModel, keptClear: Clearance) {
     vm.nativeRecoveryNotice?.let { notice ->
         androidx.compose.material3.AlertDialog(
-            onDismissRequest = vm::dismissNativeRecoveryNotice,
-            title = { Text("Native recovery status") },
+            onDismissRequest = vm::returnToGalleryFromRecoveryDecision,
+            title = { Text("Recovery decision required") },
             text = { Text(notice) },
             confirmButton = {
-                androidx.compose.material3.TextButton(onClick = vm::dismissNativeRecoveryNotice) {
-                    Text("Continue")
+                androidx.compose.material3.TextButton(onClick = vm::continueWithExistingArtwork) {
+                    Text("Continue with existing artwork")
+                }
+            },
+            dismissButton = {
+                androidx.compose.material3.TextButton(onClick = vm::returnToGalleryFromRecoveryDecision) {
+                    Text("Return to Gallery")
                 }
             },
         )

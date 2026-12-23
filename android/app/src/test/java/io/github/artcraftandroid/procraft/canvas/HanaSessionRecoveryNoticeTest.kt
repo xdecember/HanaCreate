@@ -29,6 +29,35 @@ class HanaSessionRecoveryNoticeTest {
     }
 
     @Test
+    fun missingCheckpointAndUnrecoverableSidecarsRequireAnExplicitOpenDecision() {
+        val missingCheckpoint = NativeRecoveryReport(
+            confidence = NativeRecoveryConfidence.NO_CHECKPOINT,
+            checkpointRevision = 0uL,
+            verifiedObjects = 0uL,
+            verifiedObjectBytes = 0uL,
+            pendingTransactions = 0uL,
+            oldestPendingRevision = null,
+            newestPendingRevision = null,
+            issue = null,
+            issueDescription = null,
+        )
+        val unrecoverable = NativeRecoveryReport(
+            confidence = NativeRecoveryConfidence.UNRECOVERABLE,
+            checkpointRevision = 3uL,
+            verifiedObjects = 4uL,
+            verifiedObjectBytes = 4096uL,
+            pendingTransactions = 0uL,
+            oldestPendingRevision = null,
+            newestPendingRevision = null,
+            issue = null,
+            issueDescription = "a referenced object is missing",
+        )
+
+        assertTrue(requireNotNull(nativeRecoveryNotice(missingCheckpoint)).contains("no committed checkpoint"))
+        assertTrue(requireNotNull(nativeRecoveryNotice(unrecoverable)).contains("marked unrecoverable"))
+    }
+
+    @Test
     fun completeSidecarWithoutIssuesDoesNotShowRecoveryWarning() {
         val complete = NativeRecoveryReport(
             confidence = NativeRecoveryConfidence.COMPLETE,
