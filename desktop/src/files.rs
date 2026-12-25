@@ -955,14 +955,12 @@ pub fn export(
         let title =
             if format == Format::ModelTextures { "Share textures as PNG files" } else { "Share layers as PNG files" };
         let Some(dir) = dialog().set_title(title).pick_folder() else { return };
-        let dir = dir.to_string_lossy().into_owned();
         writing(session, card, "Can't share", move |session| {
-            match format {
+            pngs_into(&dir, |dir| match format {
                 Format::LayerPngs => session.export_layer_pngs(dir),
                 Format::ModelTextures => session.export_model_textures(dir),
                 _ => session.export_chosen_pngs(dir),
-            }
-            .map(|files| files.into_iter().map(PathBuf::from).collect())
+            })
         });
         return;
     }
@@ -1000,6 +998,30 @@ pub fn export(
         }?;
         Ok(vec![part])
     });
+}
+
+/// The PNGs `export` writes into the folder it is given, put into folder `dir`, a number after a name
+/// a file there has already: another artwork's "Layer 1.png" isn't written over (nor deleted, the
+/// export cancelled). Written in a folder of their own in it first, which goes; where they are.
+fn pngs_into(
+    dir: &Path,
+    export: impl FnOnce(String) -> Result<Vec<String>, procraft_core::MobileError>,
+) -> Result<Vec<PathBuf>, procraft_core::MobileError> {
+    let part = dir.join(format!("procraft-{}.part", seed()));
+    let made = export(part.to_string_lossy().into_owned()).and_then(|files| {
+        let names = files.iter().map(|f| {
+            let name = Path::new(f).file_stem().map(|n| n.to_string_lossy().into_owned());
+            name.unwrap_or_default()
+        });
+        let mut placed = Vec::new();
+        for (from, to) in files.iter().zip(free_names(dir, names.collect(), "png")) {
+            std::fs::rename(from, &to).map_err(|e| procraft_core::MobileError::File { reason: e.to_string() })?;
+            placed.push(to);
+        }
+        Ok(placed)
+    });
+    let _ = std::fs::remove_dir_all(&part);
+    made
 }
 
 /// Writes the file plugin export `key` makes of the artwork's layers where the user picks, as
@@ -1080,6 +1102,27 @@ fn place_written(files: &[PathBuf], cancelled: bool) -> Result<bool, String> {
         }
     }
     Ok(true)
+}
+
+/// Where files called `names` go in folder `dir`, each ending in `.extension`: a number after a name
+/// that a file there has already, or one before it here (big and small letters alike, as they are to
+/// Windows and a Mac), so that none is written over.
+fn free_names(dir: &Path, names: Vec<String>, extension: &str) -> Vec<PathBuf> {
+    let mut used = std::collections::HashSet::new();
+    names
+        .into_iter()
+        .map(|base| {
+            let (mut name, mut n) = (base.clone(), 2);
+            loop {
+                let path = dir.join(format!("{name}.{extension}"));
+                if used.insert(name.to_lowercase()) && std::fs::symlink_metadata(&path).is_err() {
+                    break path;
+                }
+                name = format!("{base} {n}");
+                n += 1;
+            }
+        })
+        .collect()
 }
 
 /// Artworks from the gallery written as `format`: one where the user picks, several into a folder
@@ -1274,13 +1317,18 @@ pub fn drag_picture(dir: &str, side: u32) -> Option<Vec<u8>> {
     Some(png)
 }
 
-/// `path`, ending in `.extension`.
+/// `path`, ending in `.extension`. A name typed without it (not every system's dialog puts it on)
+/// has it after all of it, "Cat v1.2" never made "Cat v1", and a number where a file is called that
+/// already: the dialog asked nothing about writing over that one.
 fn with_extension(path: PathBuf, extension: &str) -> PathBuf {
-    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case(extension)) {
-        path
-    } else {
-        path.with_extension(extension)
+    let typed = extension_of(&path);
+    // (a picture's, spelt its other way, is its own)
+    if typed == extension.to_lowercase() || matches!((extension, typed.as_str()), ("jpg", "jpeg") | ("tiff", "tif")) {
+        return path;
     }
+    let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else { return path };
+    let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+    free_names(&dir, vec![name], extension).pop().unwrap_or(path)
 }
 
 /// A new number for a package's layer ids.
@@ -1364,6 +1412,65 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// Two artworks' layers shared as PNGs into one folder: "Layer 1.png" of the second went over the
+    /// first's, unasked. One that fails, or is cancelled, leaves the folder as it was.
+    #[test]
+    fn layers_shared_into_a_folder_write_over_none_there() {
+        let dir = folder("layer-pngs");
+        std::fs::write(dir.join("Layer 1.png"), b"the first artwork's").unwrap();
+        let write = |into: String, names: &[&str]| -> Vec<String> {
+            std::fs::create_dir_all(&into).unwrap();
+            let paths = names.iter().map(|n| Path::new(&into).join(n));
+            paths
+                .map(|p| {
+                    std::fs::write(&p, b"the second's").unwrap();
+                    p.to_string_lossy().into_owned()
+                })
+                .collect()
+        };
+        let there = || {
+            let mut names: Vec<String> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        let made = pngs_into(&dir, |into| Ok(write(into, &["Layer 1.png", "Layer 2.png"]))).unwrap();
+        assert_eq!(there(), ["Layer 1 2.png", "Layer 1.png", "Layer 2.png"]);
+        assert_eq!(std::fs::read(dir.join("Layer 1.png")).unwrap(), b"the first artwork's");
+        assert_eq!(place_written(&made, true), Ok(false));
+        assert_eq!(there(), ["Layer 1.png"]);
+        let failed = pngs_into(&dir, |into| {
+            write(into, &["Layer 1.png"]);
+            Err(procraft_core::MobileError::File { reason: "the disk is full".into() })
+        });
+        let left = there();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(failed.is_err());
+        assert_eq!(left, ["Layer 1.png"]);
+    }
+
+    /// A name picked without its extension has it after all of it: "Cat v1.2" went over "Cat v1", and
+    /// "Cat" over the "Cat.procraft" there, neither asked about.
+    #[test]
+    fn a_name_picked_without_its_extension_writes_over_nothing() {
+        let dir = folder("extension");
+        for there in ["Cat v1.procraft", "Cat.procraft"] {
+            std::fs::write(dir.join(there), b"there").unwrap();
+        }
+        let named = |typed: &str, extension: &str| {
+            let path = with_extension(dir.join(typed), extension);
+            path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+        };
+        let names = [named("Cat v1.2", "procraft"), named("Cat", "procraft"), named("Cat v1.procraft", "procraft")];
+        let pictures = [named("Dog.JPEG", "jpg"), named("Dog.tif", "tiff"), named("Dog 1.5", "png")];
+        let _ = std::fs::remove_dir_all(&dir);
+        // (one picked with it is the one the dialog asked about)
+        assert_eq!(names, ["Cat v1.2.procraft", "Cat 2.procraft", "Cat v1.procraft"]);
+        assert_eq!(pictures, ["Dog.JPEG", "Dog.tif", "Dog 1.5.png"]);
     }
 
     #[test]
