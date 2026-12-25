@@ -78,6 +78,9 @@ const MAX_ENTRY: usize = 1 << 30;
 /// The largest central directory read (64 bytes an entry for a million entries).
 const MAX_DIRECTORY: u64 = 64 << 20;
 
+/// What a size or place too big for its field says there: it is in Zip64's.
+const WIDE: u32 = 0xFFFF_FFFF;
+
 impl<'a> ZipReader<'a> {
     /// The archive in `bytes`, if it is one.
     pub fn new(bytes: &'a [u8]) -> Option<ZipReader<'a>> {
@@ -278,7 +281,7 @@ pub struct ZipWriter<W: std::io::Write = Vec<u8>> {
     /// How many bytes are written.
     at: u64,
     central: Vec<u8>,
-    count: u16,
+    count: u64,
     /// The first write that failed, or what its caller said went wrong: the archive isn't whole.
     failed: Option<std::io::Error>,
 }
@@ -374,7 +377,13 @@ impl<W: std::io::Write> ZipWriter<W> {
 
     /// An entry whose data (`size` bytes, checksum `crc`) is written as `body` by `method`.
     fn entry(&mut self, name: &str, crc: u32, size: usize, method: u16, body: &[u8], pad: usize) {
-        let local = self.at as u32;
+        if body.len().max(size) >= WIDE as usize {
+            self.fail(std::io::Error::other(format!("{name} is larger than an archive's entry can be")));
+        }
+        // a place too big for its field goes in a Zip64 extra field, as the reader takes it
+        let wide = self.at >= u64::from(WIDE);
+        let local = if wide { WIDE } else { self.at as u32 };
+        let at = self.at;
         let name = name.as_bytes();
         let header = |sig: u32, central: bool| {
             let mut h = Vec::with_capacity(46 + name.len());
@@ -382,7 +391,7 @@ impl<W: std::io::Write> ZipWriter<W> {
             if central {
                 h.extend_from_slice(&20u16.to_le_bytes()); // made by
             }
-            h.extend_from_slice(&20u16.to_le_bytes()); // needed
+            h.extend_from_slice(&if wide { 45u16 } else { 20 }.to_le_bytes()); // needed
             h.extend_from_slice(&0x0800u16.to_le_bytes()); // names are UTF-8
             h.extend_from_slice(&method.to_le_bytes());
             h.extend_from_slice(&0u16.to_le_bytes()); // time
@@ -391,7 +400,11 @@ impl<W: std::io::Write> ZipWriter<W> {
             h.extend_from_slice(&(body.len() as u32).to_le_bytes());
             h.extend_from_slice(&(size as u32).to_le_bytes());
             h.extend_from_slice(&(name.len() as u16).to_le_bytes());
-            let extra = if central { 0 } else { pad as u16 };
+            let extra = match (central, wide) {
+                (false, _) => pad as u16,
+                (true, true) => 12,
+                (true, false) => 0,
+            };
             h.extend_from_slice(&extra.to_le_bytes());
             if central {
                 h.extend_from_slice(&0u16.to_le_bytes()); // comment
@@ -401,6 +414,11 @@ impl<W: std::io::Write> ZipWriter<W> {
                 h.extend_from_slice(&local.to_le_bytes());
             }
             h.extend_from_slice(name);
+            if central && wide {
+                h.extend_from_slice(&0x0001u16.to_le_bytes());
+                h.extend_from_slice(&8u16.to_le_bytes());
+                h.extend_from_slice(&at.to_le_bytes());
+            }
             if !central && pad >= 4 {
                 // padding: an extra field of our own id, its size what is left
                 h.extend_from_slice(&0x1986u16.to_le_bytes());
@@ -413,22 +431,43 @@ impl<W: std::io::Write> ZipWriter<W> {
         self.put(&local_header);
         self.put(body);
         self.central.extend_from_slice(&header(0x0201_4B50, true));
-        self.count = self.count.saturating_add(1);
+        self.count += 1;
     }
 
-    /// The central directory and its end, after the entries.
+    /// The central directory and its end, after the entries: with Zip64's end record and its
+    /// locator before the end record where there are more entries, or more bytes before the
+    /// directory, than its fields hold (a big artwork of many layers has more than 65,535 tiles,
+    /// an entry each: counted in the end record alone, its archive couldn't be opened again).
     fn end(&mut self) {
-        let start = self.at as u32;
+        let start = self.at;
         let central = std::mem::take(&mut self.central);
-        let size = central.len() as u32;
+        let size = central.len() as u64;
         self.put(&central);
-        let mut tail = Vec::with_capacity(22);
+        let mut tail = Vec::with_capacity(98);
+        if self.count >= 0xFFFF || start >= u64::from(WIDE) {
+            let record = self.at;
+            tail.extend_from_slice(&0x0606_4B50u32.to_le_bytes());
+            tail.extend_from_slice(&44u64.to_le_bytes()); // the record's size after this field
+            tail.extend_from_slice(&45u16.to_le_bytes()); // made by
+            tail.extend_from_slice(&45u16.to_le_bytes()); // needed
+            tail.extend_from_slice(&[0; 8]); // disks
+            tail.extend_from_slice(&self.count.to_le_bytes());
+            tail.extend_from_slice(&self.count.to_le_bytes());
+            tail.extend_from_slice(&size.to_le_bytes());
+            tail.extend_from_slice(&start.to_le_bytes());
+            tail.extend_from_slice(&0x0706_4B50u32.to_le_bytes());
+            tail.extend_from_slice(&0u32.to_le_bytes()); // disk
+            tail.extend_from_slice(&record.to_le_bytes());
+            tail.extend_from_slice(&1u32.to_le_bytes()); // disks in all
+        }
+        let count = self.count.min(0xFFFF) as u16;
+        let narrow = |v: u64| v.min(u64::from(WIDE)) as u32;
         tail.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
         tail.extend_from_slice(&[0; 4]);
-        tail.extend_from_slice(&self.count.to_le_bytes());
-        tail.extend_from_slice(&self.count.to_le_bytes());
-        tail.extend_from_slice(&size.to_le_bytes());
-        tail.extend_from_slice(&start.to_le_bytes());
+        tail.extend_from_slice(&count.to_le_bytes());
+        tail.extend_from_slice(&count.to_le_bytes());
+        tail.extend_from_slice(&narrow(size).to_le_bytes());
+        tail.extend_from_slice(&narrow(start).to_le_bytes());
         tail.extend_from_slice(&0u16.to_le_bytes());
         self.put(&tail);
     }
@@ -610,6 +649,41 @@ mod tests {
         assert_eq!(r.size("Brush.archive"), Some(16));
         assert_eq!(r.read("Brush.archive").as_deref(), Some(&b"bplist00 a brush"[..]));
         assert!(r.names_agree());
+    }
+
+    #[test]
+    fn an_archive_of_more_entries_than_its_end_record_counts_reads_back() {
+        let mut w = ZipWriter::new();
+        for i in 0..66_000u32 {
+            w.add_aligned(&format!("A/{i}"), &i.to_le_bytes(), 1);
+        }
+        // the entry written last, as a document's is
+        w.add_aligned("Document.archive", b"bplist00 a document", 1);
+        let bytes = w.finish();
+        let r = ZipReader::new(&bytes).unwrap();
+        assert_eq!(r.names().count(), 66_001);
+        assert_eq!(r.read("Document.archive").as_deref(), Some(&b"bplist00 a document"[..]));
+        assert_eq!(r.read("A/65999").as_deref(), Some(&65_999u32.to_le_bytes()[..]));
+    }
+
+    #[test]
+    fn an_entry_past_four_gigabytes_is_placed_by_its_wide_field() {
+        let mut w = ZipWriter::new();
+        w.add_aligned("before", b"1", 1);
+        // as after gigabytes of entries
+        w.at = 5 << 30;
+        w.add_aligned("after", b"2", 1);
+        let places: Vec<u64> = central_entries(&w.central, 0, 2).unwrap().iter().map(|e| e.local).collect();
+        assert_eq!(places, [0u64, 5u64 << 30]);
+        // and the directory's own place, in Zip64's record
+        let start = w.at;
+        let tail = w.finish();
+        let end = Source::Memory(&tail);
+        let end_at = end_record(&tail).unwrap() as u64;
+        let locator = end.get(end_at - 20, 20).unwrap();
+        assert_eq!(u32le(&locator, 0), Some(0x0706_4B50));
+        let record = end.get(end_at - 76, 56).unwrap();
+        assert_eq!((u64le(&record, 32), u64le(&record, 48)), (Some(2), Some(start)));
     }
 
     #[test]

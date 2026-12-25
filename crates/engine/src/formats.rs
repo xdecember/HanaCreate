@@ -172,6 +172,8 @@ pub fn write_psd<W: std::io::Write + std::io::Seek>(
             out.write_all(bytes)?;
             channels_size += bytes.len() as u64;
         }
+        // (no more is written once they come to more than the file can say)
+        section_sizes(2 + records.len() as u64 + channels_size)?;
         known.push((rect, data.iter().map(|(id, bytes)| (*id, bytes.len() as u32)).collect::<Vec<_>>()));
     }
     let mut info_size = 2 + records.len() as u64 + channels_size;
@@ -194,8 +196,9 @@ pub fn write_psd<W: std::io::Write + std::io::Seek>(
     out.write_all(&sized)?;
     out.seek(SeekFrom::Start(start + section_at))?;
     let mut sizes = Vec::new();
-    put32(&mut sizes, (info_size + 8) as u32);
-    put32(&mut sizes, info_size as u32);
+    for size in section_sizes(info_size)? {
+        put32(&mut sizes, size);
+    }
     out.write_all(&sizes)?;
     out.seek(SeekFrom::Start(picture_at))?;
 
@@ -225,6 +228,16 @@ pub fn write_psd<W: std::io::Write + std::io::Seek>(
     out.write_all(&row_sizes)?;
     out.seek(SeekFrom::Start(end))?;
     Ok(())
+}
+
+/// The size of the layers' section and of its info (`info_size` bytes), as the file says them: an
+/// error past the 4 GB their fields hold. (Cut to fit, the file was told as saved and its layers
+/// couldn't be read.)
+fn section_sizes(info_size: u64) -> std::io::Result<[u32; 2]> {
+    match (u32::try_from(info_size + 8), u32::try_from(info_size)) {
+        (Ok(section), Ok(info)) => Ok([section, info]),
+        _ => Err(std::io::Error::other("the layers come to more than the 4 GB a PSD can hold")),
+    }
 }
 
 /// The ids of a layer's channels as written: alpha and the colours (or the inks), and its mask.
@@ -1126,6 +1139,14 @@ fn put32(out: &mut Vec<u8>, v: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layers_of_more_than_a_psd_holds_are_told_not_written_cut() {
+        assert_eq!(section_sizes(100).unwrap(), [108, 100]);
+        assert_eq!(section_sizes(0xFFFF_FFF6).unwrap(), [0xFFFF_FFFE, 0xFFFF_FFF6]);
+        assert!(section_sizes(0xFFFF_FFFA).is_err());
+        assert!(section_sizes(5 << 30).is_err());
+    }
 
     #[test]
     fn a_cmyk_canvas_writes_its_inks() {
