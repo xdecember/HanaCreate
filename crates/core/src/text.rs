@@ -306,7 +306,7 @@ impl CanvasSession {
         let mut guard = self.shared.lock();
         let st = &mut *guard;
         st.finish_stroke();
-        st.settle();
+        st.settle_but_beside();
         let before = st.doc.clone();
         let layer = match id {
             Some(id) => {
@@ -601,6 +601,8 @@ impl CanvasSession {
 
     /// Makes text layer `id` an ordinary layer, its pixels kept, as one undo step.
     pub fn rasterize_layer(&self, id: u64) -> bool {
+        // (a plugin's layer has no items after: laid as they draw it first)
+        let Ok(()) = self.shared.lay_beside_with(|| Ok::<_, std::convert::Infallible>(self.shared.lock()));
         self.change("rasterize", |d| d.rasterize(LayerId(id)).then_some(())).is_some()
     }
 }
@@ -710,7 +712,7 @@ impl CanvasSession {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use procraft_engine::geom::Affine;
     use procraft_engine::view::View;
     use procraft_gpu::Gpu;
@@ -735,7 +737,7 @@ mod tests {
         Some(s)
     }
 
-    fn text(words: &str) -> TextInfo {
+    pub(crate) fn text(words: &str) -> TextInfo {
         TextInfo {
             text: words.to_owned(),
             font: "inter".to_owned(),

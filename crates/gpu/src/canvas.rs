@@ -139,6 +139,10 @@ const RELAY_LEAST: u64 = 16 << 20;
 /// A render laying a stroke again sends what it has recorded each time this long has gone into
 /// recording it, so the GPU works on it while the rest is recorded (rather than after it all).
 const RELAY_SEND_EVERY: std::time::Duration = std::time::Duration::from_micros(1500);
+/// How long a share laid beside the canvas records, at most (see [`Canvas::render_share`]).
+const SHARE_RECORD: std::time::Duration = std::time::Duration::from_millis(16);
+/// The most pieces a share sends by default (see [`Canvas::render_share`]).
+const SHARE_PIECES: u64 = 4;
 /// How much GPU time a render that shows the canvas gives paint laid in place (smudging, wet paint),
 /// ms, by how fast the GPU got through such work before: the rest waits for the renders after. Laid
 /// all at once, a stroke whose GPU fell behind the pen laid more in each frame, so each frame took
@@ -3393,6 +3397,13 @@ pub struct Canvas {
     selection_sent: u64,
     /// Pieces of work sent early, there being too much for one.
     pieces_sent: u64,
+    /// A share laid beside the canvas, ending after a while or its pieces (see [`Canvas::render_share`]).
+    a_share: bool,
+    /// This thread's pieces as the share being laid began, and the most it sends, if told.
+    share_from: u64,
+    share_sends: Option<u64>,
+    /// How long the last render took, ms: for whoever lays shares one after another.
+    last_ms: Option<f64>,
     /// Each piece waited for on the GPU before the one after the next is sent, and pieces of no
     /// more than [`PACED_WORK`] (see [`Canvas::pace`]); and the longest one took since last asked.
     paced: bool,
@@ -3864,6 +3875,10 @@ impl Canvas {
             work_at_once: WORK_AT_ONCE,
             stamps_at_once: STAMPS_AT_ONCE,
             pieces_sent: 0,
+            a_share: false,
+            share_from: 0,
+            share_sends: None,
+            last_ms: Some(0.0),
             selection_sent: 0,
             paced: false,
             paced_longest: std::time::Duration::ZERO,
@@ -5158,6 +5173,36 @@ impl Canvas {
     #[doc(hidden)]
     pub fn pieces_sent(&self) -> u64 {
         self.pieces_sent
+    }
+
+    /// Has a share (see [`Canvas::render_share`]) end once it sent `most` pieces: for shares laid
+    /// within a frame.
+    pub fn set_share_sends(&mut self, most: u64) {
+        self.share_sends = Some(most);
+    }
+
+    /// Kept for the sharp picture and layers laid beside the canvas: local renders bound each share
+    /// by [`SHARE_RECORD`].
+    pub fn set_record_most(&mut self, _most: std::time::Duration) {}
+
+    /// Whether the share being laid has sent all it may, `pieces_before` the pieces sent before it.
+    fn share_sent_all(&self, pieces_before: u64) -> bool {
+        self.pieces_sent.wrapping_sub(pieces_before) >= self.share_sends.unwrap_or(SHARE_PIECES)
+    }
+
+    /// How long the last render took, ms: for whoever lays shares one after another.
+    pub fn last_ms(&self) -> Option<f64> {
+        self.last_ms
+    }
+
+    /// Lays a share of the queued work, ending once [`SHARE_RECORD`] passes or the share's pieces
+    /// are sent; whether more is left for a later share or frame.
+    pub fn render_share(&mut self, gpu: &Gpu, doc: &mut Document) -> bool {
+        self.a_share = true;
+        self.share_from = self.pieces_sent;
+        self.render(gpu, doc, None);
+        self.a_share = false;
+        self.busy() || self.lays_over_frames()
     }
 
     /// How many bytes of the selection's coverage have been sent to the GPU: for tests.
@@ -6946,7 +6991,19 @@ impl Canvas {
         self.catching_up = false;
         let full = self.full();
         let mut ops = ops.into_iter();
+        let mut share_work = false;
         while let Some(op) = ops.next() {
+            // (a share laid beside the canvas ends after a while or its pieces)
+            if self.a_share
+                && share_work
+                && (started.elapsed() >= SHARE_RECORD || self.share_sent_all(self.share_from))
+            {
+                let rest: Vec<Op> = std::iter::once(op).chain(ops.by_ref()).collect();
+                self.ops.splice(0..0, rest);
+                deferred = true;
+                break;
+            }
+            share_work = true;
             // (what the paint's next stamps don't take with them is put together before other work)
             let joins = matches!(&op, Op::Stamps { second: false, pencil: false, clear: false, style, .. }
                 if style.in_place());
@@ -8134,9 +8191,10 @@ impl Canvas {
         self.renders = self.renders.wrapping_add(1);
         self.park_extra(gpu, doc);
         self.pack_history(gpu);
+        self.last_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
         // the work held back, in a submission after this one's (a stroke being laid again goes on in
         // the next render that shows the canvas)
-        if deferred && !self.relaying && !self.catching_up {
+        if deferred && !self.relaying && !self.catching_up && !self.a_share {
             self.render(gpu, doc, None);
         }
     }

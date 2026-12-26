@@ -1119,7 +1119,7 @@ impl CanvasSession {
         if st.pending_name.as_deref() != Some(BLEND_MODE_STEP) {
             return false;
         }
-        st.settle();
+        st.settle_but_beside();
         self.shared.frame(&mut st);
         true
     }
@@ -1515,7 +1515,9 @@ impl CanvasSession {
         let mut guard = self.shared.lock();
         let st = &mut *guard;
         st.finish_stroke();
-        st.settle();
+        // (the document alone changes: a layer still being laid beside goes on being laid. Laid at once
+        // here, another layer chosen right after a transform held the app for seconds)
+        st.settle_but_beside();
         let before = st.doc.clone();
         let out = f(&mut st.doc)?;
         if let Some(canvas) = st.canvas.as_mut() {
@@ -1534,7 +1536,7 @@ impl CanvasSession {
         let st = &mut *guard;
         st.finish_stroke();
         if st.pending_name.as_deref() != Some(name) && (st.pending_doc.is_some() || name == BLEND_MODE_STEP) {
-            st.settle();
+            st.settle_but_beside();
         }
         let before = st.doc.clone();
         if !f(&mut st.doc) {
@@ -1546,7 +1548,7 @@ impl CanvasSession {
             canvas.invalidate();
         }
         if done {
-            st.settle();
+            st.settle_but_beside();
         }
         st.revision += 1;
         self.shared.frame(st);

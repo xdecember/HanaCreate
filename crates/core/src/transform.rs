@@ -326,20 +326,47 @@ impl State {
             && let Some(t) = self.transform.take()
         {
             let moved = corners_affine(t.source(), t.content()).filter(|_| commit);
+            // with frames drawn, the layer keeps the turned picture as the step, and its items are
+            // laid again beside the canvas (see `laid_beside.rs`)
+            let beside = moved.is_some() && (t.warp().is_some() || t.placed() != t.source()) && self.lays_beside();
+            let steps = self.canvas.as_deref().map_or(0, procraft_gpu::Canvas::steps_made);
+            let name = match self.transform_mode {
+                procraft_engine::transform::TransformMode::Uniform => "uniform transform",
+                _ => "non-uniform transform",
+            };
             if let Some(canvas) = self.canvas.as_mut() {
-                canvas.end_transform(false);
+                if beside {
+                    canvas.name_next_step(name);
+                }
+                canvas.end_transform(beside);
             }
             // its pixels back as they were: as its items were laid, if they were then
             self.flush();
-            if laid {
+            // the selection as it is again, where the transform took the items' own pixels
+            self.show_selection();
+            if laid && !beside {
                 self.trust_laid(layer);
             }
             if let Some(moved) = moved {
-                let name = match self.transform_mode {
-                    procraft_engine::transform::TransformMode::Uniform => "uniform transform",
-                    _ => "non-uniform transform",
-                };
+                self.laid_beside.turned = self
+                    .canvas
+                    .as_deref()
+                    .filter(|c| beside && c.steps_made() > steps)
+                    .and_then(procraft_gpu::Canvas::undo_step);
+                let turned = self.laid_beside.turned.is_some();
                 self.move_taken_items(layer, Some(&ids), moved, name);
+                // the items couldn't be moved: nor is the picture
+                if turned
+                    && self.laid_beside.turned.take().is_some()
+                    && let Some(canvas) = self.canvas.as_mut()
+                {
+                    canvas.undo();
+                    self.flush();
+                    // (nor does Redo bring it back turned)
+                    if let Some(canvas) = self.canvas.as_mut() {
+                        canvas.forget_redo();
+                    }
+                }
             }
             return;
         }
@@ -486,7 +513,7 @@ impl CanvasSession {
         let mut guard = self.shared.lock();
         let st = &mut *guard;
         st.finish_stroke();
-        st.settle();
+        st.settle_but_beside();
         let current = st.doc.current();
         // with layers picked or a group current, every paint layer chosen (those in a chosen
         // group too) moves

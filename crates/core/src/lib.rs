@@ -64,6 +64,7 @@ mod layer;
 mod layer_bundle;
 mod layer_ops;
 mod layer_store;
+mod laid_beside;
 mod layers;
 mod layout;
 mod liquify;
@@ -131,6 +132,8 @@ mod studio;
 mod surround;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod laid_beside_tests;
 mod text;
 mod text_draw;
 mod text_runs;
@@ -661,6 +664,8 @@ pub(crate) struct State {
     pub(crate) sharp: sharp::Sharp,
     /// While items are laid on the sharp picture's canvas: canvas pixels to its pixels.
     pub(crate) lay_to: Option<procraft_engine::geom::Affine>,
+    /// Plugins' layers laid again beside the canvas (see `laid_beside.rs`; boxed, the state kept small).
+    pub(crate) laid_beside: Box<laid_beside::LaidBeside>,
     /// Plugins' layers whose data couldn't be read (or their plugin couldn't take it): they take no
     /// strokes, and their data files are left as they are.
     pub(crate) layer_data_unread: std::collections::HashSet<procraft_engine::document::LayerId>,
@@ -1095,8 +1100,15 @@ impl State {
         self.note_kept_shape(shape);
     }
 
-    /// Ends a continuous change still open (a slider drag, a transform): it becomes one undo step.
+    /// [`State::settle_but_beside`], and the plugins' layers still being laid again beside the canvas
+    /// laid whole: what comes next reads the layers' pixels.
     fn settle(&mut self) {
+        self.settle_but_beside();
+        self.finish_beside();
+    }
+
+    /// Ends a continuous change still open (a slider drag, a transform): it becomes one undo step.
+    fn settle_but_beside(&mut self) {
         self.end_transform(true);
         self.end_adjustment(true);
         let name = self.pending_name.take();
@@ -1890,7 +1902,11 @@ impl Shared {
     /// short hold.
     pub(crate) fn quiet(&self) -> bool {
         let st = self.lock();
-        st.idle() && !(st.frames_drawn() && st.canvas.as_deref().is_some_and(procraft_gpu::Canvas::lays_over_frames))
+        // (nor while plugins' layers are still being laid again beside the canvas: a save that can wait
+        // waits for the frames to lay them; one long overdue saves them as they show)
+        st.idle()
+            && !(st.frames_drawn() && st.lays_left())
+            && !(st.frames_drawn() && st.canvas.as_deref().is_some_and(procraft_gpu::Canvas::lays_over_frames))
     }
 
     /// The lock, taken once the canvas has finished remaking its caches (made a render at a
@@ -1898,6 +1914,14 @@ impl Shared {
     /// nothing waits on a whole remake.
     #[track_caller]
     pub(crate) fn lock_finished(&self) -> parking_lot::MutexGuard<'_, State> {
+        let Ok(()) = self.lay_beside_with(|| Ok::<_, std::convert::Infallible>(self.lock()));
+        self.lock_laid()
+    }
+
+    /// [`Shared::lock_finished`], but plugins' layers still being laid again beside the canvas are as
+    /// they show (see `laid_beside.rs`): for a save, which says so of them.
+    #[track_caller]
+    pub(crate) fn lock_laid(&self) -> parking_lot::MutexGuard<'_, State> {
         for _ in 0..1000 {
             self.finish_caches();
             let guard = self.lock();
@@ -2198,6 +2222,7 @@ impl CanvasSession {
             drawn_items: std::cell::RefCell::new(Vec::new()),
             items_asked: std::cell::Cell::new(0),
             sharp: sharp::Sharp::default(),
+            laid_beside: Box::default(),
             lay_to: None,
             layer_data_unread: std::collections::HashSet::new(),
             pending_stores: Vec::new(),
@@ -2505,7 +2530,7 @@ impl CanvasSession {
         }
         let current = st.doc.current();
         st.finish_stroke();
-        st.settle();
+        st.settle_but_beside();
         // locked layers, those that don't show (hidden themselves or by a group, or left out
         // while another is shown alone), groups, text layers and plugins' layers their plugins
         // can't take strokes on take no paint
@@ -3465,7 +3490,7 @@ impl CanvasSession {
         let st = &mut *guard;
         let current = st.doc.current();
         st.finish_stroke();
-        st.settle();
+        st.settle_but_beside();
         // a plugin's layer: the strokes the selection takes (every one, with nothing selected) go
         if st.plugin_layer_kind(current).is_some() {
             if st.delete_taken_items(current) {
@@ -3569,7 +3594,7 @@ impl CanvasSession {
             self.shared.frame(st);
             return;
         }
-        st.settle();
+        st.settle_but_beside();
         st.flush();
         let before = st.canvas.as_ref().map(|c| (c.undo_step(), c.redo_step()));
         if let Some(canvas) = st.canvas.as_mut() {

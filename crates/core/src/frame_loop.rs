@@ -253,6 +253,10 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
             // the pen input that came while the canvas was held goes in this frame
             shared.take_queued_input(st);
             st.draw_frame(&view, format, size, profile, started);
+            // (a layer laid whole again is something to save, though nothing else changed)
+            if std::mem::take(&mut st.laid_beside.to_save) {
+                shared.nudge.nudge();
+            }
             shared.lands_on.note(st);
             let now = Instant::now();
             if let Some(prev) = last_present {

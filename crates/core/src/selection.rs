@@ -51,7 +51,7 @@ pub(crate) struct ColourSource {
 
 impl State {
     /// Shows the selection on the canvas (or none when nothing is selected).
-    fn show_selection(&mut self) {
+    pub(crate) fn show_selection(&mut self) {
         let mask = self.selection.as_ref().filter(|m| !m.is_empty());
         if let (Some(canvas), Some(gpu)) = (self.canvas.as_mut(), self.gpu.as_ref()) {
             canvas.set_selection(gpu, mask.map(|m| m.data.as_slice()));
@@ -65,7 +65,7 @@ impl State {
     pub(crate) fn record_selection(&mut self, before: Option<Mask>, name: &str) {
         self.let_go_of_colour_drag();
         self.finish_stroke();
-        self.settle();
+        self.settle_but_beside();
         if self.selection.as_ref().is_some_and(Mask::is_empty) {
             self.selection = None;
         }
@@ -166,7 +166,7 @@ impl State {
     /// brings the selection back with what it undoes. Otherwise as a step of its own.
     pub(crate) fn drop_selection_with_step(&mut self, made: Option<u64>) {
         self.finish_stroke();
-        self.settle();
+        self.settle_but_beside();
         let Some(before) = self.selection.take() else { return };
         self.feather_base = None;
         self.selection_outlines.clear();

@@ -202,7 +202,7 @@ impl State {
 
     /// Takes the sharp picture away, and what was being made (and with `all`, the canvas it is
     /// made on).
-    fn drop_sharp(&mut self, all: bool) {
+    pub(crate) fn drop_sharp(&mut self, all: bool) {
         if self.sharp.shown.take().is_some()
             && let (Some(canvas), Some(gpu)) = (self.canvas.as_mut(), self.gpu.as_ref())
         {
@@ -229,6 +229,7 @@ impl State {
             && self.shape.is_none()
             && self.transform.is_none()
             && !self.adjusting
+            && !self.laid_beside.waiting()
             && self.reveal.is_none()
             && self.colour_fill_preview().is_none()
             && self.view_motion.is_none()

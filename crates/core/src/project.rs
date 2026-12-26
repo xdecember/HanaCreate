@@ -139,6 +139,15 @@ struct ArtworkFile {
         skip_serializing_if = "Option::is_none"
     )]
     turns: Option<u8>,
+    /// The plugins' layers whose pixels are as a transform turned them, their items not laid again yet
+    /// (see `laid_beside.rs`): laid once it is opened. Earlier versions open it as ever, those layers a
+    /// little soft.
+    #[serde(
+        default,
+        deserialize_with = "procraft_engine::document::or_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    rough: Vec<LayerId>,
     /// The model painted on, if it is one (its current texture set is `document`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     model: Option<crate::scene3d::SavedModel>,
@@ -277,6 +286,9 @@ pub(crate) static TESTS_READ_AFTER_LOCK: std::sync::atomic::AtomicUsize = std::s
 /// How long an autosave, once it has read ahead what changed, waits for a moment with nothing
 /// under way (between strokes) to take its snapshot in, before it gives way and looks again later.
 const SNAPSHOT_WAIT: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 2 } else { 4 });
+/// How long a save asked for (the app going out of sight, the artwork closed) goes on laying plugins'
+/// layers a transform turned (see `laid_beside.rs`) before it saves them as they show.
+const SAVE_LAYS_MOST: std::time::Duration = std::time::Duration::from_secs(2);
 /// How often it looks for that moment.
 const SNAPSHOT_LOOK: std::time::Duration = std::time::Duration::from_millis(8);
 /// How many times a save asked for reads ahead what changed before the snapshot reads what is
@@ -461,6 +473,7 @@ impl crate::State {
             document: self.doc.clone(),
             info: self.info.clone(),
             turns: Some(self.turns).filter(|&t| t != 0),
+            rough: self.laid_beside.rough_layers(),
             model: model.as_ref().map(|m| m.saved.clone()),
             reference: Some(self.reference_window.clone()).filter(|w| !w.is_unused()),
             references: self.more_references.iter().map(|m| m.window.clone()).collect(),
@@ -851,7 +864,7 @@ impl CanvasSession {
             // a moment with nothing under way, and nothing the frames lay a share at a time (which
             // the snapshot's render would lay at once, the frames and touches waiting on it)
             if self.shared.quiet() {
-                let mut guard = self.shared.lock_finished();
+                let mut guard = self.shared.lock_laid();
                 let st = &mut *guard;
                 if st.idle() {
                     // a model saves its colour as the artwork's document
@@ -1361,6 +1374,9 @@ impl CanvasSession {
             st.pending_pixels = pngs;
             st.pending_stores = stores;
             st.layer_data_unread.extend(data_unread);
+            for layer in file.rough {
+                st.laid_beside.set_rough(layer, true);
+            }
             st.info = file.info;
             st.turns = file.turns.unwrap_or(0) % 4;
             st.scene = scene.map(Box::new);
@@ -1389,6 +1405,15 @@ impl CanvasSession {
         let mut saved = self.shared.saving.lock().unwrap_or_else(|e| e.into_inner());
         let dir = Path::new(&dir);
         let known = saved.known(dir);
+        // a stroke still open ends with the save: ended now, its end laid a share at a time before
+        // the snapshot rather than at once in its hold
+        self.shared.lock().finish_stroke();
+        // plugins' layers still being laid again beside the canvas are, for a while; past that they are
+        // saved as they show (the app may be ended any moment)
+        let until = std::time::Instant::now() + SAVE_LAYS_MOST;
+        let lock = || if std::time::Instant::now() < until { Ok(self.shared.lock()) } else { Err(()) };
+        let _ = self.shared.lay_beside_with(lock);
+        self.shared.finish_caches();
         // the layers that changed read ahead first, the canvas held only a moment at a time (as
         // the autosave reads them); after a few rounds, whatever is still left is read in the
         // snapshot's hold
@@ -1400,7 +1425,7 @@ impl CanvasSession {
             if flat {
                 self.read_layers_ahead(&mut ahead, dir, &known)?;
             }
-            let mut guard = self.shared.lock_finished();
+            let mut guard = self.shared.lock_laid();
             let st = &mut *guard;
             st.finish_stroke();
             let ahead = (flat && st.scene.is_none()).then_some(&mut ahead);
@@ -1519,7 +1544,12 @@ impl CanvasSession {
             }
         }
         st.ensure_canvas();
-        st.canvas.is_some()
+        let made = st.canvas.is_some();
+        drop(st);
+        if made {
+            self.shared.lay_opened(&|| false);
+        }
+        made
     }
 
     /// How far the export under way has come, 0 to 1 (read while it runs, without waiting on it):

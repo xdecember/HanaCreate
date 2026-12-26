@@ -372,7 +372,7 @@ impl CanvasSession {
         };
         if st.doc.layer(owner).is_some_and(|l| l.assisted != assisted) {
             st.finish_stroke();
-            st.settle();
+            st.settle_but_beside();
             let before = st.doc.clone();
             st.doc.set_assisted(owner, assisted);
             if let Some(canvas) = st.canvas.as_mut() {

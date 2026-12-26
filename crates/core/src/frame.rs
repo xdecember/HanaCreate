@@ -129,6 +129,8 @@ impl State {
         if self.step_view_motion() {
             self.needs_frame = true;
         }
+        // plugins' layers a transform moved, laid again a share a frame
+        self.lay_beside();
         let to_screen = self.view.map(|v| v.to_screen());
         // plugins' layers drawn sharp over the canvas, zoomed in and settled
         if let Some(to_screen) = to_screen

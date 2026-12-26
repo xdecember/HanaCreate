@@ -586,6 +586,19 @@ fn from_file(manifest: Manifest) -> (PluginInfo, Shape) {
     (info, manifest.shape)
 }
 
+/// The app's plugins (each it made, in a test), for an artwork opened without any.
+static MADE: Mutex<Vec<std::sync::Weak<Plugins>>> = Mutex::new(Vec::new());
+
+/// The hooks of plugins the app has that draw layers of all of `kinds`: none where one is off.
+pub(crate) fn hooks_for_layers(kinds: &[String]) -> Option<Arc<Hooks>> {
+    let all = MADE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    all.iter()
+        .rev()
+        .filter_map(std::sync::Weak::upgrade)
+        .map(|plugins| plugins.hooks())
+        .find(|hooks| kinds.iter().all(|kind| hooks.layer_kind_label(kind).is_some()))
+}
+
 /// The parts of the interface a plugin may show bigger or smaller than the rest
 /// ([`Plugins::interface_part_scale`]), each by its number on the `interface_part_scale` hook.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
@@ -1051,14 +1064,20 @@ impl Plugins {
             list.give_way(store);
         }
         let hooks = Arc::new(Hooks::kept_in(store.clone()));
-        Arc::new(Plugins {
+        let plugins = Arc::new(Plugins {
             list: Mutex::new(list),
             hooks,
             store,
             panel: Mutex::new(None),
             artwork: Mutex::new(std::sync::Weak::new()),
             controls_set: Mutex::new(Vec::new()),
-        })
+        });
+        {
+            let mut all = MADE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            all.retain(|p| p.strong_count() > 0);
+            all.push(Arc::downgrade(&plugins));
+        }
+        plugins
     }
 
     /// Adds each of `files`, which the app comes with, the first time it comes with it: as if
