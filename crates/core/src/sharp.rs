@@ -229,7 +229,7 @@ impl State {
             && self.shape.is_none()
             && self.transform.is_none()
             && !self.adjusting
-            && !self.laid_beside.waiting()
+            && !self.lays_left()
             && self.reveal.is_none()
             && self.colour_fill_preview().is_none()
             && self.view_motion.is_none()

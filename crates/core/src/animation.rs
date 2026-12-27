@@ -104,7 +104,13 @@ impl CanvasSession {
         let mut st = self.shared.lock();
         st.gpu = gpu;
         st.ensure_canvas();
-        st.canvas.is_some()
+        let made = st.canvas.is_some();
+        drop(st);
+        // (the layers it was saved with still as a transform turned them, laid now its canvas is there)
+        if made {
+            self.shared.lay_opened(&|| false);
+        }
+        made
     }
 
     /// How many frames the animation plays (a background or foreground frame is not one of them).

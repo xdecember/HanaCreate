@@ -431,6 +431,10 @@ impl crate::Shared {
             let mut guard = lock()?;
             guard.laid_beside.sent = false;
             if !guard.lay_beside_for(Duration::ZERO) {
+                // (a layer laid whole again is something to save, though nothing else changed)
+                if std::mem::take(&mut guard.laid_beside.to_save) {
+                    self.nudge.nudge();
+                }
                 return Ok(());
             }
             let sent = std::mem::take(&mut guard.laid_beside.sent);
