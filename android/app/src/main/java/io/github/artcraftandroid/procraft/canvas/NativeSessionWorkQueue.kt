@@ -20,3 +20,23 @@ internal class NativeSessionWorkQueue(private val scope: CoroutineScope) {
     }
 
 }
+
+
+/** Tracks queued/running teardown independently for each artwork directory. */
+internal class NativeSessionTeardownRegistry {
+    private val closing = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicInteger>()
+
+    fun begin(directory: String) {
+        closing.compute(directory) { _, count ->
+            (count ?: java.util.concurrent.atomic.AtomicInteger()).also { it.incrementAndGet() }
+        }
+    }
+
+    fun end(directory: String) {
+        closing.computeIfPresent(directory) { _, count ->
+            if (count.decrementAndGet() == 0) null else count
+        }
+    }
+
+    fun isClosing(directory: String): Boolean = (closing[directory]?.get() ?: 0) > 0
+}

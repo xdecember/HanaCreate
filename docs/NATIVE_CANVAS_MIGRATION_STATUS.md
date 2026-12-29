@@ -5,8 +5,7 @@ This is the current implementation status, not a target architecture summary. Up
 ## Verified repository state
 
 - Branch: `main`, tracking `origin/main`.
-- The post-rebase branch is 21 commits ahead of `origin/main` at the time of this review.
-- The worktree is clean and `git stash list` is empty. No pull, rebase, merge or push is performed by this status update.
+- Current branch state at 2026-12-29: `main` is 23 commits ahead and 0 behind `origin/main`; the worktree is clean and `git stash list` is empty. The prior rebase is already reflected in the current history. No additional pull, rebase, merge or push is needed for this state.
 - The previous recovery-status commit `608b897d` is present as rebased commit `b6c5b4b5`.
 
 ## Migration priorities
@@ -28,7 +27,7 @@ This is the current implementation status, not a target architecture summary. Up
 - Accepted native input commands are ordered; journal dependencies are persisted before document mutation.
 - Reopening the native session replays pending journal edits. The bridge finishes a durably journaled interrupted stroke as a normal undoable transaction.
 - Native session APIs provide document transactions, undo/redo, crop, history snapshots, recovery reports, CPU tile rendering and resource-budget trimming.
-- Android serializes native input, saves and teardown through its work queue and requires a decision before continuing when sidecar recovery is incomplete.
+- Android serializes native input, saves and teardown through its work queue and requires a decision before continuing when sidecar recovery is incomplete. Per-artwork teardown counts prevent reopening an artwork while its own queued close is pending, without allowing a different artwork’s close to overwrite that identity.
 
 These foundations do not make the native sidecar authoritative while the visible canvas and most editing tools still use `CanvasSession`.
 

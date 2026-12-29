@@ -14,6 +14,26 @@ import org.junit.Test
 
 class NativeSessionWorkQueueTest {
     @Test
+    fun teardownRegistryTracksOverlappingArtworkClosesIndependently() {
+        val registry = NativeSessionTeardownRegistry()
+
+        registry.begin("artwork-a")
+        registry.begin("artwork-b")
+        registry.begin("artwork-a")
+
+        assertTrue(registry.isClosing("artwork-a"))
+        assertTrue(registry.isClosing("artwork-b"))
+        registry.end("artwork-a")
+        assertTrue(registry.isClosing("artwork-a"))
+        assertTrue(registry.isClosing("artwork-b"))
+        registry.end("artwork-b")
+        assertTrue(!registry.isClosing("artwork-b"))
+        assertTrue(registry.isClosing("artwork-a"))
+        registry.end("artwork-a")
+        assertTrue(!registry.isClosing("artwork-a"))
+    }
+
+    @Test
     fun laterTeardownStillRunsAfterAnEarlierOperationFails() = runBlocking {
         val failures = java.util.concurrent.CopyOnWriteArrayList<Throwable>()
         val handler = CoroutineExceptionHandler { _, error -> failures += error }
