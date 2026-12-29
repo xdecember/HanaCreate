@@ -11,6 +11,22 @@ UPSTREAM_URL="${HANACREATE_UPSTREAM_URL:-$(git remote get-url upstream 2>/dev/nu
 git fetch "$UPSTREAM_URL" --prune
 git fetch "$UPSTREAM_URL" main
 
+# Latest upstream release tag kept as the version reference. It is fetched into its own namespace
+# so the pin does not depend on local tags, which also cover inherited upstream release history.
+UPSTREAM_TAG="v0.0.9-beta-nightly.20261219.1"
+UPSTREAM_TAG_COMMIT="b06e51f854d05537c64ed50b087a4b0b4ada35b7"
+TAG_REF="refs/hanacreate/procraft/tag/$UPSTREAM_TAG"
+if git fetch "$UPSTREAM_URL" "refs/tags/$UPSTREAM_TAG:$TAG_REF"; then
+  actual="$(git rev-parse --verify --quiet "$TAG_REF^{commit}" || true)"
+  if [[ "$actual" != "$UPSTREAM_TAG_COMMIT" ]]; then
+    printf 'tag    %s no longer names %s (found %s)\n' "$UPSTREAM_TAG" "${UPSTREAM_TAG_COMMIT:0:12}" "${actual:0:12}" >&2
+    exit 1
+  fi
+  printf 'tag    %-12s %s\n' "$UPSTREAM_TAG" "${UPSTREAM_TAG_COMMIT:0:12}"
+else
+  printf 'tag    %s unavailable; keeping any previously fetched reference\n' "$UPSTREAM_TAG" >&2
+fi
+
 for pr in 498 499 500 501 507 509 515 520 523 525 473 478 431 407 288 200 99 142 9 116; do
   ref="refs/hanacreate/procraft/pr/$pr"
   if git fetch "$UPSTREAM_URL" "refs/pull/$pr/head:$ref"; then
@@ -151,7 +167,122 @@ for sha in \
   4b5e820a07df4bfc21ee7bf7817752d277471f66 \
   8c9220dfe0081d1d3f2fd9cdc85f5ac0fb459a68 \
   e6782548f8d335245fd27c429a19be629556499c \
-  f205d78d626bff6a9c7c97216aac3500e5defc0c; do
+  f205d78d626bff6a9c7c97216aac3500e5defc0c \
+  1cc4f76572a3eb19c03133262521ff71f3581bd1 \
+  2c1a09ea79e7d7f1482ab0e91ddd197deacfce18 \
+  31de2802257fe3bc8e3af0825fe000817c6c5dd9 \
+  3ab8f72a400bcb798639661eb3d5d7b415ded4ee \
+  3f30ea886780cf73d9376c06fdf5e445a83acff8 \
+  439209f7c0f1a927485c3882130109c3742c9dd6 \
+  4ec54fe4c00f0924213c7948c585066c66966710 \
+  520678f8f95150df653324c83e545773712557e9 \
+  5aa439510c52cb38a476bb72a86254ceee4e8b9c \
+  5ff4da520f7d864f215003ecead526251b3c6e40 \
+  617a444ae7260667ee138fe7a4381297e7be1b61 \
+  639301c35efa10114b23a2da8189c0d6c55e4a28 \
+  6a1edec1a361e311f913362d62ce1fc8423e57e7 \
+  6de233ee78a1645bfca82a618204d63ecbf8ac19 \
+  72f0fcc4f8091972c69f8f226306009614916d15 \
+  781aa85af5c35934aaac831417fce528863a7f89 \
+  810f8a0b48f71f47fb60c68016d3e75c4b7c66e6 \
+  943ccee8ca6f339bb49482ddc757931e80c84091 \
+  967c6aa08c5d48b15630ff5b58f99150645873fb \
+  99b524b173ba0a93e1ccbb57e3bac7b451fab697 \
+  9e457bd7f79cbadc3267f38b228e388be1df83ed \
+  9ed1dd4ced859e83e970bbd736821c853974c8f0 \
+  a66d9f7fb20861023e72dcf8ddf69ff1be1422bf \
+  a7725df426098ac3028c2cb5f81018a0d215d496 \
+  a87670e5ed8d5bd42e9d13114ff7e817b90eb6e3 \
+  ac816878e2ed7ce7dbac3579dac11e03a54b39a2 \
+  bcdb234046ec1714be5701e5483533cc733d3640 \
+  c14d1b9a96bab7d07d7bd7ec8721890ec363ed83 \
+  c198390a117937df24291201b6092802ea0e9471 \
+  c2766a9c032b107aba7ca27742730473383ad267 \
+  c56fb5a6813b1c8c8f2ac0dd465495d88df9ec02 \
+  c5be0b7ff4e70a17684804cf48257e47fff3a358 \
+  d7d77ca2d615604498b6b02545f7ca0070da20d2 \
+  dfdfd34b79e558b10070b863bcfa9ae72782e7cf \
+  e46bea6419fd35c674ed86b7e6023af633f00c11 \
+  e7e5fe7b64c6f73eb6dd65bb926c02f147a23e76 \
+  f23e695aee975581919df8ae3b09ffbbb2cbd999 \
+  f6363c76bf35ea5f06998b42cb67b5f7a612a3f0 \
+  fd19b8d61a106ad0234c060c945d5f700b129b21 \
+  fd6f8c3fbafb68bc273e7fa080d57042374d3fab \
+  fe173cc7108978de924a7f99bc198fd9bfd9c624 \
+  fe6a9a0046e2fb6e08b6fc6d5f978912e72f4451 \
+  ff5b3bcea33058ed64ed7a3cd864ac27b70d268a \
+  0475f7884a4320a11c0916964ab0c29ab4646158 \
+  054e0276d5cf7171752eb1b8ec8ff9ba5cbbeeaa \
+  0a7ee88d828cf3bf323f83c3d25d6d2730aed7bd \
+  11c30e516a4cefc577e0c1ca89179426603593c9 \
+  14795b44e28eb2181b02e076c39bf0c4b2dbebdc \
+  1730d7fbf47fbd275095aa5b352ca1720d7d1d0b \
+  185252df8fa4fca6fa61b5733d5ed88110e526c2 \
+  194865ab92bb4188e48c057ca4c4cf5be346e727 \
+  1fc8d209fc2388799300399f477af477d01f5dda \
+  2205d7d4e1f81433066c9df9289647b47aae891e \
+  24e7e791bf628f4c5526f8c72959fe534c021530 \
+  26816ca942cdf8e337225e514ea8f6b67ad80f77 \
+  27d4462880cad4c42cdca7b090b5f7ca7c38a32d \
+  29cbf4c1b7b8fda8b04c6e000728e99d9c81c967 \
+  2bc339b05182099cfaa95ce5b1cf380638237359 \
+  2cf169cbea6b2909181ce4e66c3f63a8192e200a \
+  2e57ae842e856c2366a45bbf3b53d5dc24fe9ff0 \
+  37af7840604a2b38167011c70bd3c96de10b322b \
+  3c4911ac39e50c67751de2aef0742addb13c3750 \
+  435ec24e0fdc9ef8010f0d2fec579fad7213c120 \
+  44921592765ff7e645f0eabf334000a2ac9a5756 \
+  497b1e1961d41dd0633afe97c5932278a0e20d64 \
+  49db44271adae46a8e40840d80c1144de8de990b \
+  4b9e3dd139f1fdc8c5ccb86f886f881a1b070738 \
+  4bf7b6b5da385f4989dcb203915ff5908da65e97 \
+  4deccc5b6f2c8a76775d47f6f9e69b279f7e554c \
+  4e149e570bedd1d4440041d80ad4beafa3ac0c08 \
+  583254eff33e6f4bca499f99f6acbf25f3d91ec4 \
+  64ff4e99128db958978ecacc7516eab5c80179b4 \
+  66ed20615c7d82c321ca31f989be7e14f68eb257 \
+  6919fbea17d21b35a586d454cfb8cf2897427d78 \
+  6e5b478594ffc416743564cf579b2efadac0c1e9 \
+  6fdb8b859a6b959e419f8d3d2cf4f5ed6f7e62b6 \
+  8255a6685dbf9566a6179f881436b274f4092fa6 \
+  85ba1e3a0ba2e409724f3af576c8b32e19034086 \
+  8f189a7dde82aa250e4ccf2f972ab96214af83a3 \
+  90749d84fbbc927e407671029635b1d9aa84fc3c \
+  91e35e7c32d7ffd1baeba4e623361adec5f2b3e4 \
+  937039490454217d376637c3a1015c0108ee4dbf \
+  9c3d3de3d7cf3a8f34677f9d74674a1b34623b3f \
+  a572c8551465ad67a08d1a5e5698b8c8a95aa557 \
+  a658394c9f130953b5098e080ab60a772ac43ce9 \
+  a8325504c26cc297de4f128e2f4c3ba96f98f6b7 \
+  ac0a4c30dff8617ea89848a2ca0759efc003de86 \
+  af915aa65d4045cf1bf70fc3d39b66815547ab81 \
+  b049d481bb6ae38dac3d5b371b258826194661c5 \
+  b12b86c6aedb8793e958b8f822b72afe66b2d6c7 \
+  b39c01665efa91f1bd4f82e9f4f81a7f47c8c17c \
+  b6e1e2405708c93969f9c7622fed8fc94dcf1513 \
+  b825f1a08ad4a43ca2a1371913a2efecdbf5bb28 \
+  c029ef8714fa6d5c738a1381cb54ff6d848586cd \
+  c07596545a4d1b39d09367cbdc7a7965a1819d63 \
+  c21095a7514fe47b81777b69d21b0699d6843da5 \
+  c55c879db0d3a4a5944826f2a87651c1808ce105 \
+  c7a650b3e5c4ba51ad8266317674a65fbaf470b9 \
+  c90c8eafec50eafcad83c9f6a692d59e5d70da9a \
+  cb0cde188df8a2d80961bae7d1d985b42b5d3e0d \
+  cc2535436f29793a1b9f9a0e07a9a7b79ad6aea6 \
+  d11b74cd22a1c00f6e10290fb804eac58980fcaa \
+  d6426dee39f194ff76b10129636aac1047c5939b \
+  d8af23b1ad363bd35b0783bb58f7c80c6daa05a0 \
+  d8d3a59180e3c632e28359992346b19f86f15c92 \
+  dd57d7267b573bfda2dd8a5114cf0f5610ddc0d7 \
+  e1a107b1744bc4f7ab4303ad419aec7d686aef37 \
+  e5a7251385bda63670de89dfdd8f9d34c67f41dd \
+  e791fbea12969a2256db07180f9560088d5b0841 \
+  e8edaea70393e05dba669d8b193623767397dc82 \
+  ead6f7325f3925eda7dc1d6e0ac2e04ddca422f2 \
+  f144bee4f5db7facc1bbc7dd48644fd47c4a90b2 \
+  f8f65cf9d0076cb337d6ed42ddcdaa5e739c527e \
+  fcab42ff8ca8a5dc3920c6c49ea2a2d289ab8f74 \
+  fd2cfe84b9c9e2a0e2f243e7276217f0060be330; do
   if ! git rev-parse --verify --quiet "$sha^{commit}" >/dev/null; then
     git fetch "$UPSTREAM_URL" "$sha" >/dev/null 2>&1 || true
   fi

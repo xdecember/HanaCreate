@@ -2,7 +2,7 @@
 
 Status: source reconnaissance, architecture decisions, first native document-kernel slice, the native package path in `crates/hanacreate-storage`, and the layer bridge in `crates/hanacreate-bridge`; renderer migration remains open. The desktop app saves and opens `.hanacreate` files through the bridge. A `.hanacreate` save keeps masks and clipped layers. It refuses an artwork holding a filter layer or a plugin layer instead of writing it without them; `.procraft` still keeps all of them.
 
-Reference state: upstream moved to `bearcraft-studios/procraft` on 2026-12-03; PRs and selected commits are fetched into `refs/hanacreate/procraft/*` by `tools/refresh-procraft-reference.sh`. The 2026-12-22 review covers upstream through 2026-12-21 in [UPSTREAM_REVIEW_2026-12-22.md](UPSTREAM_REVIEW_2026-12-22.md).
+Reference state: upstream moved to `bearcraft-studios/procraft` on 2026-12-03; PRs, selected commits and the latest release tag are fetched into `refs/hanacreate/procraft/*` by `tools/refresh-procraft-reference.sh`. Latest upstream tag: `v0.0.9-beta-nightly.20261219.1` (2026-12-19, `b06e51f8`). The 2026-12-22, 2026-12-23 and 2026-12-24 reviews cover upstream through 2026-12-21, 2026-12-23 and 2026-12-24 in [UPSTREAM_REVIEW_2026-12-22.md](UPSTREAM_REVIEW_2026-12-22.md), [UPSTREAM_REVIEW_2026-12-23.md](UPSTREAM_REVIEW_2026-12-23.md) and [UPSTREAM_REVIEW_2026-12-24.md](UPSTREAM_REVIEW_2026-12-24.md).
 Working branch: main.
 
 ## Goals
@@ -48,7 +48,7 @@ PowerVR, Mali and Adreno paths are compatibility evidence. Replace vendor-name h
 
 ## Upstream PRs and commits fetched for reference
 
-tools/refresh-procraft-reference.sh refreshes the upstream remote and stores PR heads and selected commit objects under refs/hanacreate/procraft/*. It does not merge, cherry-pick or check out any upstream branch.
+tools/refresh-procraft-reference.sh refreshes the upstream remote and stores PR heads, selected commit objects and the latest upstream release tag under refs/hanacreate/procraft/*. It does not merge, cherry-pick or check out any upstream branch.
 
 ### Pull requests
 
@@ -81,7 +81,7 @@ Use these as regression scenarios and design evidence. Cherry-pick only a self-c
 
 ## References fetched after the 2026-12-03 move
 
-`tools/refresh-procraft-reference.sh` now fetches from the canonical repository and records merged commits by SHA as well as PR heads. PR heads 507, 515 and 520 no longer exist upstream; their merged commits are recorded instead.
+`tools/refresh-procraft-reference.sh` now fetches from the canonical repository and records merged commits by SHA, PR heads and the latest release tag (`refs/hanacreate/procraft/tag/v0.0.9-beta-nightly.20261219.1`). PR heads 507, 515 and 520 no longer exist upstream; their merged commits are recorded instead.
 
 | Reference | Subject | Use in the rewrite |
 |---|---|---|
@@ -104,8 +104,24 @@ Full review: [UPSTREAM_REVIEW_2026-12-22.md](UPSTREAM_REVIEW_2026-12-22.md).
 The review covers 466 upstream commits from merge base `237022d2` to `2c47a2b6` (2026-11-24 to 2026-12-21).
 It classifies every commit as BRING (11 clean cherry-picks), BACKPORT (46 manual candidates), REFERENCE (247), FEATURE (22), LATER (42) or SKIP (98).
 The 11 clean cherry-picks target the current Android tablet and desktop path: `7414a95a`, `2042079a`, `26e9df72`, `982441e1`, `19fcecae`, `78781130`, `03eeb095`, `e6782548`, `c39a5b82`, `5783eec0`, `271ee586`.
-The selected new references are pinned in `tools/refresh-procraft-reference.sh` under `refs/hanacreate/procraft/commit/<12>`.
+The selected new references are pinned in `tools/refresh-procraft-reference.sh` under `refs/hanacreate/procraft/commit/<12>`, and the latest upstream tag `v0.0.9-beta-nightly.20261219.1` under `refs/hanacreate/procraft/tag/<tag>`.
 `#523` merged as `b0b4bed2` with follow-ups `f205d78d` and `4cab384a`; `#525` merged as `27e836b6` and `9939c7f0`. `#473` and `#478` remain unmerged upstream.
+
+## Upstream review 2026-12-23
+
+Full review: [UPSTREAM_REVIEW_2026-12-23.md](UPSTREAM_REVIEW_2026-12-23.md).
+The review covers 59 upstream commits from `2c47a2b6` to `5ba35393` (2026-12-21 to 2026-12-23).
+It classifies every commit as BRING (3 clean cherry-picks), BACKPORT (26 manual candidates), REFERENCE (6), FEATURE (7), LATER (5) or SKIP (12).
+The three clean cherry-picks are applied on main: `6de233ee` as `1953e31d`, `f23e695a` as `12e5b134` with canvas-wait fixes, and `1cc4f765` as `fab0535b` without key-held sizing.
+The 42 selected commits are pinned in `tools/refresh-procraft-reference.sh` under `refs/hanacreate/procraft/commit/<12>`. The latest upstream tag remains `v0.0.9-beta-nightly.20261219.1`.
+
+## Upstream review 2026-12-24
+
+Full review: [UPSTREAM_REVIEW_2026-12-24.md](UPSTREAM_REVIEW_2026-12-24.md).
+The review covers 98 upstream commits from `5ba35393` to `639301c3` (2026-12-23 to 2026-12-24).
+It classifies every commit as BRING (2 clean cherry-picks), BACKPORT (51 manual candidates), REFERENCE (8), FEATURE (11), LATER (17) or SKIP (9).
+The two clean cherry-picks are applied on main: `4bf7b6b5` as `56e533e6` (desktop save, export and share overwrite protection) and `44921592` as `125f82de` (large package ZIP and PSD size error).
+The 72 selected commits are pinned in `tools/refresh-procraft-reference.sh` under `refs/hanacreate/procraft/commit/<12>`. The earlier extra pin `639301c35efa` remains in the script. The latest upstream tag remains `v0.0.9-beta-nightly.20261219.1`.
 
 ## HanaVeronica integration boundary
 

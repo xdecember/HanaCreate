@@ -168,11 +168,11 @@ Skip the plugin store work (`52d7bd43`, `334099e8`, `b6af1696`, `3b397a06`, `0b3
 - `#525` merged as `27e836b6` and `9939c7f0`.
 - The tracked PR refs for `#523` and `#525` are not ancestors of `upstream/main` because upstream integrates through commit series. Use the commit SHAs.
 - `#473` and `#478` are still not in `upstream/main`. Their pinned head refs remain open references.
-- New upstream tags fetched: `v0.0.9-beta` and `v0.0.9-beta-nightly.20261219.1`. These are upstream releases, not HanaCreate releases.
+- Latest upstream tag at review: `v0.0.9-beta-nightly.20261219.1` (2026-12-19, `b06e51f8`), pinned at `refs/hanacreate/procraft/tag/v0.0.9-beta-nightly.20261219.1`. The latest stable upstream tag is `v0.0.9-beta` (release commit `f800b66b`, 2026-12-13). These are upstream releases, not HanaCreate releases.
 
 ## How this review is recorded
 
-- `tools/refresh-procraft-reference.sh` pins the selected new commits under `refs/hanacreate/procraft/commit/<12>`. Run it to refresh refs. It never merges or checks out anything.
+- `tools/refresh-procraft-reference.sh` pins the selected new commits under `refs/hanacreate/procraft/commit/<12>` and the latest upstream tag under `refs/hanacreate/procraft/tag/<tag>`. Run it to refresh refs. It never merges or checks out anything.
 - [HANACREATE_ENGINE_REWRITE_PLAN.md](HANACREATE_ENGINE_REWRITE_PLAN.md) links to this review.
 - This document lists every upstream commit in the appendix so a later reader can audit any decision.
 
