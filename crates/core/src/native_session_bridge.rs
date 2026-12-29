@@ -92,6 +92,12 @@ pub struct NativeRecoveryReport {
     pub issue_description: Option<String>,
 }
 
+#[derive(uniffi::Record, Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NativeCanvasSize {
+    pub width: u32,
+    pub height: u32,
+}
+
 #[derive(uniffi::Record, Clone, Debug)]
 pub struct NativeHistoryEntry {
     pub id: i64,
@@ -581,6 +587,13 @@ impl NativeStandardPaintSession {
         Ok(report.revision_id)
     }
 
+    /// Returns the persisted document's backing pixel dimensions.
+    pub fn canvas_size(&self) -> Result<NativeCanvasSize, NativeSessionBridgeError> {
+        let session = self.lock_session()?;
+        let (width, height) = session.document().extent.pixel_size().map_err(NativeSessionBridgeError::failure)?;
+        Ok(NativeCanvasSize { width, height })
+    }
+
     pub fn document_revision(&self) -> Result<u64, NativeSessionBridgeError> {
         Ok(self.lock_session()?.document().revision)
     }
@@ -731,6 +744,7 @@ mod tests {
         assert!(session.begin_stroke(1, brush.clone(), sample(12.0, 1)).expect("begin stroke"));
         assert_eq!(session.append_sequenced_samples(1, 1, vec![sample(20.0, 2)]).expect("append sequenced sample"), 1);
         assert!(session.end_stroke(1).expect("end stroke"));
+        assert_eq!(session.canvas_size().expect("created canvas size"), NativeCanvasSize { width: 64, height: 64 });
         let first_revision = session.save(Some("First stroke".into()), 1_000).expect("save first revision");
         assert_eq!(first_revision, 2);
         assert_eq!(session.history().expect("first history").len(), 2);
@@ -740,6 +754,7 @@ mod tests {
         assert!(rendered.chunks_exact(8).any(|pixel| u16::from_le_bytes([pixel[6], pixel[7]]) > 0));
 
         let reopened = NativeStandardPaintSession::open(path_text.clone()).expect("reopen saved session");
+        assert_eq!(reopened.canvas_size().expect("reopened canvas size"), NativeCanvasSize { width: 64, height: 64 });
         assert_eq!(reopened.document_revision().expect("document revision"), 1);
         assert_eq!(reopened.history().expect("reopened history")[0].label.as_deref(), Some("First stroke"));
         assert_eq!(reopened.render_tile_rgba16(0.0, 0.0, 64, 64, 1.0).expect("render reopened tile"), rendered,);

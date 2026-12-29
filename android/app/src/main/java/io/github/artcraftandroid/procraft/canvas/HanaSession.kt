@@ -269,6 +269,16 @@ class HanaSession private constructor(
                     title,
                 )
             }
+            val nativeSize = session.canvasSize()
+            val expectedWidth = width.coerceAtLeast(1).toUInt()
+            val expectedHeight = height.coerceAtLeast(1).toUInt()
+            if (nativeSize.width != expectedWidth || nativeSize.height != expectedHeight) {
+                session.close()
+                throw IllegalStateException(
+                    "HanaCreate native painting data has a ${nativeSize.width} × ${nativeSize.height} canvas, " +
+                        "but this artwork is ${expectedWidth} × ${expectedHeight}. The native session was left unchanged.",
+                )
+            }
             val savedRevision = if (
                 !existing || (
                     recovery != null && recovery.confidence == NativeRecoveryConfidence.COMPLETE &&
@@ -278,8 +288,8 @@ class HanaSession private constructor(
             return HanaSession(
                 file,
                 session,
-                width.coerceAtLeast(1),
-                height.coerceAtLeast(1),
+                nativeSize.width.toInt(),
+                nativeSize.height.toInt(),
                 recovery,
                 savedRevision,
             )
