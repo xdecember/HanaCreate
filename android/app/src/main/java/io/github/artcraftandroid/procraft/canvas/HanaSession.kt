@@ -217,11 +217,11 @@ class HanaSession private constructor(
 
     /** The session's own render of the whole canvas, at most [maxSide] pixels across. */
     fun previewImage(maxSide: Int): ImageBitmap? {
-        val scale = maxSide.toDouble() / canvasWidth.coerceAtLeast(1)
-        val width = maxSide
-        val height = (canvasHeight * scale).roundToInt().coerceIn(1, maxSide)
+        val dimensions = nativePreviewDimensions(canvasWidth, canvasHeight, maxSide)
+        val width = dimensions.width
+        val height = dimensions.height
         val bytes = runCatching {
-            session.renderTileRgba16(0.0, 0.0, width.toUInt(), height.toUInt(), scale)
+            session.renderTileRgba16(0.0, 0.0, width.toUInt(), height.toUInt(), dimensions.scale)
         }.getOrNull() ?: return null
         if (bytes.size != width * height * 8) return null
         val buffer = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
