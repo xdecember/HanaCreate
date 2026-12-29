@@ -80,9 +80,12 @@ import io.github.artcraftandroid.procraft.gallery.Palette
 import io.github.artcraftandroid.procraft.core.blendModes
 import io.github.artcraftandroid.procraft.core.brushBlendModes
 import io.github.artcraftandroid.procraft.core.grainBlendModes
+import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import androidx.compose.ui.text.TextRange
@@ -90,7 +93,6 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.text.input.TextFieldValue
-import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -199,9 +201,13 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** The native Standard Paint session held beside [session]; the legacy canvas still draws. */
     private var hanaSession: HanaSession? = null
 
-    /** Ordered native input operations; later batches cannot overtake earlier batches. */
-    private val nativeStrokeJobs = java.util.concurrent.ConcurrentHashMap.newKeySet<Job>()
-    private var nativeStrokeTail: Job? = null
+    /** Ordered native input, saves, and teardown outlive viewModelScope during Android cleanup. */
+    private val nativePersistenceScope = CoroutineScope(
+        SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, failure ->
+            AppLog.w("HanaCreate", "native session work failed", failure)
+        },
+    )
+    private val nativeSessionWorkQueue = NativeSessionWorkQueue(nativePersistenceScope)
     private val nativeStrokeActive = java.util.concurrent.atomic.AtomicBoolean(false)
 
     private val startupWorkload = StartupWorkloadProfile.from(app)
@@ -3481,6 +3487,10 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         opening = true
         val cell = thumbAt[a.dir.name]
         viewModelScope.launch {
+            // A previous artwork may already be back in the Gallery while its native session is
+            // still saving and closing. Do not open another handle to that sidecar until teardown
+            // has released it; otherwise two sessions can race on the same SQLite document.
+            while (closingSaves.get() > 0) kotlinx.coroutines.delay(CANVAS_POLL_MS)
             if (!anyway && withContext(Dispatchers.IO) { io.github.artcraftandroid.procraft.core.openingEndedApp(a.dir.path) }) {
                 val lowMemory = withContext(Dispatchers.IO) { endedShortOfMemory(a.dir) }
                 opening = false
@@ -3805,34 +3815,39 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         screen = Screen.GALLERY
         forgetReference()
         closingSaves.incrementAndGet()
-        viewModelScope.launch {
+        // Queue teardown after all accepted native input. The queue owns both the native session
+        // and the legacy session used to convert its samples, so ViewModel cancellation cannot
+        // interrupt the save/close sequence or release the coordinate source too early.
+        enqueueNativeSessionWork {
             try {
-                withContext(Dispatchers.IO) {
-                    // Finish native stroke copies before releasing the legacy session they use for
-                    // coordinate conversion, then commit their final revision before closing it.
-                    nativeStrokeJobs.toList().joinAll()
-                    // (saved: its autosave ended already; left without saving: it ends now)
-                    s.stopAutosave()
-                    // its memory free at once, not when the object is collected
-                    s.releaseCanvas()
-                    hana?.let {
-                        it.save()
-                        runCatching { it.close() }
-                        AppLog.i("HanaCreate", "native session saved and closed")
-                    }
-                    // the frames it recorded made into one more video, their pictures then gone, as
-                    // the artwork file keeps a time-lapse
-                    lapse?.let {
-                        if (saved) runCatching { it.forPackage() }
-                        it.close()
-                    }
+                // Teardown is best-effort per resource: one failed release must not skip closing
+                // the native handle or time-lapse and leave the next artwork blocked forever.
+                fun cleanup(label: String, action: () -> Unit) {
+                    runCatching(action).onFailure { AppLog.w("HanaCreate", "could not $label", it) }
+                }
+                // (saved: its autosave ended already; left without saving: it ends now)
+                cleanup("stop the legacy canvas autosave") { s.stopAutosave() }
+                // its memory free at once, not when the object is collected
+                cleanup("release the legacy canvas") { s.releaseCanvas() }
+                hana?.let { native ->
+                    cleanup("save the native session") { native.save() }
+                    cleanup("close the native session") { native.close() }
+                    AppLog.i("HanaCreate", "native session teardown finished")
+                }
+                // the frames it recorded made into one more video, their pictures then gone, as
+                // the artwork file keeps a time-lapse
+                lapse?.let { recording ->
+                    if (saved) cleanup("package the time-lapse") { recording.forPackage() }
+                    cleanup("close the time-lapse") { recording.close() }
                 }
             } finally {
                 closingSaves.decrementAndGet()
             }
-            galleryVersion++
-            refreshGallery()
-            if (inFront && screen == Screen.GALLERY) prepareBackgroundResources()
+            withContext(Dispatchers.Main) {
+                galleryVersion++
+                refreshGallery()
+                if (inFront && screen == Screen.GALLERY) prepareBackgroundResources()
+            }
         }
         then?.invoke()
     }
@@ -4097,8 +4112,10 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         val hana = hanaSession
         noteTime()
         keepChoices(s)
+        // The native save is ordered behind every accepted input batch. It must not race a
+        // stroke-end job or be cancelled with viewModelScope while Android is stopping the UI.
+        hana?.let { native -> enqueueNativeSessionWork { native.save() } }
         viewModelScope.launch(Dispatchers.IO) {
-            hana?.save()
             told(runCatching { s.save(dir.path) }.map { true })
             // its new picture on the home screen's widget
             io.github.artcraftandroid.procraft.gallery.RecentArtworkWidget.refresh(getApplication<Application>())
@@ -4178,22 +4195,11 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * Enqueues each accepted touch batch in order. The queue is serialized before dispatching to
-     * IO, so a later move or end cannot overtake a begin or an earlier sample batch.
+     * Serializes native input, saves and teardown on one IO queue. A later operation cannot
+     * overtake an earlier sample batch or close a session while its input is still being copied.
      */
-    @Synchronized
-    private fun enqueueNativeStroke(operation: suspend () -> Unit) {
-        val previous = nativeStrokeTail
-        val job = viewModelScope.launch(Dispatchers.IO) {
-            // The close path detaches these fields before joining this queue. The captured
-            // sessions remain alive until that join completes, so do not re-check mutable fields.
-            previous?.join()
-            operation()
-        }
-        nativeStrokeTail = job
-        nativeStrokeJobs += job
-        job.invokeOnCompletion { nativeStrokeJobs.remove(job) }
-    }
+    private fun enqueueNativeSessionWork(operation: suspend () -> Unit): Job =
+        nativeSessionWorkQueue.enqueue(operation)
 
     private fun nativeStrokePoints(canvas: CanvasSession, points: List<io.github.artcraftandroid.procraft.core.PenSample>): List<HanaStrokePoint> =
         points.mapNotNull { point ->
@@ -4221,16 +4227,16 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         val diameter = info.brushDiameter.toDouble()
         val opacity = info.opacity.toDouble()
         val startedAt = android.os.SystemClock.elapsedRealtime()
-        enqueueNativeStroke {
+        enqueueNativeSessionWork {
             nativeStrokeActive.set(false)
             val drawn = nativeStrokePoints(canvas, points)
-            val first = drawn.firstOrNull() ?: return@enqueueNativeStroke
-            if (!hana.beginStroke(id, first, rgb, diameter, opacity)) return@enqueueNativeStroke
+            val first = drawn.firstOrNull() ?: return@enqueueNativeSessionWork
+            if (!hana.beginStroke(id, first, rgb, diameter, opacity)) return@enqueueNativeSessionWork
             nativeStrokeActive.set(true)
             if (drawn.size > 1 && !hana.appendStroke(id, drawn.drop(1))) {
                 hana.cancelStroke(id)
                 nativeStrokeActive.set(false)
-                return@enqueueNativeStroke
+                return@enqueueNativeSessionWork
             }
             if (firstStrokeRecorded.compareAndSet(false, true)) {
                 val elapsed = (android.os.SystemClock.elapsedRealtime() - processStartedAt).coerceAtLeast(0L)
@@ -4248,8 +4254,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         val hana = hanaSession ?: return
         val canvas = session ?: return
         if (points.isEmpty()) return
-        enqueueNativeStroke {
-            if (!nativeStrokeActive.get()) return@enqueueNativeStroke
+        enqueueNativeSessionWork {
+            if (!nativeStrokeActive.get()) return@enqueueNativeSessionWork
             val drawn = nativeStrokePoints(canvas, points)
             if (drawn.isNotEmpty() && !hana.appendStroke(id, drawn)) {
                 hana.cancelStroke(id)
@@ -4262,18 +4268,18 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     fun endNativeStroke(id: ULong, points: List<io.github.artcraftandroid.procraft.core.PenSample>) {
         val hana = hanaSession ?: return
         val canvas = session ?: return
-        enqueueNativeStroke {
-            if (!nativeStrokeActive.get()) return@enqueueNativeStroke
+        enqueueNativeSessionWork {
+            if (!nativeStrokeActive.get()) return@enqueueNativeSessionWork
             val drawn = nativeStrokePoints(canvas, points)
             if (drawn.isNotEmpty() && !hana.appendStroke(id, drawn)) {
                 hana.cancelStroke(id)
                 nativeStrokeActive.set(false)
-                return@enqueueNativeStroke
+                return@enqueueNativeSessionWork
             }
             if (!hana.endStroke(id)) {
                 hana.cancelStroke(id)
                 nativeStrokeActive.set(false)
-                return@enqueueNativeStroke
+                return@enqueueNativeSessionWork
             }
             nativeStrokeActive.set(false)
             val previewStartedAt = android.os.SystemClock.elapsedRealtime()
@@ -4291,7 +4297,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     fun cancelNativeStroke(id: ULong) {
         val hana = hanaSession ?: return
         if (session == null) return
-        enqueueNativeStroke {
+        enqueueNativeSessionWork {
             hana.cancelStroke(id)
             nativeStrokeActive.set(false)
         }
