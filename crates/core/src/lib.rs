@@ -58,13 +58,13 @@ mod hues;
 mod import_tests;
 mod interface_size;
 mod keys;
+mod laid_beside;
 mod lasso_fill;
 #[cfg(target_os = "ios")]
 mod layer;
 mod layer_bundle;
 mod layer_ops;
 mod layer_store;
-mod laid_beside;
 mod layers;
 mod layout;
 mod liquify;
@@ -90,6 +90,8 @@ mod native_session_bridge;
 pub use native_session_bridge::{
     NativeBrushSettings, NativeHistoryEntry, NativePenSample, NativeSessionBridgeError, NativeStandardPaintSession,
 };
+#[cfg(test)]
+mod laid_beside_tests;
 mod paper_picture;
 mod plugin_artwork;
 mod plugin_brushes;
@@ -112,6 +114,8 @@ mod quickshape;
 mod recolor;
 mod reference_view;
 mod reference_window;
+#[cfg(test)]
+mod refused_work_tests;
 #[cfg(any(target_os = "android", target_os = "ios"))]
 mod render;
 mod reveal;
@@ -132,8 +136,6 @@ mod studio;
 mod surround;
 #[cfg(test)]
 mod tests;
-#[cfg(test)]
-mod laid_beside_tests;
 mod text;
 mod text_draw;
 mod text_runs;
@@ -229,9 +231,10 @@ pub use hues::{HueControl, RING_HUES, SLIDER_HUES, hue_at, hue_position, hue_sto
 pub use keys::{KEY_ZOOM, KeyCombo, KeyDrag, KeyShortcut, ShortcutGroup, ShortcutRow, key_shortcut, key_shortcut_list};
 pub use layer_bundle::{LayerBundle, LayerDrop};
 pub use layers::{
-    BlendModeInfo, Blocked, HiddenBy, LayerInfo, LayerOption, LayerOptionRow, LayerType, ROW_HOLD_SECONDS, RowDrop,
-    ShownRow, ThumbnailImage, blend_modes, brush_blend_modes, combine_blend_modes, grain_blend_modes, row_hold_seconds,
-    set_gpu_resident_budget, set_working_memory_budget, update_device_memory_sample,
+    BlendModeInfo, Blocked, HiddenBy, LayerInfo, LayerOption, LayerOptionRow, LayerType, MemoryTrim, ROW_HOLD_SECONDS,
+    RowDrop, ShownRow, ThumbnailImage, blend_modes, brush_blend_modes, combine_blend_modes, grain_blend_modes,
+    row_hold_seconds, set_gpu_resident_budget, set_working_memory_budget, update_device_memory_sample,
+    update_device_memory_sample_with_trim,
 };
 pub use layout::{
     LayoutDock, LayoutInsets, LayoutPiece, LayoutRect, PanelLayout, PanelLayoutLook, PieceShown, PieceSizes,
@@ -2385,7 +2388,7 @@ impl CanvasSession {
             reference_window: Default::default(),
             reference_picture: None,
         };
-        Arc::new_cyclic(|me| CanvasSession {
+        let session = Arc::new_cyclic(|me| CanvasSession {
             me: me.clone(),
             shared: Arc::new(Shared {
                 state: parking_lot::Mutex::new(state),
@@ -2408,7 +2411,9 @@ impl CanvasSession {
                 cursor: cursor_turn::CursorTurns::default(),
                 lands_on: pour::LandsOn::default(),
             }),
-        })
+        });
+        crate::layers::register_session(&session.shared);
+        session
     }
 }
 

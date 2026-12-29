@@ -160,7 +160,83 @@ impl MemoryPressure {
             Self::Critical => (bytes / 2).max(1),
         }
     }
+
+    const fn at_least(self, floor: MemoryPressure) -> MemoryPressure {
+        match (self, floor) {
+            (MemoryPressure::Critical, _) | (_, MemoryPressure::Critical) => MemoryPressure::Critical,
+            (MemoryPressure::Moderate, _) | (_, MemoryPressure::Moderate) => MemoryPressure::Moderate,
+            _ => MemoryPressure::Normal,
+        }
+    }
 }
+
+/// Semantic platform trim signal. Variants are mapped explicitly rather than ordered by the
+/// platform's numeric callback constants, which are not severity ordered.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MemoryTrim {
+    Normal,
+    RunningModerate,
+    RunningLow,
+    RunningCritical,
+    UiHidden,
+    Background,
+    BackgroundModerate,
+    Complete,
+}
+
+impl MemoryTrim {
+    pub const fn forced_pressure(self) -> Option<MemoryPressure> {
+        match self {
+            Self::Normal => None,
+            Self::RunningModerate => Some(MemoryPressure::Moderate),
+            Self::RunningLow
+            | Self::RunningCritical
+            | Self::UiHidden
+            | Self::Background
+            | Self::BackgroundModerate
+            | Self::Complete => Some(MemoryPressure::Critical),
+        }
+    }
+
+    pub const fn sheds_layers(self) -> bool {
+        matches!(
+            self,
+            Self::RunningLow
+                | Self::RunningCritical
+                | Self::UiHidden
+                | Self::Background
+                | Self::BackgroundModerate
+                | Self::Complete
+        )
+    }
+
+    pub const fn releases_composites(self) -> bool {
+        self.sheds_layers()
+    }
+
+    pub const fn releases_ui(self) -> bool {
+        matches!(self, Self::UiHidden | Self::Background | Self::BackgroundModerate | Self::Complete)
+    }
+
+    /// Caps an existing byte budget when a trim arrives without a valid fresh sample.
+    pub fn cap_budget(self, bytes: u64) -> u64 {
+        match self {
+            Self::Normal => bytes,
+            Self::RunningModerate => (bytes / 4 * 3).max(1),
+            Self::RunningLow
+            | Self::RunningCritical
+            | Self::UiHidden
+            | Self::Background
+            | Self::BackgroundModerate
+            | Self::Complete => (bytes / 2).max(1),
+        }
+    }
+}
+
+const CRITICAL_ENTER_BYTES: u64 = 256 << 20;
+const CRITICAL_RECOVER_BYTES: u64 = 384 << 20;
+const MODERATE_ENTER_BYTES: u64 = 512 << 20;
+const MODERATE_RECOVER_BYTES: u64 = 768 << 20;
 
 /// Stateful pressure classifier with separate enter/recovery thresholds. This hysteresis avoids
 /// repeatedly starting and stopping tile work when available memory fluctuates near a boundary.
@@ -184,10 +260,16 @@ impl MemoryPressureManager {
         self.pressure
     }
 
-    /// Updates pressure from an OS memory sample. Entry thresholds are 15% (moderate) and 6%
-    /// (critical); recovery requires 22% and 10%, respectively. `u128` arithmetic avoids
-    /// overflow when a platform reports large memory sizes.
+    /// Updates pressure from an OS memory sample. Percentage entry thresholds are 15% (moderate)
+    /// and 6% (critical); recovery requires 22% and 10%, respectively. Absolute available-memory
+    /// floors also protect devices whose total RAM makes the percentage threshold too small:
+    /// 512 MiB enters moderate, 256 MiB enters critical, and recovery uses 768 MiB and 384 MiB.
+    /// `u128` arithmetic avoids overflow when a platform reports large memory sizes.
     pub fn update(&mut self, device: DeviceMemory) -> Result<MemoryBudgets, BudgetError> {
+        self.update_with_trim(device, MemoryTrim::Normal)
+    }
+
+    pub fn update_with_trim(&mut self, device: DeviceMemory, trim: MemoryTrim) -> Result<MemoryBudgets, BudgetError> {
         if device.total_system_bytes == 0 || device.available_system_bytes == 0 {
             return Err(BudgetError::InvalidMemoryInput);
         }
@@ -195,17 +277,23 @@ impl MemoryPressureManager {
         let available = u128::from(device.available_system_bytes);
         let total = u128::from(device.total_system_bytes);
         let base = MemoryBudgets::conservative(device)?;
-        let next = match self.pressure {
-            MemoryPressure::Normal if available * 100 <= total * 6 => MemoryPressure::Critical,
-            MemoryPressure::Normal if available * 100 <= total * 15 => MemoryPressure::Moderate,
+        let critical = available * 100 <= total * 6 || device.available_system_bytes <= CRITICAL_ENTER_BYTES;
+        let moderate = available * 100 <= total * 15 || device.available_system_bytes <= MODERATE_ENTER_BYTES;
+        let recovered_normal = available * 100 >= total * 22 && device.available_system_bytes >= MODERATE_RECOVER_BYTES;
+        let recovered_moderate =
+            available * 100 >= total * 10 && device.available_system_bytes >= CRITICAL_RECOVER_BYTES;
+        let sampled = match self.pressure {
+            MemoryPressure::Normal if critical => MemoryPressure::Critical,
+            MemoryPressure::Normal if moderate => MemoryPressure::Moderate,
             MemoryPressure::Normal => MemoryPressure::Normal,
-            MemoryPressure::Moderate if available * 100 <= total * 6 => MemoryPressure::Critical,
-            MemoryPressure::Moderate if available * 100 >= total * 22 => MemoryPressure::Normal,
+            MemoryPressure::Moderate if critical => MemoryPressure::Critical,
+            MemoryPressure::Moderate if recovered_normal => MemoryPressure::Normal,
             MemoryPressure::Moderate => MemoryPressure::Moderate,
-            MemoryPressure::Critical if available * 100 >= total * 22 => MemoryPressure::Normal,
-            MemoryPressure::Critical if available * 100 >= total * 10 => MemoryPressure::Moderate,
+            MemoryPressure::Critical if recovered_normal => MemoryPressure::Normal,
+            MemoryPressure::Critical if recovered_moderate => MemoryPressure::Moderate,
             MemoryPressure::Critical => MemoryPressure::Critical,
         };
+        let next = trim.forced_pressure().map_or(sampled, |forced| sampled.at_least(forced));
         self.pressure = next;
 
         Ok(MemoryBudgets::new(
@@ -719,6 +807,36 @@ mod tests {
         assert_eq!(manager.pressure(), MemoryPressure::Moderate);
         manager.update(device(2 * 1024 * 1024 * 1024)).expect("normal recovery");
         assert_eq!(manager.pressure(), MemoryPressure::Normal);
+    }
+
+    #[test]
+    fn memory_trim_forces_semantic_pressure_and_absolute_floor_protects_small_devices() {
+        let small =
+            DeviceMemory { total_system_bytes: 2 << 30, available_system_bytes: 500 << 20, gpu_memory_cap_bytes: None };
+        let mut manager = MemoryPressureManager::new();
+        manager.update(small).expect("normal percentage sample on a small device");
+        assert_eq!(manager.pressure(), MemoryPressure::Moderate);
+
+        manager.update_with_trim(small, MemoryTrim::RunningCritical).expect("trim signal forces critical pressure");
+        assert_eq!(manager.pressure(), MemoryPressure::Critical);
+
+        manager.update(small).expect("hysteresis recovery sample");
+        assert_eq!(manager.pressure(), MemoryPressure::Moderate);
+
+        let normal = DeviceMemory {
+            total_system_bytes: 8 << 30,
+            available_system_bytes: 4 << 30,
+            gpu_memory_cap_bytes: Some(1 << 30),
+        };
+        manager.update(normal).expect("recover normal");
+        assert_eq!(manager.pressure(), MemoryPressure::Normal);
+        manager.update_with_trim(normal, MemoryTrim::RunningModerate).expect("moderate trim forces moderate");
+        assert_eq!(manager.pressure(), MemoryPressure::Moderate);
+        manager.update_with_trim(normal, MemoryTrim::UiHidden).expect("hidden app forces critical");
+        assert_eq!(manager.pressure(), MemoryPressure::Critical);
+        assert!(MemoryTrim::RunningCritical.sheds_layers());
+        assert!(MemoryTrim::UiHidden.releases_ui());
+        assert!(!MemoryTrim::RunningModerate.sheds_layers());
     }
 
     #[test]

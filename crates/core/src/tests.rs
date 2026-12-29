@@ -4599,6 +4599,112 @@ fn an_autosave_after_a_stroke_waits_for_the_frames_to_lay_its_end() {
     assert_eq!(gpu.errors(), 0);
 }
 
+/// A tool left open keeps no work from being saved: what was painted before a transform, an adjustment,
+/// liquify or a text began is saved with the tool open, as it was before it, and once; the tool stays
+/// open, and what it made is saved once it ends.
+#[test]
+fn an_autosave_with_a_tool_open_saves_the_artwork_as_it_was_before_it() {
+    use std::time::{Duration, Instant};
+    for tool in ["transform", "adjustment", "liquify", "text"] {
+        let Some(s) = session(256, 256) else { return };
+        let gpu = s.shared.lock().gpu.clone().unwrap();
+        let view = window_view(&s, 256);
+        let frame = || {
+            let format = procraft_gpu::wgpu::TextureFormat::Rgba8Unorm;
+            s.draw(&view, format, (256, 256), procraft_engine::profile::Profile::Srgb, Instant::now());
+            gpu.flush();
+        };
+        let dir = std::env::temp_dir().join(format!("procraft-autosave-{tool}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.to_string_lossy().into_owned();
+        frame();
+        s.save(path.clone()).unwrap();
+        s.stroke_begin(PointerKind::Stylus, vec![sample(60.0, 60.0, 0.0)]);
+        s.stroke_add((1..20).map(|i| sample(60.0 + i as f32 * 5.0, 120.0, i as f64 * 8.0)).collect());
+        s.stroke_end(vec![]);
+        for _ in 0..5 {
+            frame();
+        }
+        let layer = s.shared.lock().doc.current();
+        let layers = s.layers().len();
+        let pixels = || {
+            let mut st = s.shared.lock();
+            let st = &mut *st;
+            let (canvas, gpu) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
+            canvas.render_finished(gpu, &mut st.doc);
+            canvas.start_reading_layer(gpu, layer).unwrap().pixels().unwrap()
+        };
+        let before = pixels();
+        assert!(before.iter().any(|&v| v > 0), "nothing painted");
+        match tool {
+            "transform" => {
+                assert!(s.transform_begin().is_some());
+                for _ in 0..20 {
+                    s.transform_arrow(1.0, 0.0);
+                }
+            }
+            "adjustment" => {
+                assert!(s.adjust_begin());
+                s.adjust_hsb(0.8, 0.5, 0.9);
+            }
+            "liquify" => assert!(s.liquify_begin()),
+            _ => assert!(s.text_begin(None, crate::text::tests::text("Hello")).is_some()),
+        }
+        for _ in 0..3 {
+            frame();
+        }
+        if tool == "transform" || tool == "adjustment" {
+            assert_ne!(pixels(), before, "{tool}: the tool changes the layer");
+        }
+        assert!(!s.shared.lock().settled(), "{tool}");
+        // (the stroke not saved yet)
+        let unsaved = s.edits().wrapping_sub(1);
+        std::sync::Arc::clone(&s).keep_saved_since(
+            path.clone(),
+            Duration::from_millis(20),
+            Duration::from_millis(5),
+            unsaved,
+        );
+        s.shared.nudge.nudge();
+        let file = || std::fs::read(dir.join("layers").join(format!("{}.png", layer.0))).ok();
+        let is = |wanted: &[u8]| {
+            file().and_then(|f| crate::project::layer_png(&f, 256, 256).ok()).is_some_and(|p| p == wanted)
+        };
+        let until = Instant::now() + Duration::from_secs(20);
+        while !is(&before) && Instant::now() < until {
+            frame();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(is(&before), "{tool}: not saved while the tool is open");
+        assert!(!s.shared.lock().settled(), "{tool}: the save ended it");
+        // once, however long the tool stays open
+        std::thread::sleep(Duration::from_millis(100));
+        let written = std::fs::metadata(dir.join("artwork.json")).unwrap().modified().unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(std::fs::metadata(dir.join("artwork.json")).unwrap().modified().unwrap(), written, "{tool}");
+        let opened = CanvasSession::open(path.clone()).unwrap();
+        assert_eq!(opened.layers().len(), layers, "{tool}: a layer of the tool's was saved");
+        drop(opened);
+        // ended, what it made is saved
+        match tool {
+            "transform" => drop(s.transform_end(true)),
+            "text" => s.text_end(true),
+            _ => s.adjust_end(true),
+        }
+        frame();
+        let after = pixels();
+        let until = Instant::now() + Duration::from_secs(20);
+        while !(is(&after) && s.edits_saved() == Some(s.edits())) && Instant::now() < until {
+            frame();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(is(&after) && s.edits_saved() == Some(s.edits()), "{tool}: not saved once it ended");
+        s.stop_autosave();
+        assert_eq!(gpu.errors(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 #[test]
 fn an_autosave_that_finds_a_stroke_saves_as_it_ends() {
     let Some(s) = session(64, 64) else { return };
@@ -11720,7 +11826,7 @@ fn an_autosave_reads_ahead_and_reads_again_only_what_changed_since() {
     {
         let mut st = s.shared.lock();
         let mut none_ahead = crate::project::LayersAhead::default();
-        assert!(st.save_snapshot(&dir, &known, Some(&mut none_ahead), true).unwrap().is_none());
+        assert!(st.save_snapshot(&dir, &known, Some(&mut none_ahead), true, None).unwrap().is_none());
         assert_eq!(st.canvas.as_ref().unwrap().changed().len(), 3, "the layers stay changed");
     }
     // read ahead, then one layer changed again: the snapshot reads only that one again
@@ -11731,7 +11837,7 @@ fn an_autosave_reads_ahead_and_reads_again_only_what_changed_since() {
     let _ = shown(&s);
     let snapshot = {
         let mut st = s.shared.lock();
-        st.save_snapshot(&dir, &known, Some(&mut ahead), true).unwrap().expect("a snapshot")
+        st.save_snapshot(&dir, &known, Some(&mut ahead), true, None).unwrap().expect("a snapshot")
     };
     assert_eq!(snapshot.read_again(), vec![ids[1]], "only the layer changed since it was read ahead");
     assert_eq!(ahead.len(), 1, "the others taken as read (the changed one's read left unused)");

@@ -13,6 +13,7 @@ mod gles_shaders;
 mod kept;
 mod lighting;
 mod placed;
+mod proof;
 mod scene;
 mod sphere;
 
@@ -267,6 +268,10 @@ pub struct Gpu {
     /// Buffers pixels came back from the GPU through, kept for the next readback (see
     /// [`Gpu::readback_buffer`]).
     readbacks: Arc<std::sync::Mutex<Vec<wgpu::Buffer>>>,
+    /// What shows that a readback's work was done (see `proof.rs`).
+    marks: Arc<proof::Marks>,
+    /// Whether readback work is refused, as a test asks (see [`Gpu::refuse_work`]).
+    refuses_work: Arc<AtomicBool>,
     /// Made as an old GPU's (see [`Gpu::headless_old`]).
     old: bool,
     /// Whether its copies are made as Direct3D 12 without unrestricted copy pitches makes them
@@ -594,6 +599,8 @@ impl Gpu {
             canvas_pipelines: Arc::default(),
             kept: Arc::default(),
             readbacks: Arc::default(),
+            marks: Arc::default(),
+            refuses_work: Arc::default(),
             old,
             placed: Arc::default(),
         };
@@ -604,10 +611,11 @@ impl Gpu {
         Ok(gpu)
     }
 
-    /// A buffer of `size` bytes or more to read pixels back through: one kept from an earlier
-    /// readback, or a new one. Making one the size of a layer each time took twice the read
+    /// A buffer of `size` bytes or more, and its mark's (see `proof.rs`), to read pixels back
+    /// through: one kept from an earlier readback, or a new one. Making one the size of a layer each time took twice the read
     /// itself on a tablet.
     pub(crate) fn readback_buffer(&self, size: u64) -> wgpu::Buffer {
+        let size = self.marked_size(size);
         let mut kept = self.readbacks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let best =
             kept.iter().enumerate().filter(|(_, b)| b.size() >= size).min_by_key(|(_, b)| b.size()).map(|(i, _)| i);
@@ -627,6 +635,7 @@ impl Gpu {
     /// copies in a hold of whatever guards what it reads makes them before it, so the memory is
     /// got (and cleared by the system, a large buffer's slowest part) with nothing waiting on it.
     pub fn keep_readbacks(&self, size: u64, count: usize) {
+        let size = self.marked_size(size);
         let have = {
             let kept = self.readbacks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             kept.iter().filter(|b| b.size() >= size).count()
@@ -931,7 +940,6 @@ mod tests {
         assert_eq!(super::Gpu::backend_name(99), "backend 99");
     }
 
-    #[test]
     #[test]
     fn mali_gpus_on_vulkan_keep_their_canvas_textures_uncompressed() {
         use wgpu::Backend;

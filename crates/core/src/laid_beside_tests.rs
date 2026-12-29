@@ -128,7 +128,10 @@ fn as_laid(got: &[u8], want: &[u8], what: &str) {
         }
     }
     let inked = want.chunks(4).filter(|p| p[3] > 0).count();
-    assert!(got.len() == want.len() && most <= 1 && apart * 10_000 <= inked.max(1), "{what}: {apart} pixels apart by {most}");
+    assert!(
+        got.len() == want.len() && most <= 1 && apart * 10_000 <= inked.max(1),
+        "{what}: {apart} pixels apart by {most}"
+    );
 }
 
 /// A transformed vector layer is laid beside the canvas and comes out as laying it at once does.

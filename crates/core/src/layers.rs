@@ -1,13 +1,93 @@
 //! Layers: the list the layers panel shows and every change to it, each one undoable. A slider
 //! drag (opacity, background colour) is one undo step from where it began to `done`.
 
-use hanacreate_renderer::{DeviceMemory, MemoryPressureManager};
+use hanacreate_renderer::{DeviceMemory, MemoryPressureManager, MemoryTrim as RendererTrim};
 use procraft_engine::document::{BlendMode, Document, LayerId, LayerKind, Place, Unseen};
 
 use crate::CanvasSession;
 
 static MEMORY_PRESSURE_MANAGER: std::sync::OnceLock<parking_lot::Mutex<MemoryPressureManager>> =
     std::sync::OnceLock::new();
+
+const DEFAULT_GPU_RESIDENT_BUDGET: u64 = 256 << 20;
+
+/// Semantic memory trim signal delivered by the platform. Android's numeric trim constants are
+/// mapped explicitly at the boundary because their values are not ordered by severity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MemoryTrim {
+    Normal,
+    RunningModerate,
+    RunningLow,
+    RunningCritical,
+    UiHidden,
+    Background,
+    BackgroundModerate,
+    Complete,
+}
+
+impl MemoryTrim {
+    const fn renderer(self) -> RendererTrim {
+        match self {
+            Self::Normal => RendererTrim::Normal,
+            Self::RunningModerate => RendererTrim::RunningModerate,
+            Self::RunningLow => RendererTrim::RunningLow,
+            Self::RunningCritical => RendererTrim::RunningCritical,
+            Self::UiHidden => RendererTrim::UiHidden,
+            Self::Background => RendererTrim::Background,
+            Self::BackgroundModerate => RendererTrim::BackgroundModerate,
+            Self::Complete => RendererTrim::Complete,
+        }
+    }
+}
+
+static OPEN_SESSIONS: std::sync::OnceLock<parking_lot::Mutex<Vec<std::sync::Weak<crate::Shared>>>> =
+    std::sync::OnceLock::new();
+
+pub(crate) fn register_session(shared: &std::sync::Arc<crate::Shared>) {
+    let sessions = OPEN_SESSIONS.get_or_init(|| parking_lot::Mutex::new(Vec::new()));
+    let mut sessions = sessions.lock();
+    sessions.retain(|session| session.strong_count() > 0);
+    sessions.push(std::sync::Arc::downgrade(shared));
+}
+
+fn apply_live_memory_policy(trim: MemoryTrim, budget: u64) {
+    let live: Vec<std::sync::Arc<crate::Shared>> = {
+        let sessions = OPEN_SESSIONS.get_or_init(|| parking_lot::Mutex::new(Vec::new()));
+        let mut sessions = sessions.lock();
+        sessions.retain(|session| session.strong_count() > 0);
+        sessions.iter().filter_map(std::sync::Weak::upgrade).collect()
+    };
+    for shared in live {
+        let mut guard = shared.lock();
+        apply_memory_policy(&mut guard, budget, trim.renderer());
+    }
+}
+
+fn apply_memory_policy(st: &mut crate::State, budget: u64, trim: RendererTrim) {
+    if let Some(canvas) = st.canvas.as_mut() {
+        if canvas.resident_budget() != budget {
+            canvas.set_resident_budget(budget);
+        }
+        if trim.releases_composites() {
+            canvas.release_composites();
+        }
+        if trim.sheds_layers()
+            && let Some(gpu) = st.gpu.as_ref()
+        {
+            canvas.trim_resident_layers(gpu, &st.doc);
+        }
+    }
+    if trim != RendererTrim::Normal {
+        if let Some(canvas) = st.canvas.as_mut() {
+            canvas.let_go_of_spares();
+        }
+        st.preview = None;
+        if let Some(gpu) = st.gpu.as_ref() {
+            gpu.let_go_of_kept_buffers();
+        }
+        crate::big_pictures::let_go();
+    }
+}
 
 pub(crate) const BLEND_MODE_STEP: &str = "blend mode";
 
@@ -362,35 +442,68 @@ pub fn set_working_memory_budget(bytes: u64) {
     procraft_engine::document::set_working_memory_budget(bytes);
 }
 
-/// Updates the shared platform memory policy and applies its budgets to the compatibility
-/// renderer. The new tiled renderer uses the same `MemoryPressureManager` policy but keeps its
-/// CPU-decoded, GPU-resident, and GPU-working pools independent.
+/// Updates the shared platform memory policy and applies its budgets to every live canvas and to
+/// open legacy canvas textures. The tiled renderer keeps its independent pools from the same
+/// sample.
 #[uniffi::export]
 pub fn update_device_memory_sample(
     total_system_bytes: u64,
     available_system_bytes: u64,
     gpu_memory_cap_bytes: Option<u64>,
 ) -> bool {
-    let manager = MEMORY_PRESSURE_MANAGER.get_or_init(|| parking_lot::Mutex::new(MemoryPressureManager::new()));
-    let mut manager = manager.lock();
-    let Ok(budgets) = manager.update(DeviceMemory {
+    update_device_memory_sample_with_trim(
         total_system_bytes,
         available_system_bytes,
-        gpu_memory_cap_bytes: gpu_memory_cap_bytes.filter(|bytes| *bytes > 0),
-    }) else {
-        return false;
-    };
-
-    set_working_memory_budget(budgets.cpu_decoded_tiles());
-    // The compatibility canvas has one GPU budget; reserve both resident and working-set shares.
-    set_gpu_resident_budget(budgets.gpu_resident_tiles().saturating_add(budgets.gpu_working_set()));
-    true
+        gpu_memory_cap_bytes,
+        MemoryTrim::Normal,
+    )
 }
 
-/// GPU-resident texture budget, bytes. 0 keeps all layer textures resident.
+/// Updates the shared memory policy from a system sample and an explicit platform trim signal,
+/// then applies the resulting budget and shedding level to every live canvas.
+#[uniffi::export]
+pub fn update_device_memory_sample_with_trim(
+    total_system_bytes: u64,
+    available_system_bytes: u64,
+    gpu_memory_cap_bytes: Option<u64>,
+    trim: MemoryTrim,
+) -> bool {
+    let previous_budget = gpu_resident_budget();
+    let updated = {
+        let manager = MEMORY_PRESSURE_MANAGER.get_or_init(|| parking_lot::Mutex::new(MemoryPressureManager::new()));
+        let mut manager = manager.lock();
+        match manager.update_with_trim(
+            DeviceMemory {
+                total_system_bytes,
+                available_system_bytes,
+                gpu_memory_cap_bytes: gpu_memory_cap_bytes.filter(|bytes| *bytes > 0),
+            },
+            trim.renderer(),
+        ) {
+            Ok(budgets) => {
+                set_working_memory_budget(budgets.cpu_decoded_tiles());
+                // The compatibility canvas has one GPU budget; reserve both resident and working-set shares.
+                set_gpu_resident_budget(budgets.gpu_resident_tiles().saturating_add(budgets.gpu_working_set()));
+                true
+            }
+            Err(_) => false,
+        }
+    };
+    if !updated && trim != MemoryTrim::Normal {
+        let fallback = trim.renderer().cap_budget(DEFAULT_GPU_RESIDENT_BUDGET);
+        set_gpu_resident_budget(if previous_budget == 0 { fallback } else { previous_budget.min(fallback) });
+    }
+    if updated || trim != MemoryTrim::Normal {
+        apply_live_memory_policy(trim, gpu_resident_budget());
+    }
+    updated
+}
+
+/// GPU-resident texture budget, bytes. Zero means no explicit cap; platform samples and trim
+/// events install a measured or temporary budget when one is available.
 static GPU_RESIDENT_BUDGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Sets the GPU-resident texture budget, bytes (see [`GPU_RESIDENT_BUDGET`]).
+/// Sets the GPU-resident texture budget, bytes. Zero removes the explicit cap.
 #[uniffi::export]
 pub fn set_gpu_resident_budget(bytes: u64) {
     GPU_RESIDENT_BUDGET.store(bytes, std::sync::atomic::Ordering::Relaxed);
@@ -461,20 +574,15 @@ pub fn grain_blend_modes() -> Vec<BlendModeInfo> {
 #[uniffi::export]
 impl CanvasSession {
     /// Lets go of the GPU memory kept only to make later work quicker (spare textures, upload and
-    /// readback buffers, the canvas the brushes' sample strokes are drawn on): for when the system
-    /// is short of memory or the app is put away. Nothing shown changes; what is let go is made
-    /// again when next wanted.
+    /// readback buffers, the canvas the brushes' sample strokes are drawn on), and parks resident
+    /// layers above the current pressure budget. Nothing shown changes; parked layers are
+    /// restored when next needed.
     pub fn trim_memory(&self) {
         let mut guard = self.shared.lock();
-        let st = &mut *guard;
-        if let Some(canvas) = st.canvas.as_mut() {
-            canvas.let_go_of_spares();
-        }
-        st.preview = None;
-        if let Some(gpu) = st.gpu.as_ref() {
-            gpu.let_go_of_kept_buffers();
-        }
-        crate::big_pictures::let_go();
+        let fallback = RendererTrim::Background.cap_budget(DEFAULT_GPU_RESIDENT_BUDGET);
+        let current = gpu_resident_budget();
+        let budget = if current == 0 { fallback } else { current.min(fallback) };
+        apply_memory_policy(&mut guard, budget, RendererTrim::Background);
     }
 
     /// The visible paint layers with something drawn under window point (`x`, `y`), top first.

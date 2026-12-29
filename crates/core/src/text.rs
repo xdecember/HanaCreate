@@ -199,7 +199,7 @@ const NARROWEST: f32 = 1.0;
 /// once it ends), a side being dragged, and what is typed (where, in which look).
 pub(crate) struct TextEdit {
     layer: LayerId,
-    before: Document,
+    pub(crate) before: Document,
     steps: Vec<WidthStep>,
     undone: Vec<WidthStep>,
     side: Option<SideDrag>,

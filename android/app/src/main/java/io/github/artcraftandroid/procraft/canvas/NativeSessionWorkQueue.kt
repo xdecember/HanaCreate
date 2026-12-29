@@ -19,6 +19,4 @@ internal class NativeSessionWorkQueue(private val scope: CoroutineScope) {
         return next
     }
 
-    @Synchronized
-    fun tail(): Job? = tail
 }

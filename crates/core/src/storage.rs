@@ -135,6 +135,29 @@ pub(crate) fn write(path: impl AsRef<Path>, bytes: impl AsRef<[u8]>) -> io::Resu
     create(path.as_ref())?.write_all(bytes.as_ref())
 }
 
+/// The bytes of the file at `path` put on the disk itself, not left for the system to write when it
+/// likes. An error only where they had no room there; a disk that can't be asked keeps them as it
+/// always did, said in the log.
+pub(crate) fn flush(path: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    FLUSHED.with_borrow_mut(|f| f.push(path.to_path_buf()));
+    let flushed = std::fs::OpenOptions::new().write(true).open(path).and_then(|f| f.sync_all());
+    match flushed.map_err(noted) {
+        Err(e) if says_full(&e.to_string()) => Err(e),
+        Err(e) => {
+            log::warn!("{} not flushed to the disk: {e}", path.display());
+            Ok(())
+        }
+        Ok(()) => Ok(()),
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// The files this thread flushed, in order.
+    pub(crate) static FLUSHED: std::cell::RefCell<Vec<std::path::PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// The file at `path` made to be written (cut to nothing if it is there), as `File::create`
 /// makes it; a full storage noted as its writes meet it.
 pub(crate) fn create(path: &Path) -> io::Result<File> {

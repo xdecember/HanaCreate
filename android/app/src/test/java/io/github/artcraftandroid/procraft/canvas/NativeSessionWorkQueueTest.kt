@@ -52,7 +52,6 @@ class NativeSessionWorkQueueTest {
             joinAll(input, save, close)
 
             assertEquals(listOf("input-start", "input-end", "save", "close"), events)
-            assertEquals(close, queue.tail())
         } finally {
             scope.cancel()
         }

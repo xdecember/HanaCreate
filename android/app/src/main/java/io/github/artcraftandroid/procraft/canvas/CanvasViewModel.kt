@@ -199,6 +199,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         private set
 
     /** The native Standard Paint session held beside [session]; the legacy canvas still draws. */
+    @Volatile
     private var hanaSession: HanaSession? = null
 
     /** Ordered native input, saves, and teardown outlive viewModelScope during Android cleanup. */
@@ -3487,10 +3488,6 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         opening = true
         val cell = thumbAt[a.dir.name]
         viewModelScope.launch {
-            // A previous artwork may already be back in the Gallery while its native session is
-            // still saving and closing. Do not open another handle to that sidecar until teardown
-            // has released it; otherwise two sessions can race on the same SQLite document.
-            while (closingSaves.get() > 0) kotlinx.coroutines.delay(CANVAS_POLL_MS)
             if (!anyway && withContext(Dispatchers.IO) { io.github.artcraftandroid.procraft.core.openingEndedApp(a.dir.path) }) {
                 val lowMemory = withContext(Dispatchers.IO) { endedShortOfMemory(a.dir) }
                 opening = false
@@ -3815,9 +3812,10 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         screen = Screen.GALLERY
         forgetReference()
         closingSaves.incrementAndGet()
-        // Queue teardown after all accepted native input. The queue owns both the native session
-        // and the legacy session used to convert its samples, so ViewModel cancellation cannot
-        // interrupt the save/close sequence or release the coordinate source too early.
+        // Queue teardown after all accepted native input, so a save or close cannot run ahead of
+        // a sample batch still copying points from the legacy session. [then] runs inside the
+        // same queued block, after teardown and closingSaves are done: an import that follows
+        // reads the saved artwork and opens the next one, so it must not start early.
         enqueueNativeSessionWork {
             try {
                 // Teardown is best-effort per resource: one failed release must not skip closing
@@ -3847,9 +3845,9 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 galleryVersion++
                 refreshGallery()
                 if (inFront && screen == Screen.GALLERY) prepareBackgroundResources()
+                then?.invoke()
             }
         }
-        then?.invoke()
     }
 
     /** Artworks left that are still being saved. */
@@ -10411,9 +10409,13 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         runCatching { systemClipboard?.removePrimaryClipChangedListener(clipChanged) }
         strokeSound.follow(null, false)
         saveNow()
-        hanaSession?.let {
-            it.save()
-            runCatching { it.close() }
+        // The native save and close stay on the work queue, after the queued saveNow().
+        // Closing directly here could close the session while that save is still writing.
+        hanaSession?.let { native ->
+            enqueueNativeSessionWork {
+                runCatching { native.save() }
+                runCatching { native.close() }
+            }
         }
         hanaSession = null
         session?.stopAutosave()

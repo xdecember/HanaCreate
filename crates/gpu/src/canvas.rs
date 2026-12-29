@@ -2997,7 +2997,7 @@ fn pack_region(gpu: &Gpu, band: &mut Option<wgpu::Buffer>, texture: &wgpu::Textu
     let row = width as usize * 4;
     let padded = row.div_ceil(256) * 256;
     let rows = u32::try_from(PACK_BAND / padded.max(1)).unwrap_or(u32::MAX).clamp(1, height.max(1));
-    let size = padded as u64 * u64::from(rows);
+    let size = gpu.marked_size(padded as u64 * u64::from(rows));
     if band.as_ref().is_none_or(|b| b.size() < size) {
         *band = Some(gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("history band"),
@@ -3029,20 +3029,28 @@ fn pack_region(gpu: &Gpu, band: &mut Option<wgpu::Buffer>, texture: &wgpu::Textu
                 },
                 extent(width, n),
             );
-            gpu.queue.submit([encoder.finish()]);
+            let used = padded as u64 * u64::from(n);
+            let mark = gpu.mark(&mut encoder, buffer, used);
+            gpu.submit_readback(encoder);
             if pollster::block_on(invalid.pop()).is_some() {
                 return None;
             }
-            let used = padded as u64 * u64::from(n);
+            let all = mark.map_or(used, crate::proof::Mark::end);
             let (sent, mapped) = mpsc::channel();
-            buffer.slice(..used).map_async(wgpu::MapMode::Read, move |r| {
+            buffer.slice(..all).map_async(wgpu::MapMode::Read, move |r| {
                 let _ = sent.send(r);
             });
             gpu.wait().ok()?;
             mapped.recv().ok()?.ok()?;
             {
-                let view = buffer.slice(..used).get_mapped_range().ok()?;
-                for chunk in view.chunks(padded.max(1)) {
+                let view = buffer.slice(..all).get_mapped_range().ok()?;
+                // (its copy never done, the band holds the one before it)
+                if mark.is_some_and(|m| !m.found(&view)) {
+                    drop(view);
+                    buffer.unmap();
+                    return None;
+                }
+                for chunk in view.get(..padded * usize::try_from(n).ok()?)?.chunks(padded.max(1)) {
                     packer.push(chunk.get(..row).unwrap_or(chunk));
                 }
             }
@@ -6021,28 +6029,58 @@ impl Canvas {
         (read, written)
     }
 
-    /// Parks the layers needed least lately until the textures fit the budget, keeping those
-    /// worked on (and what they are clipped to); none while the composite isn't made around
-    /// pictures of the others.
-    fn park_extra(&mut self, gpu: &Gpu, doc: &Document) {
-        self.parking_left = false;
-        let most = self.most_resident();
-        if self.resident_budget == 0 || self.layers.len() <= most {
-            return;
-        }
+    /// Drops the composite caches and any remake in progress while keeping the option to cache
+    /// again, so the next render can park layers outside the current working set.
+    pub fn release_composites(&mut self) {
+        self.caches = None;
+        self.remake = None;
+        self.spare_caches = None;
+        self.dirty = self.full();
+    }
+
+    /// Parks layers outside the working set until the resident texture budget is met. This is
+    /// called immediately for an explicit low-memory trim rather than waiting for a later render.
+    pub fn trim_resident_layers(&mut self, gpu: &Gpu, doc: &Document) {
+        self.park_to_budget(gpu, doc, true);
+    }
+
+    /// Layers that must stay resident while parking: the active edit and its planes, held edits,
+    /// cached composite inputs, and animation frames currently shown.
+    fn park_keep(&self, doc: &Document, thorough: bool) -> Option<HashSet<LayerId>> {
         let mut keep = match (&self.caches, self.shown_frames(doc)) {
             (Some(c), _) => {
                 let mut keep = c.live_layers.clone();
                 keep.extend(c.live.first().into_iter().flat_map(|first| clip_base_and_mask(doc, *first)));
                 keep
             }
-            // the frames shown, while Animation Assist is on
             (None, Some(shown)) => shown,
-            (None, None) => return,
+            (None, None) if thorough => HashSet::new(),
+            (None, None) => return None,
         };
         keep.extend(self.active.map(|a| a.layer));
         keep.extend(self.active.and_then(|a| self.stores.get(&a.layer)).into_iter().flat_map(|s| s.planes.clone()));
         keep.extend(self.held.as_ref().map(|h| h.layer));
+        if thorough {
+            keep.extend(self.transforming.iter().chain(&self.transform_more).map(|t| t.layer));
+            keep.extend(self.smudge.as_ref().map(|s| s.layer));
+            keep.extend(self.fill_preview.filter(|_| self.selection.is_some()).map(|f| f.layer));
+            let (read, written) = self.ops_layers();
+            keep.extend(read);
+            keep.extend(written);
+        }
+        Some(keep)
+    }
+
+    /// Parks the layers needed least lately until the textures fit the budget, keeping those
+    /// worked on (and what they are clipped to); none while the composite isn't made around
+    /// pictures of the others unless `thorough` is set.
+    fn park_to_budget(&mut self, gpu: &Gpu, doc: &Document, thorough: bool) {
+        self.parking_left = false;
+        let most = self.most_resident();
+        if self.resident_budget == 0 || self.layers.len() <= most {
+            return;
+        }
+        let Some(keep) = self.park_keep(doc, thorough) else { return };
         let mut gone: Vec<LayerId> = self.layers.keys().filter(|id| !keep.contains(*id)).copied().collect();
         gone.sort_by_key(|id| self.needed_at.get(id).copied().unwrap_or(0));
         // a layer with no compressed copy yet is read back first, the slow part: a few a render
@@ -6054,7 +6092,7 @@ impl Canvas {
                 break;
             }
             if !self.parked.contains_key(&id) {
-                if reads > 0 && (reads >= MOST_PARK_READS || started.elapsed() >= PARK_SLICE) {
+                if !thorough && reads > 0 && (reads >= MOST_PARK_READS || started.elapsed() >= PARK_SLICE) {
                     self.parking_left = true;
                     break;
                 }
@@ -6066,6 +6104,14 @@ impl Canvas {
             }
             self.layers.remove(&id);
         }
+        self.parking_left = self.layers.len() > most;
+    }
+
+    /// Parks the layers needed least lately until the textures fit the budget, keeping those
+    /// worked on (and what they are clipped to); none while the composite isn't made around
+    /// pictures of the others.
+    fn park_extra(&mut self, gpu: &Gpu, doc: &Document) {
+        self.park_to_budget(gpu, doc, false);
     }
 
     pub fn invalidate(&mut self) {
@@ -6994,9 +7040,7 @@ impl Canvas {
         let mut share_work = false;
         while let Some(op) = ops.next() {
             // (a share laid beside the canvas ends after a while or its pieces)
-            if self.a_share
-                && share_work
-                && (started.elapsed() >= SHARE_RECORD || self.share_sent_all(self.share_from))
+            if self.a_share && share_work && (started.elapsed() >= SHARE_RECORD || self.share_sent_all(self.share_from))
             {
                 let rest: Vec<Op> = std::iter::once(op).chain(ops.by_ref()).collect();
                 self.ops.splice(0..0, rest);
@@ -11965,22 +12009,10 @@ impl Canvas {
                 extent(1, 1),
             );
         }
-        gpu.queue.submit([encoder.finish()]);
-        let (tx, rx) = mpsc::channel();
-        buffer.slice(..size).map_async(wgpu::MapMode::Read, move |r| {
-            let _ = tx.send(r);
-        });
+        let mark = gpu.mark(&mut encoder, &buffer, size);
+        gpu.submit_readback(encoder);
         // each layer's pixel the first 4 bytes of its row
-        let read = Readback::Copying {
-            device: gpu.device.clone(),
-            lost: gpu.lost.clone(),
-            buffer,
-            size,
-            kept: gpu.readbacks.clone(),
-            row: 4,
-            padded: 256,
-            mapped: rx,
-        };
+        let read = Readback::started(gpu, buffer, size, 4, 256, mark);
         PendingAlphas { paint, ids, parked, read: Some(read) }
     }
 
@@ -12408,6 +12440,41 @@ impl Canvas {
         }
         let layer = self.layers.get(&id).ok_or_else(|| GpuError::Readback(format!("no layer {id:?}")))?;
         Ok(start_reading(gpu, &layer.texture, self.width, self.height))
+    }
+
+    /// The layers a tool still open (a transform, an adjustment, a held edit) set aside as they were
+    /// before it. None while its work, or work from before it, is still to be laid.
+    pub fn layers_set_aside(&self) -> Option<Vec<LayerId>> {
+        let queued = self.ops.iter().any(|op| {
+            matches!(
+                op,
+                Op::TransformBegin(_)
+                    | Op::TransformAlso(_)
+                    | Op::TransformEnd { .. }
+                    | Op::Hold(_)
+                    | Op::Release { .. }
+                    | Op::Commit(_)
+            )
+        });
+        if queued || self.lays_over_frames() {
+            return None;
+        }
+        let transforming = self.transforming.iter().chain(&self.transform_more).map(|t| t.layer);
+        Some(transforming.chain(self.held.iter().map(|h| h.layer)).collect())
+    }
+
+    /// Starts reading a layer's pixels back as they were before the tool still open changed them
+    /// (see [`Canvas::layers_set_aside`]): as [`Canvas::start_reading_layer`] for one it doesn't change.
+    pub fn start_reading_layer_set_aside(&self, gpu: &Gpu, id: LayerId) -> Result<Readback, GpuError> {
+        if let Some(t) = self.transforming.iter().chain(&self.transform_more).find(|t| t.layer == id) {
+            return Ok(start_reading(gpu, &t.before, self.width, self.height));
+        }
+        if let Some(held) = self.held.as_ref().filter(|h| h.layer == id) {
+            let texture = held.texture().filter(|_| held.rect == self.full());
+            let texture = texture.ok_or_else(|| GpuError::Readback(format!("layer {id:?} isn't held whole")))?;
+            return Ok(start_reading(gpu, texture, self.width, self.height));
+        }
+        self.start_reading_layer(gpu, id)
     }
 
     /// Starts reading the composite back as it would be without the layers `left_out`, as
@@ -15098,6 +15165,8 @@ pub enum Readback {
         row: usize,
         padded: usize,
         mapped: mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
+        /// What shows that the copy was done (see `proof.rs`).
+        mark: Option<crate::proof::Mark>,
     },
 }
 
@@ -15138,6 +15207,25 @@ impl PendingAlphas {
 const READBACKS_KEPT: u64 = 96 << 20;
 
 impl Readback {
+    /// The readback of `size` bytes whose copy into `buffer`, and `mark` behind it, was just sent: rows
+    /// `padded` bytes apart, the first `row` bytes of each the pixels.
+    pub(crate) fn started(
+        gpu: &Gpu,
+        buffer: wgpu::Buffer,
+        size: u64,
+        row: usize,
+        padded: usize,
+        mark: Option<crate::proof::Mark>,
+    ) -> Readback {
+        let (tx, rx) = mpsc::channel();
+        buffer.slice(..mark.map_or(size, crate::proof::Mark::end)).map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let kept = gpu.readbacks.clone();
+        let (device, lost) = (gpu.device.clone(), gpu.lost.clone());
+        Readback::Copying { device, lost, buffer, size, kept, row, padded, mapped: rx, mark }
+    }
+
     /// How many bytes the pixels take.
     pub fn bytes(&self) -> usize {
         match self {
@@ -15151,7 +15239,7 @@ impl Readback {
     /// The pixels (4 bytes each, rows top to bottom without padding), once the GPU has copied
     /// them.
     pub fn pixels(self) -> Result<Vec<u8>, GpuError> {
-        let (device, buffer, size, kept, row, padded, mapped) = match self {
+        let (device, buffer, size, kept, row, padded, mapped, mark) = match self {
             Readback::Ready(p) => return Ok(p),
             Readback::Packed(p) => {
                 return p
@@ -15160,19 +15248,27 @@ impl Readback {
                     .ok_or_else(|| GpuError::Readback("a parked layer damaged".into()));
             }
             Readback::Failed(why) => return Err(GpuError::Readback(why)),
-            Readback::Copying { device, lost, buffer, size, kept, row, padded, mapped } => {
+            Readback::Copying { device, lost, buffer, size, kept, row, padded, mapped, mark } => {
                 if lost.load(Ordering::Relaxed) {
                     return Err(GpuError::Lost);
                 }
-                (device, buffer, size, kept, row, padded, mapped)
+                (device, buffer, size, kept, row, padded, mapped, mark)
             }
         };
         // a device lost or out of memory meanwhile is an error, not a panic as in wgpu's own wait
         crate::poll(&device, wgpu::PollType::wait_indefinitely())?;
         mapped.recv().map_err(|e| GpuError::Readback(e.to_string()))?.map_err(|e| GpuError::Readback(e.to_string()))?;
-        let view = buffer.slice(..size).get_mapped_range().map_err(|e| GpuError::Readback(e.to_string()))?;
-        let mut out = Vec::with_capacity(row * (view.len() / padded.max(1)));
-        for chunk in view.chunks(padded.max(1)) {
+        let all = mark.map_or(size, crate::proof::Mark::end);
+        let view = buffer.slice(..all).get_mapped_range().map_err(|e| GpuError::Readback(e.to_string()))?;
+        // the GPU refused the copy: the buffer holds nothing, or another readback's pixels
+        if mark.is_some_and(|m| !m.found(&view)) {
+            drop(view);
+            buffer.unmap();
+            return Err(GpuError::Readback("the GPU didn't do the work it was sent".into()));
+        }
+        let pixels = view.get(..usize::try_from(size).unwrap_or(usize::MAX)).unwrap_or(&view);
+        let mut out = Vec::with_capacity(row * (pixels.len() / padded.max(1)));
+        for chunk in pixels.chunks(padded.max(1)) {
             out.extend_from_slice(chunk.get(..row).unwrap_or(chunk));
         }
         drop(view);
@@ -15222,17 +15318,12 @@ fn start_reading_part(gpu: &Gpu, texture: &wgpu::Texture, rect: IRect) -> Readba
         },
         extent(width, height),
     );
-    gpu.queue.submit([encoder.finish()]);
+    let mark = gpu.mark(&mut encoder, &buffer, size);
+    gpu.submit_readback(encoder);
     if let Some(e) = pollster::block_on(invalid.pop()) {
         return Readback::Failed(e.to_string());
     }
-    let (tx, rx) = mpsc::channel();
-    buffer.slice(..size).map_async(wgpu::MapMode::Read, move |r| {
-        let _ = tx.send(r);
-    });
-    let kept = gpu.readbacks.clone();
-    let (device, lost) = (gpu.device.clone(), gpu.lost.clone());
-    Readback::Copying { device, lost, buffer, size, kept, row, padded, mapped: rx }
+    Readback::started(gpu, buffer, size, row, padded, mark)
 }
 
 #[cfg(test)]
