@@ -4148,9 +4148,15 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         if (!s.openBrushes(brushesDir.path)) brushPrefs.getString(BRUSH_CHANGES, null)?.let { s.applyBrushChanges(it) }
     }
 
-    fun updateMemoryPolicy(totalSystemBytes: ULong, availableSystemBytes: ULong) {
+    fun updateMemoryPolicy(
+        totalSystemBytes: ULong,
+        availableSystemBytes: ULong,
+        trim: io.github.artcraftandroid.procraft.core.MemoryTrim = io.github.artcraftandroid.procraft.core.MemoryTrim.NORMAL,
+    ) {
         if (totalSystemBytes == 0uL || availableSystemBytes == 0uL) return
-        io.github.artcraftandroid.procraft.core.updateDeviceMemorySample(totalSystemBytes, availableSystemBytes, null)
+        io.github.artcraftandroid.procraft.core.updateDeviceMemorySampleWithTrim(
+            totalSystemBytes, availableSystemBytes, null, trim,
+        )
         hanaSession?.updateMemory(totalSystemBytes, availableSystemBytes)
     }
 

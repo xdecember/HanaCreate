@@ -185,7 +185,7 @@ class MainActivity : ComponentActivity() {
         val memory = android.app.ActivityManager.MemoryInfo()
         getSystemService(android.app.ActivityManager::class.java)?.getMemoryInfo(memory)
         if (memory.totalMem > 0 && memory.availMem > 0) {
-            vm.updateMemoryPolicy(memory.totalMem.toULong(), memory.availMem.toULong())
+            vm.updateMemoryPolicy(memory.totalMem.toULong(), memory.availMem.toULong(), memoryTrim(level))
         }
         if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
             vm.session?.trimMemory()
@@ -194,6 +194,20 @@ class MainActivity : ComponentActivity() {
             vm.letGoOfPreviews()
         }
     }
+
+    /** Maps Android's non-ordered trim constants to the semantic trim levels the core understands. */
+    @Suppress("DEPRECATION")
+    private fun memoryTrim(level: Int): io.github.artcraftandroid.procraft.core.MemoryTrim =
+        when (level) {
+            android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE -> io.github.artcraftandroid.procraft.core.MemoryTrim.RUNNING_MODERATE
+            android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> io.github.artcraftandroid.procraft.core.MemoryTrim.RUNNING_LOW
+            android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> io.github.artcraftandroid.procraft.core.MemoryTrim.RUNNING_CRITICAL
+            android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN -> io.github.artcraftandroid.procraft.core.MemoryTrim.UI_HIDDEN
+            android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND -> io.github.artcraftandroid.procraft.core.MemoryTrim.BACKGROUND
+            android.content.ComponentCallbacks2.TRIM_MEMORY_MODERATE -> io.github.artcraftandroid.procraft.core.MemoryTrim.BACKGROUND_MODERATE
+            android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE -> io.github.artcraftandroid.procraft.core.MemoryTrim.COMPLETE
+            else -> io.github.artcraftandroid.procraft.core.MemoryTrim.NORMAL
+        }
 
     /** Project canvas: while it is on, the canvas shows on the first second display there is. */
     private fun showProjection() {
