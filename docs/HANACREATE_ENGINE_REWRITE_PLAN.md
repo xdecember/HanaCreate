@@ -1,6 +1,6 @@
 # HanaCreate native engine rewrite
 
-Status: source reconnaissance, architecture decisions, first native document-kernel slice, the native package path in `crates/hanacreate-storage`, and the layer bridge in `crates/hanacreate-bridge`; renderer migration remains open. The desktop app saves and opens `.hanacreate` files through the bridge. A `.hanacreate` save keeps masks and clipped layers. It refuses an artwork holding a filter layer or a plugin layer instead of writing it without them; `.procraft` still keeps all of them.
+Status: native document/session/storage foundations and Android sidecar integration are implemented, but the visible Android canvas remains legacy-owned. See [NATIVE_CANVAS_MIGRATION_STATUS.md](NATIVE_CANVAS_MIGRATION_STATUS.md) for the verified P0/P1 migration state and acceptance gates. The desktop app saves and opens `.hanacreate` files through the bridge. A `.hanacreate` save keeps masks and clipped layers. It refuses an artwork holding a filter layer or a plugin layer instead of writing it without them; `.procraft` still keeps all of them.
 
 Reference state: upstream moved to `bearcraft-studios/procraft` on 2026-12-03; PRs, selected commits and the latest release tag are fetched into `refs/hanacreate/procraft/*` by `tools/refresh-procraft-reference.sh`. Latest upstream tag: `v0.0.9-beta-nightly.20261219.1` (2026-12-19, `b06e51f8`). The 2026-12-22, 2026-12-23 and 2026-12-24 reviews cover upstream through 2026-12-21, 2026-12-23 and 2026-12-24 in [UPSTREAM_REVIEW_2026-12-22.md](UPSTREAM_REVIEW_2026-12-22.md), [UPSTREAM_REVIEW_2026-12-23.md](UPSTREAM_REVIEW_2026-12-23.md) and [UPSTREAM_REVIEW_2026-12-24.md](UPSTREAM_REVIEW_2026-12-24.md).
 Working branch: main.
@@ -17,7 +17,7 @@ Working branch: main.
 ## Current repository state and safety
 
 - main is checked out and tracks origin/main.
-- The main worktree already contains uncommitted startup-preload, stroke, brush-library and architecture-document changes. These were preserved.
+- The post-rebase `main` worktree was clean at the 2026-12-29 review; there were no remaining stash entries. The branch contained 21 local commits beyond `origin/main`.
 - The stylus SDK remains isolated in HanaCreate-stylus-sdk; it was not merged or modified.
 - upstream points to https://github.com/artcraft-android/procraft.git. Its current fetched main is 75efef4b.
 - HanaVeronica at ~/Projects/HanaVeronica declares MIT with `LICENSE-MIT` at workspace commit `1a6f2a8a40f9e9d1317e92011f1cf8e7ac3be1ff`. Its `hanacreate-format` and `hv-identity` crates are consumed as a vendored snapshot under `vendor/hanaveronica/`, pinned to that commit with `license = "MIT"` and the license file beside `PIN`. Do not add HanaVeronica as a public Git dependency or point Cargo at an absolute path into it.
