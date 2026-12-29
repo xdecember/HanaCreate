@@ -3488,6 +3488,9 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         opening = true
         val cell = thumbAt[a.dir.name]
         viewModelScope.launch {
+            // Opening the artwork that was just left waits for its teardown: the sidecar must be
+            // saved and closed before a second session opens it. Other artworks do not wait.
+            while (closingNativeDir == a.dir.name && closingSaves.get() > 0) kotlinx.coroutines.delay(CANVAS_POLL_MS)
             if (!anyway && withContext(Dispatchers.IO) { io.github.artcraftandroid.procraft.core.openingEndedApp(a.dir.path) }) {
                 val lowMemory = withContext(Dispatchers.IO) { endedShortOfMemory(a.dir) }
                 opening = false
@@ -3811,11 +3814,12 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         panel = Panel.NONE
         screen = Screen.GALLERY
         forgetReference()
+        closingNativeDir = dir?.name
         closingSaves.incrementAndGet()
         // Queue teardown after all accepted native input, so a save or close cannot run ahead of
         // a sample batch still copying points from the legacy session. [then] runs inside the
-        // same queued block, after teardown and closingSaves are done: an import that follows
-        // reads the saved artwork and opens the next one, so it must not start early.
+        // same queued block, on the main thread, after teardown and closingSaves are done: a
+        // step that follows must not start on a session that is still saving or closing.
         enqueueNativeSessionWork {
             try {
                 // Teardown is best-effort per resource: one failed release must not skip closing
@@ -3840,6 +3844,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 }
             } finally {
                 closingSaves.decrementAndGet()
+                if (closingNativeDir == dir?.name) closingNativeDir = null
             }
             withContext(Dispatchers.Main) {
                 galleryVersion++
@@ -3852,6 +3857,10 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Artworks left that are still being saved. */
     private val closingSaves = java.util.concurrent.atomic.AtomicInteger(0)
+
+    /** The artwork whose teardown is queued or runs, so opening it again waits for that teardown. */
+    @Volatile
+    private var closingNativeDir: String? = null
 
     /** Gallery Recovery, once what is being saved is kept: artworks the gallery can't show stacked as Recovered Artworks. */
     suspend fun recoverLostArtworks() {
