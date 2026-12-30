@@ -5,8 +5,7 @@ This is the current implementation status, not a target architecture summary. Up
 ## Verified repository state
 
 - Branch: `main`, tracking `origin/main`.
-- Current branch state at 2026-12-29: `main` is 23 commits ahead and 0 behind `origin/main`; the worktree is clean and `git stash list` is empty. The prior rebase is already reflected in the current history. No additional pull, rebase, merge or push is needed for this state.
-- The previous recovery-status commit `608b897d` is present as rebased commit `b6c5b4b5`.
+- Current branch state at 2026-12-30: `main` is ahead of `origin/main` and the worktree is clean. The previous recovery-status commit `608b897d` is present as rebased commit `b6c5b4b5`.
 
 ## Migration priorities
 
@@ -42,7 +41,7 @@ These foundations do not make the native sidecar authoritative while the visible
 
 ## Next implementation order
 
-1. Define the native session as the only document mutation boundary and inventory every Android tool callback that currently mutates `CanvasSession`.
+1. Define the native session as the only document mutation boundary and inventory every Android tool callback that currently mutates `CanvasSession`. The inventory is in `NATIVE_CANVAS_MUTATION_INVENTORY.md`; the boundary itself is not enforced yet.
 2. Port the visible surface to consume immutable native render revisions; keep the legacy surface only as a temporary compatibility path behind explicit parity tests.
 3. Route each supported tool through typed native transactions and durable journal acceptance. Do not mirror only a subset while claiming the document is native.
 4. Migrate crop, transform, selection, layer operations and undo/redo through that same boundary.
