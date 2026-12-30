@@ -142,13 +142,23 @@ class MainActivity : ComponentActivity() {
             vm.openMostRecent()
             return
         }
-        val uri = when (intent.action) {
-            android.content.Intent.ACTION_VIEW -> intent.data
-            android.content.Intent.ACTION_SEND ->
-                androidx.core.content.IntentCompat.getParcelableExtra(intent, android.content.Intent.EXTRA_STREAM, android.net.Uri::class.java)
-            else -> null
-        } ?: return
+        val uris: List<android.net.Uri> = when (intent.action) {
+            android.content.Intent.ACTION_VIEW -> listOfNotNull(intent.data)
+            android.content.Intent.ACTION_SEND -> listOfNotNull(
+                androidx.core.content.IntentCompat.getParcelableExtra(intent, android.content.Intent.EXTRA_STREAM, android.net.Uri::class.java),
+            )
+            android.content.Intent.ACTION_SEND_MULTIPLE ->
+                androidx.core.content.IntentCompat.getParcelableArrayListExtra(intent, android.content.Intent.EXTRA_STREAM, android.net.Uri::class.java).orEmpty()
+            else -> emptyList()
+        }
+        if (uris.isEmpty()) return
         intent.action = null
+        if (uris.size > 1) {
+            // several files at once: importFiles leaves an open artwork itself, then brings each in
+            vm.importFiles(uris)
+            return
+        }
+        val uri = uris.first()
         // a plugin is asked about where the app stands: it needs no artwork closed
         if (vm.isPluginFile(uri)) {
             vm.offerPlugin(uri)
