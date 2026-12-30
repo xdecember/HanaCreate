@@ -10423,6 +10423,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             enqueueNativeSessionWork {
                 runCatching { native.save() }
                 runCatching { native.close() }
+                AppLog.i("HanaCreate", "native session teardown finished (cleared)")
             }
         }
         hanaSession = null
