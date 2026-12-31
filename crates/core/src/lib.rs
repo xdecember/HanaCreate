@@ -40,6 +40,7 @@ mod device;
 mod drawn_previews;
 mod filter_layers;
 mod floating;
+mod font_files;
 mod frame;
 mod frame_loop;
 mod gallery;
@@ -54,6 +55,7 @@ mod history;
 mod hooks;
 mod host;
 mod hues;
+mod i18n;
 #[cfg(test)]
 mod import_tests;
 mod interface_size;
@@ -214,6 +216,7 @@ pub use floating::{
     FloatingPanel, FloatingRoom, FloatingSizes, FloatingWindow, floating_at, floating_fitted, floating_kept,
     floating_key, floating_moved, floating_read, floating_resized, floating_sizes,
 };
+pub use font_files::linux_font_files;
 pub use frame::{configure, screen_profile};
 pub use gallery::{
     ArtworkStore, DragRest, GALLERY_MORE_ALONE, GALLERY_SPRING_MS, GalleryAction, GalleryArtwork, GalleryButton,
@@ -228,6 +231,7 @@ pub use gradients::{GradientInfo, GradientStop, Gradients};
 pub use guide::{GuideInfo, GuideType, GuideUnit, SymmetryType};
 pub use history::{COLOUR_HOLD_MS, ColourHistory};
 pub use hues::{HueControl, RING_HUES, SLIDER_HUES, hue_at, hue_position, hue_stops};
+pub use i18n::{app_language, configure_app_language, tr, trf};
 pub use keys::{KEY_ZOOM, KeyCombo, KeyDrag, KeyShortcut, ShortcutGroup, ShortcutRow, key_shortcut, key_shortcut_list};
 pub use layer_bundle::{LayerBundle, LayerDrop};
 pub use layers::{

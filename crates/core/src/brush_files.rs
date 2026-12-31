@@ -1025,8 +1025,103 @@ fn other_brushes(bytes: &[u8], name: String) -> Option<(String, Vec<Brush>)> {
     }
     // a preset alone has only the pictures it holds itself (newer ones do): one it only names (one
     // that came with Krita) comes round
-    let preset = krita::read_preset(bytes, &|_| None)?;
-    Some((name, vec![krita_brush(&preset)]))
+    if let Some(preset) = krita::read_preset(bytes, &|_| None) {
+        return Some((name, vec![krita_brush(&preset)]));
+    }
+    Some((name, ibis_brushes(bytes)?))
+}
+
+const IBIS_UNNAMED: &str = "Untitled Brush";
+const IBIS_LEAST_END: f32 = 0.005;
+
+fn ibis_brushes(bytes: &[u8]) -> Option<Vec<Brush>> {
+    let (w, h, channels, pixels) = decode_picture(bytes)?;
+    let grey: Vec<u8> = pixels.chunks_exact(channels.max(1)).map(lightness_on_white).collect();
+    let brushes = procraft_engine::ibis::read_picture(w, h, &grey);
+    (!brushes.is_empty()).then(|| brushes.iter().map(ibis_brush).collect())
+}
+
+fn lightness_on_white(px: &[u8]) -> u8 {
+    let (v, a) = match *px {
+        [v] => (u32::from(v), 255),
+        [v, a] => (u32::from(v), u32::from(a)),
+        [r, g, b] => ((299 * u32::from(r) + 587 * u32::from(g) + 114 * u32::from(b) + 500) / 1000, 255),
+        [r, g, b, a, ..] => ((299 * u32::from(r) + 587 * u32::from(g) + 114 * u32::from(b) + 500) / 1000, u32::from(a)),
+        [] => (255, 255),
+    };
+    ((v * a + 255 * (255 - a) + 127) / 255) as u8
+}
+
+fn ibis_brush(i: &procraft_engine::ibis::IbisBrush) -> Brush {
+    use procraft_engine::brush::{SIZE_CURVE, Taper};
+    use procraft_engine::geom::Vec2;
+    use procraft_engine::ibis::IbisKind;
+    let name = if i.name.trim().is_empty() { IBIS_UNNAMED.to_owned() } else { i.name.trim().to_owned() };
+    let mut b = Brush { name, ..Brush::round_pen() };
+    b.spacing = Brush::spacing_within_reach(i.spacing);
+    b.max_size = i.max_thickness.max(i.thickness).clamp(0.5, b.most_size() * b.size_unit());
+    b.min_size = i.min_thickness.clamp(0.0, b.max_size);
+    let (least, most) = (b.min_size, b.biggest());
+    let size = if most > least {
+        ((i.thickness - least) / (most - least)).clamp(0.0, 1.0).powf(1.0 / SIZE_CURVE)
+    } else {
+        1.0
+    };
+    (b.min_opacity, b.max_opacity) = (0.0, 1.0);
+    b.sliders[0] = Some([size, i.opacity.clamp(0.0, 1.0)]);
+    b.pressure_size = i.pressure_thickness.clamp(-1.0, 1.0);
+    b.pressure_opacity = i.pressure_opacity.clamp(-1.0, 1.0);
+    if let Some(points) = i.curves.first() {
+        b.size_curve = Curve::new(points);
+    }
+    if b.pressure_opacity != 0.0 {
+        let straight = [Vec2::new(0.0, 0.0), Vec2::new(1.0, 1.0)];
+        b.opacity_curve = eased_root(&Curve::new(i.curves.get(1).map_or(straight.as_slice(), Vec::as_slice)));
+    }
+    let taken = |share: f32| (1.0 - share).clamp(0.0, 1.0);
+    let (thins, fades) =
+        ([taken(i.start_thickness), taken(i.end_thickness)], [taken(i.start_opacity), taken(i.end_opacity)]);
+    let ends = [thins[0].max(fades[0]) > IBIS_LEAST_END, thins[1].max(fades[1]) > IBIS_LEAST_END];
+    for taper in [&mut b.pen_taper, &mut b.touch_taper] {
+        *taper = Taper {
+            start: if ends[0] { taper.start } else { 0.0 },
+            end: if ends[1] { taper.end } else { 0.0 },
+            size: thins[0].max(thins[1]),
+            opacity: fades[0].max(fades[1]),
+        };
+    }
+    if i.speed_thickness != 0.0 {
+        b.set_setting("speed_size", -i.speed_thickness);
+    }
+    let [place, thickness, opacity, spacing, _] = i.jitter;
+    if place > 0.0 {
+        let control = jitter_control(&b, place);
+        b.set_setting("jitter_lateral", control);
+        b.set_setting("jitter_linear", control);
+    }
+    for (key, amount) in [("jitter_size", thickness), ("jitter_opacity", opacity), ("spacing_jitter", spacing)] {
+        if amount > 0.0 {
+            b.set_setting(key, amount);
+        }
+    }
+    let [hue, saturation, brightness] = i.colour_jitter;
+    for (key, amount) in [
+        ("stamp_hue", hue),
+        ("stamp_saturation", saturation),
+        ("stamp_lightness", brightness),
+        ("stamp_darkness", brightness),
+    ] {
+        if amount > 0.0 {
+            b.set_setting(key, amount);
+        }
+    }
+    if i.kind != IbisKind::Mono {
+        log::info!("ibisPaint brush \"{}\": type ({:?}) imported as a plain brush", b.name, i.kind);
+    }
+    if i.blend != 0 {
+        log::info!("ibisPaint brush \"{}\": blend mode ({}) imported as normal", b.name, i.blend);
+    }
+    b
 }
 
 /// A brush of a Clip Studio sub tool: its tip (an image, else round with its edge and roundness),
@@ -4603,5 +4698,56 @@ mod tests {
         );
         assert!(found >= kept as u64 * 9 / 10, "{found} strokes taken of {kept} kept");
         assert!(warm < cold, "written in {warm:?} after the library was shown, {cold:?} before");
+    }
+
+    const IBIS_SKETCH_PENCIL: &str = "SVBCWgACIuJjZGBiYmBgjGcAkgwM6kJA4qijWlqa0wcGBrsdgW9AovYNDAw2yte5QGxbnzNn7YH0CgUhWRANk0cG6HxiALoeu5kzZwEpgQ0vLM0yj96+0vIlxGHipyo3kNhSfwbHlQ+jWflVjyR/vF3iycAbnJ1akpyhEJCal5yZA9L+Hwjsoc51WIDVRkxj0MB+/xhN24fu6yA8JhQH2hsk+YEEYU5Hcj42MaB7/s0EAA==";
+    const IBIS_XD_LINE: &str = "SVBCWgABhwRjZGBiYmBglGUAkgwM2tJAgsXhAAOD4wIGBvsGVAwCNsrXuUDsFQoCogw4AEwtKQBdjwOEL7DUn8Fx5cNoVn7VI8kfb5d4YhVjj3BR8MnMSwXp+A8E9kDa1ufMWYcFWO3CZihe8P//v9sA";
+    const IBIS_MANGA_LINEART: &str = "SVBCWgACI0RjZGBiYmBgnMgAJBkY1EVBpMNmY2PHBQxw4ADFzpYMDDbK17nsGxgYXigIyILkQGx0gE0MHeznOXMWnx4HCCXwwfYL70wJx3BB2XnXthf8XAgSW+rP4LjyYTQrv+qR5I+3SzwZ5HMT89ITFXIy81ITi0oUNApS8xQKilKLi0uLUjUfzVkBMuk/ENgDaVufM2cdFjBgA5gGo3tMcuYsBI8JRc4uSmYNTBDkGSQPYRPD4IPNOHPmLAhD3PsvHQA=";
+    const IBIS_FLOWERS: &str = "SVBCWgAB/D1jZGBiYmBgdGEAkgwM6slA4pJjtLGxswkDg30DKnbawsBgyyq3A8ReoSAky4ADgOQdplQ9xCWPSw8WvsCGF5ZmmUdvX2n5EuIw8VOVG0hsqT+D48qH0az8qkeSP94u8WSQC05OLClJLUpNUXDLyS9PLSpWeLtg39tdK94u2PN2zx6QQf+BwB5I2/qcOeuwAKsTMM1FA/v5YzSRuCgutjdI8vv//98WAA==";
+    const IBIS_NAMELESS: &str = "SVBCWgACIuBjZGBiYmBgDGAAkgwM6oJAQsdxAQOD0wcGBvsGCLZRvs4Fwk5bGBjsfM6ctZecOWuFAgNILVyNPQMCgPikAnQ9UL7AUxNfPwaxxK9n197YFt2kHQQSW+rP4LjyYTQrv+qR5I+3SzxBCv8DAcgNtkD3OSzAagVWfbgBEwrPLrPiKkwQ5mdkhWhiQPf8WwEA";
+
+    fn ibis_brush_from_b64(base64: &str) -> Brush {
+        let raw = procraft_engine::base64::decode(base64).unwrap();
+        ibis_brush(&procraft_engine::ibis::read_code(&raw).unwrap())
+    }
+
+    #[test]
+    fn maps_ibis_brush_settings_taper_pressure_and_jitter() {
+        let sketch = ibis_brush_from_b64(IBIS_SKETCH_PENCIL);
+        assert_eq!(sketch.name, "Sketch Pencil");
+        assert!(sketch.round_tip());
+        let [size, opacity] = sketch.sliders[0].unwrap();
+        assert!((sketch.diameter(size) - 10.4).abs() < 0.01);
+        assert!((sketch.opacity(opacity) - 0.5).abs() < 1e-4);
+        assert!((sketch.min_size - 0.3).abs() < 1e-4 && sketch.max_size <= 120.0);
+        assert!((sketch.spacing - Brush::spacing_within_reach(0.05)).abs() < 1e-6);
+        assert!((sketch.pressure_opacity - 0.5).abs() < 1e-6);
+        assert_eq!(sketch.pressure_size, 0.0);
+
+        let line = ibis_brush_from_b64(IBIS_XD_LINE);
+        let [size, _] = line.sliders[0].unwrap();
+        assert!((line.diameter(size) - 6.0).abs() < 0.01 && (line.min_size - 4.0).abs() < 1e-4);
+        assert_eq!((line.pen_taper.start, line.pen_taper.end), (0.0, 0.0));
+
+        let nameless = ibis_brush_from_b64(IBIS_NAMELESS);
+        assert_eq!(nameless.name, "Untitled Brush");
+        assert_eq!(nameless.pen_taper.size, 0.0);
+        assert!((nameless.pen_taper.opacity - 0.99).abs() < 1e-4);
+
+        let manga = ibis_brush_from_b64(IBIS_MANGA_LINEART);
+        assert_eq!((manga.pressure_size, manga.pressure_opacity), (1.0, 0.0));
+        assert!((manga.setting("speed_size") - 0.55).abs() < 1e-4);
+
+        let flowers = ibis_brush_from_b64(IBIS_FLOWERS);
+        assert!(flowers.setting("jitter_lateral") > 0.5);
+        assert_eq!(flowers.setting("jitter_lateral"), flowers.setting("jitter_linear"));
+    }
+
+    #[test]
+    fn blank_image_produces_no_ibis_brushes_and_lightness_composites_on_white() {
+        let white = sized_gray_png(64, 64, &[255; 64 * 64]);
+        assert!(read_any_brushes(&white, Some("white.png".into())).is_none());
+        assert_eq!(lightness_on_white(&[0, 0, 0, 0]), 255);
+        assert_eq!(lightness_on_white(&[0, 0, 0, 255]), 0);
     }
 }

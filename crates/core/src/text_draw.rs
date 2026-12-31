@@ -248,7 +248,13 @@ const COMPUTER_GENERIC: [(&str, &[&str]); 8] = [
 pub fn add_system_text_fonts() {
     let mut fonts = fonts();
     let db = fonts.system.db_mut();
-    db.load_system_fonts();
+    if cfg!(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")))) {
+        for file in crate::linux_font_files() {
+            db.load_font_source(fontdb::Source::File(file));
+        }
+    } else {
+        db.load_system_fonts();
+    }
     // the font library looks nowhere on Android: its fonts are in these folders
     if cfg!(target_os = "android") {
         for dir in ["/system/fonts", "/product/fonts", "/system_ext/fonts"] {
