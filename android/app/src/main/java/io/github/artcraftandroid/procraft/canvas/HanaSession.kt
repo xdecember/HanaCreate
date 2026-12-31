@@ -203,6 +203,26 @@ class HanaSession private constructor(
         false
     }
 
+    /** Steps the native history back one transaction, as Android undo does. */
+    @Synchronized
+    fun undo(): Boolean = runCatching {
+        session.undo()
+        true
+    }.getOrElse {
+        AppLog.w("HanaCreate", "the native session did not undo", it)
+        false
+    }
+
+    /** Re-applies the transaction Android redo brings back. */
+    @Synchronized
+    fun redo(): Boolean = runCatching {
+        session.redo()
+        true
+    }.getOrElse {
+        AppLog.w("HanaCreate", "the native session did not redo", it)
+        false
+    }
+
     private fun brush(rgb: Int, diameter: Double, opacity: Double) = NativeBrushSettings(
         brushId = 1uL,
         brushVersion = 1u,

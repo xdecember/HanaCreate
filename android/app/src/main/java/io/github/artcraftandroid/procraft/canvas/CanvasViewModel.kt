@@ -210,6 +210,11 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     )
     private val nativeSessionWorkQueue = NativeSessionWorkQueue(nativePersistenceScope)
     private val nativeStrokeActive = java.util.concurrent.atomic.AtomicBoolean(false)
+    /** Legacy history step ids whose edit is also in the native session (mirrored paint strokes). */
+    private val nativeMirroredUndo = mutableSetOf<ULong>()
+    private val nativeMirroredRedo = mutableSetOf<ULong>()
+    /** The legacy undo step on top when the current native stroke began. */
+    private var nativeStrokeBaseStep: ULong? = null
 
     private val startupWorkload = StartupWorkloadProfile.from(app)
     private val processStartedAt = android.os.SystemClock.elapsedRealtime()
@@ -4222,6 +4227,19 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             )
         }
 
+    /** Applies the same undo or redo step to the native sidecar and refreshes its preview. */
+    private fun routeNativeHistoryStep(undo: Boolean) {
+        val hana = hanaSession ?: return
+        enqueueNativeSessionWork {
+            val applied = if (undo) hana.undo() else hana.redo()
+            if (!applied) return@enqueueNativeSessionWork
+            val render = hana.previewImage(HanaSession.PREVIEW_SIDE)
+            withContext(Dispatchers.Main) {
+                if (hanaSession === hana) hanaPreview = render
+            }
+        }
+    }
+
     /** Starts the native journal at pointer-down, before later motion samples are accepted. */
     fun beginNativeStroke(id: ULong, points: List<io.github.artcraftandroid.procraft.core.PenSample>): Boolean {
         val hana = hanaSession ?: return false
@@ -4231,6 +4249,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         // The native mirror currently implements a normal paint dab only. Erase and Smudge have
         // different document semantics and must never be recorded as ordinary paint strokes.
         if (info.tool != ToolKind.PAINT || !info.brushDiameter.isFinite() || info.brushDiameter <= 0f) return false
+        nativeStrokeBaseStep = canvas.undoStepId()
         val brush = currentBrush
         if (brush != null) startupWorkload.recordBrush(brush.set, brush.index)
         startupWorkload.recordToolFamily(info.tool.name.lowercase())
@@ -4280,6 +4299,11 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     fun endNativeStroke(id: ULong, points: List<io.github.artcraftandroid.procraft.core.PenSample>) {
         val hana = hanaSession ?: return
         val canvas = session ?: return
+        // the legacy canvas has finished this stroke: if it made a history step, mark it as mirrored
+        val base = nativeStrokeBaseStep
+        nativeStrokeBaseStep = null
+        val top = canvas.undoStepId()
+        val mirroredStep = top?.takeIf { it != base }?.also(nativeMirroredUndo::add)
         enqueueNativeSessionWork {
             if (!nativeStrokeActive.get()) return@enqueueNativeSessionWork
             val drawn = nativeStrokePoints(canvas, points)
@@ -4291,6 +4315,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             if (!hana.endStroke(id)) {
                 hana.cancelStroke(id)
                 nativeStrokeActive.set(false)
+                withContext(Dispatchers.Main) { mirroredStep?.let(nativeMirroredUndo::remove) }
                 return@enqueueNativeSessionWork
             }
             nativeStrokeActive.set(false)
@@ -4309,6 +4334,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     fun cancelNativeStroke(id: ULong) {
         val hana = hanaSession ?: return
         if (session == null) return
+        nativeStrokeBaseStep = null
         enqueueNativeSessionWork {
             hana.cancelStroke(id)
             nativeStrokeActive.set(false)
@@ -4340,6 +4366,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         session = s
         hanaSession = hana
         hanaPreview = null
+        nativeMirroredUndo.clear()
+        nativeMirroredRedo.clear()
         val model = s.modelInfo()
         modelOpen = model != null
         textureSets = model?.textureSets ?: emptyList()
@@ -8424,8 +8452,19 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         }
         // recoloring, the core takes the fill under the reticle back first (after the fills queued)
         val could = canUndo
-        val name = session?.let { s -> if (recoloring) pourNow { s.undo() } else s.undo() }
-        if (could || name != null) session?.stepNotice(true, name)?.let { showNotice(it) }
+        val canvas = session
+        val poppedStep = canvas?.undoStepId()
+        val name = canvas?.let { s -> if (recoloring) pourNow { s.undo() } else s.undo() }
+        if (could || name != null) {
+            canvas?.stepNotice(true, name)?.let { showNotice(it) }
+            // only the step the native session also has goes back there
+            val undone = poppedStep?.takeIf { it in nativeMirroredUndo && canvas?.redoStepId() == it }
+            if (undone != null) {
+                nativeMirroredUndo.remove(undone)
+                nativeMirroredRedo.add(undone)
+                routeNativeHistoryStep(undo = true)
+            }
+        }
         followQuickShape()
         // a model's tile chosen before comes back, with its channel's colour
         if (modelOpen) {
@@ -8495,11 +8534,22 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         textInfo = null
         textStyleOpen = false
         val could = canRedo
+        val canvas = session
+        val returningStep = canvas?.redoStepId()
         // a text edit redone is edited again
-        val text = if (!editing) session?.textRedoLayer() else null
+        val text = if (!editing) canvas?.textRedoLayer() else null
         // recoloring, the core steps the open fill aside and makes it again over what comes back
-        val name = session?.let { s -> if (recoloring) pourNow { s.redo() } else s.redo() }
-        if (could) session?.stepNotice(false, name)?.let { showNotice(it) }
+        val name = canvas?.let { s -> if (recoloring) pourNow { s.redo() } else s.redo() }
+        if (could) canvas?.stepNotice(false, name)?.let { showNotice(it) }
+        if (text == null) {
+            // only the step the native session also has comes back there
+            val redone = returningStep?.takeIf { it in nativeMirroredRedo && canvas?.undoStepId() == it }
+            if (redone != null) {
+                nativeMirroredRedo.remove(redone)
+                nativeMirroredUndo.add(redone)
+                routeNativeHistoryStep(undo = false)
+            }
+        }
         followQuickShape()
         if (modelOpen) followModelChannel()
         refresh()

@@ -3536,6 +3536,22 @@ impl CanvasSession {
         }
     }
 
+    /// The number of the legacy canvas undo step undo would take back next, if it is one.
+    pub fn undo_step_id(&self) -> Option<u64> {
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        st.flush();
+        st.canvas.as_deref().and_then(Canvas::undo_step)
+    }
+
+    /// The number of the legacy canvas undo step redo would bring back next, if it is one.
+    pub fn redo_step_id(&self) -> Option<u64> {
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        st.flush();
+        st.canvas.as_deref().and_then(Canvas::redo_step)
+    }
+
     pub fn info(&self) -> CanvasInfo {
         let st = self.shared.lock();
         let sliders = st.shown_sliders();

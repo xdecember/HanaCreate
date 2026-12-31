@@ -23,18 +23,20 @@ mutates `CanvasSession`. State at 2026-12-30, branch `main`.
 `redo`, `can_undo`, `can_redo`, `save`, `trim_memory`, `update_memory`,
 `render_tile_rgba16`, history list/restore/delete/rename, and recovery inspection.
 
-`HanaSession.kt` wraps only open/create, save, close, stroke begin/append/end/cancel, preview
-render, trim, memory budget and the recovery notice. The Android path calls the native stroke
-commands only for a single-pointer `ToolKind.PAINT` stroke
-(`CanvasViewModel.beginNativeStroke`, line 4233). The stroke is mirrored to a sidecar and drawn
-as a separate preview; the visible canvas still draws from `CanvasSession`.
+`HanaSession.kt` wraps open/create, save, close, stroke begin/append/end/cancel, preview
+render, undo/redo, trim, memory budget and the recovery notice. The Android path calls the native
+stroke commands only for a single-pointer `ToolKind.PAINT` stroke
+(`CanvasViewModel.beginNativeStroke`, line 4248). The stroke is mirrored to a sidecar and drawn
+as a separate preview; the visible canvas still draws from `CanvasSession`. `HanaSession.undo()`
+and `redo()` call the native `undo`/`redo` only when `CanvasViewModel` detects that the undone
+or redone legacy step is a mirrored paint stroke.
 
 ## Android paths that mutate CanvasSession
 
 | Area | Android entry points | Native path today | Gap |
 |---|---|---|---|
-| Paint, erase, smudge, quick shapes | `CanvasSurfaceView.route()` -> `touchDown`/`touchMoves`/`touchUp`/`touchCancel`; `CanvasViewModel.beginNativeStroke` 4226, `begin` gate at 4233 | Normal `PAINT` single-pointer strokes only, one native layer | Erase, smudge, quick shape, multi-pointer and tool-consumed samples are legacy-only |
-| Undo / redo | `CanvasViewModel.undo` 8408, `redo` 8488; `session.undo()` ~8435, `session.redo()` ~8503; `textUndoLayer`/`textRedoLayer`; `transformApply(UNDO)` 8422 | Bridge `undo`/`redo` exist; `HanaSession` does not call them | Android undo/redo never reaches the native session; native history is independent |
+| Paint, erase, smudge, quick shapes | `CanvasSurfaceView.route()` -> `touchDown`/`touchMoves`/`touchUp`/`touchCancel`; `CanvasViewModel.beginNativeStroke` 4248, `endNativeStroke` 4303 | Normal `PAINT` single-pointer strokes only, one native layer; `endNativeStroke` runs after the legacy `touchUp` so the legacy step can be tagged | Erase, smudge, quick shape, multi-pointer and tool-consumed samples are legacy-only |
+| Undo / redo | `CanvasViewModel.undo` 8440, `redo` 8531; `session.undo()` ~8461, `session.redo()` ~8546; `textUndoLayer`/`textRedoLayer`; `transformApply(UNDO)` 8454 | `CanvasViewModel` records the legacy history step ids made by mirrored paint strokes (`CanvasSession.undoStepId`/`redoStepId`, `crates/core/src/lib.rs`) and sends native undo/redo through `HanaSession.undo()`/`redo()` only when that tracked step is undone or redone, then refreshes the preview | Legacy-only steps (layers, fill, crop, text, transform, adjustments) are not tracked and never reach native; native history only holds mirrored paint strokes |
 | Crop | `cropBegin` 5623, `cropPress`/`cropDrag`/`cropRelease` 5633-5645, crop setters 5650-5671, `cropEnd` 5681 | Bridge `crop` exists; `HanaSession` has no wrapper | Crop is legacy-only |
 | Fill, recolour, adjustments, plugin filters | `pourBegin` 9277, `pourEnd` call at 9125, `adjustmentApply` call at 8857, adjustment setters 8664-8925 | None | Legacy-only |
 | Selection | `selectTouch` 8975, `selectionTouched` 9000, `selectByColour` 9040, `selectNone` call 9528, `copySelectionToLayer` 9461 | None | Legacy-only |
@@ -43,7 +45,7 @@ as a separate preview; the visible canvas still draws from `CanvasSession`.
 | Text | `textTap` call 6316, `setText` call 6336, `textRestyle` 6180, `textSide*` 6382-6393 | None | Legacy-only |
 | Brush studio, model, lighting, reference, animation | `studioEnd` call 7524, `studioReset` 7508, model/light calls 2546-2697, animation calls | None | Legacy-only |
 | Save and leave | `saveNow` 4114 (`s.save(dir.path)` plus `hana.save()`), `leave` 3784, `onCleared` ~10419 (native save/close, logs `native session teardown finished (cleared)`) | `HanaSession.save()` writes the sidecar only | Android save is authoritative; native file is a sidecar |
-| Open and import | `openArtwork` 3511 (`openHanaSession` 4188), `start` 4318, `pictureArtwork` ~2461 (`start` with `hana = null`), `importOne` 3042/3090, `importFiles` 3017 | Opens or creates `native.session.sqlite` on `openArtwork`; imported pictures get no session until reopened | An imported picture has no native session until the next open |
+| Open and import | `openArtwork` 3511 (`openHanaSession` 4197), `start` 4348, `pictureArtwork` 2466 (`openHanaSession` before `start`, passes the session as `hana`), `importOne` 3042/3090, `importFiles` 3017 | Opens or creates `native.session.sqlite` on `openArtwork` and on `pictureArtwork`; an imported picture gets a native session and logs both open and teardown on leave | `pictureArtwork` drops the recovery notice when the session is unavailable, and still opens the legacy canvas without a native session |
 | Export and drag-out | `exportFiles` 7922, `DragOut.kt:107,141` | None | Reads the legacy canvas only |
 
 ## Boundary rule from the plan
@@ -54,7 +56,8 @@ rendered revision before legacy ownership can be removed.
 
 ## Next steps after this inventory
 
-1. Pick the first mutation family that fits the native contract (stroke types beyond normal paint,
-   then undo/redo) and route Android callbacks for it through `HanaSession` transactions.
+1. Pick the next mutation family that fits the native contract (stroke types beyond normal paint:
+   erase, smudge, quick shapes) and route Android callbacks for it through `HanaSession`
+   transactions. Undo/redo now mirrors only tracked paint-stroke steps.
 2. Then move the visible surface to native render revisions (`NATIVE_CANVAS_MIGRATION_STATUS.md`
    next step 2).

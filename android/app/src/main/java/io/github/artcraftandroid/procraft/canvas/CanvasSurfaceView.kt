@@ -262,12 +262,18 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
                     }
                     else -> {
                         val batch = samples(e, i)
-                        if (nativeStrokeStarted && e.getPointerId(i) == nativeStrokePointer) {
-                            if (e.actionMasked == MotionEvent.ACTION_UP) vm.endNativeStroke(nativeStrokeId, batch)
-                            else vm.cancelNativeStroke(nativeStrokeId)
+                        val ending = nativeStrokeStarted && e.getPointerId(i) == nativeStrokePointer
+                        if (ending && e.actionMasked != MotionEvent.ACTION_UP) {
+                            vm.cancelNativeStroke(nativeStrokeId)
                             nativeStrokeStarted = false
                         }
-                        s.touchUp(e.getPointerId(i).toULong(), batch)
+                        val commands = s.touchUp(e.getPointerId(i).toULong(), batch)
+                        // after the legacy stroke ends, so its history step can be marked as mirrored
+                        if (ending && e.actionMasked == MotionEvent.ACTION_UP) {
+                            vm.endNativeStroke(nativeStrokeId, batch)
+                            nativeStrokeStarted = false
+                        }
+                        commands
                     }
                 }
             }
