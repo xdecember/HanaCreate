@@ -2477,7 +2477,11 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 loadBrushes(it)
             }
         }
-        start(s, store.newFolder(galleryDir), brushesLoaded = true)
+        val dir = store.newFolder(galleryDir)
+        // the sidecar is made here, as openArtwork does, so an imported picture also logs an open
+        val native = withContext(Dispatchers.IO) { openHanaSession(s, dir) }
+        val hana = (native as? HanaOpenResult.Available)?.session
+        start(s, dir, brushesLoaded = true, hana = hana)
         startedNew()
     }
 
